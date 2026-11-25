@@ -15,6 +15,13 @@ vLLM platform plugin, so a `VLLM_PLUGINS` allowlist must name both `torchtpu`
 and `torchtpu_omni` (see [installation.md](installation.md#vllm_plugins-setting)).
 Model code comes from vLLM-Omni; TPU fixes are applied as runtime patches.
 
+## Environment variables
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `VLLM_OMNI_RING_KERNEL` | `True` | Enables the Pallas ICI-DMA diffusion ring attention kernel on TPU v7. Set this variable to `0` to fall back to the `ppermute` residual ring attention path. |
+| `VLLM_OMNI_RING_FIXED_M` | `True` | Enables hybrid per-head fixed-m softmax in the Pallas ICI-DMA diffusion ring attention kernel. Set this variable to `0` to run online softmax on every head. |
+
 ## Roadmap
 
 See [ROADMAP.md](ROADMAP.md).
