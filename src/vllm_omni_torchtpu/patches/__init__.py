@@ -110,6 +110,7 @@ def apply_omni_model_specific_patches() -> None:
     _patch_ring_attention()
     _patch_wan_dist_vae_conv_out_lane_padding()
     _patch_wan_vae_fast_upsample()
+    _patch_wan_vae_functional_assemble()
 
 
 def _patch_diffusion_ipc_cpu_pack() -> None:
@@ -1215,3 +1216,230 @@ def _patch_wan_vae_fast_upsample() -> None:
     WanUpsample._tpu_orig_forward = orig_forward
     WanUpsample.forward = _fast_upsample_forward
     logger.info("Applied TPU patch: bit-exact BF16 broadcast+reshape for WanUpsample.")
+
+
+_WAN_VAE_FUNCTIONAL_ASSEMBLE_PATCHED = "_tpu_wan_vae_functional_assemble_patched"
+
+
+_HALO_RANK_STATE_CACHE: dict[
+    tuple[int, int, torch.device, torch.dtype],
+    tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor],
+] = {}
+
+
+def _get_halo_rank_state(
+    rank: int,
+    world_size: int,
+    device: torch.device,
+    dtype: torch.dtype,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Cached materialized per-rank device scalars for identical SPMD HLO."""
+    key = (rank, world_size, device, dtype)
+    state = _HALO_RANK_STATE_CACHE.get(key)
+    if state is None:
+        prev_idx = torch.tensor(
+            [max(rank - 1, 0)], dtype=torch.int32, device=device
+        )
+        next_idx = torch.tensor(
+            [min(rank + 1, world_size - 1)], dtype=torch.int32, device=device
+        )
+        top_mask = torch.tensor(rank > 0, dtype=torch.bool, device=device)
+        bottom_mask = torch.tensor(
+            rank < world_size - 1, dtype=torch.bool, device=device
+        )
+        zero = torch.zeros((), dtype=dtype, device=device)
+        state = (prev_idx, next_idx, top_mask, bottom_mask, zero)
+        if device.type == "tpu":
+            # Materialize once before caching so deferred DEFER_AND_FUSE graphs
+            # never reuse unmaterialized lazy scalar nodes across chunks.
+            synchronize_tensors(list(state), wait=True)
+        _HALO_RANK_STATE_CACHE[key] = state
+    return state
+
+
+def _functional_halo_cat(
+    wan_spatial_shard: Any,
+    x: torch.Tensor,
+    *,
+    group: Any,
+    halo_size: int,
+    dim: int,
+    rank: int,
+    world_size: int,
+) -> torch.Tensor:
+    """Purely functional, SPMD-uniform all-gather halo cat (0-ULP, zero copy_).
+
+    All ranks gather into a single stacked tensor and select their neighbor
+    halo / boundary zero through cached materialized device scalars
+    (``index_select`` + ``torch.where``) so ranks 0, 1..W-2, and W-1 compile
+    identical HLO graphs without cross-rank collective reordering under
+    DEFER_AND_FUSE.
+    """
+    top_edge = wan_spatial_shard._narrow_along_dim(x, dim, 0, halo_size)
+    bottom_edge = wan_spatial_shard._narrow_along_dim(
+        x, dim, x.shape[dim] - halo_size, halo_size
+    )
+    local_edges = torch.stack([top_edge, bottom_edge]).contiguous()
+    all_gather_into_tensor = getattr(
+        wan_spatial_shard.dist, "all_gather_into_tensor", None
+    )
+    if all_gather_into_tensor is not None:
+        stacked = torch.empty(
+            (world_size, *local_edges.shape),
+            dtype=local_edges.dtype,
+            device=local_edges.device,
+        )
+        all_gather_into_tensor(stacked, local_edges, group=group)
+    else:
+        edges = [torch.empty_like(local_edges) for _ in range(world_size)]
+        wan_spatial_shard.dist.all_gather(edges, local_edges, group=group)
+        stacked = torch.stack(edges, dim=0)
+
+    prev_idx, next_idx, top_mask, bottom_mask, zero = _get_halo_rank_state(
+        rank, world_size, x.device, x.dtype
+    )
+    top_src = stacked.index_select(0, prev_idx).squeeze(0)[1]
+    bottom_src = stacked.index_select(0, next_idx).squeeze(0)[0]
+    top_halo = torch.where(top_mask, top_src, zero)
+    bottom_halo = torch.where(bottom_mask, bottom_src, zero)
+    return torch.cat([top_halo, x, bottom_halo], dim=dim)
+
+
+def _patch_wan_vae_functional_assemble() -> None:
+    """Functional WanDistCausalConv3d/WanDistConv2d padding + halo exchange on TPU.
+
+    Opt-in via VLLM_OMNI_WAN_VAE_FUNCTIONAL_ASSEMBLE=1 (off by default).
+    Upstream WanDistCausalConv3d._assemble_input and halo_exchange allocate a
+    buffer and fill padding, cache, interior, and neighbor halos via up to 9
+    in-place slice ``.zero_()`` / ``.copy_()`` calls per conv. On TPU
+    DEFER_AND_FUSE those slice mutations lower to ``as_strided_inverse``
+    (dynamic-update-slice), flush the graph ~645 times per 81-frame decode, and
+    expose ~688 ms of SparseCore data-formatting waits. Replacing them with
+    functional ``torch.cat`` + ``F.pad`` produces byte-for-byte identical
+    tensors (0-ULP) with zero ``as_strided_inverse`` ops.
+    """
+    if not env_bool("VLLM_OMNI_WAN_VAE_FUNCTIONAL_ASSEMBLE", False)():
+        return
+
+    try:
+        from vllm_omni.diffusion.distributed.autoencoders import wan_spatial_shard
+    except ImportError:
+        return
+
+    conv3d_cls = getattr(wan_spatial_shard, "WanDistCausalConv3d", None)
+    conv2d_cls = getattr(wan_spatial_shard, "WanDistConv2d", None)
+    orig_halo_exchange = getattr(wan_spatial_shard, "halo_exchange", None)
+    if conv3d_cls is None or orig_halo_exchange is None:
+        logger.warning(
+            "Skipping TPU patch: wan_spatial_shard missing WanDistCausalConv3d or "
+            "halo_exchange."
+        )
+        return
+
+    if getattr(conv3d_cls._assemble_input, _WAN_VAE_FUNCTIONAL_ASSEMBLE_PATCHED, False):
+        return
+
+    import torch.nn.functional as F
+
+    orig_conv3d_assemble = conv3d_cls._assemble_input
+
+    def _functional_conv3d_assemble(
+        self: Any, x: torch.Tensor, cache_x: torch.Tensor | None
+    ) -> tuple[torch.Tensor, int]:
+        pad_w0, pad_w1, pad_h0, pad_h1, pad_t0, pad_t1 = self._padding
+        if cache_x is not None and pad_t0 > 0:
+            if cache_x.device != x.device:
+                cache_x = cache_x.to(x.device)
+            cache_frames = int(cache_x.shape[2])
+            pad_t0 -= cache_frames
+            assert pad_t0 >= 0, "Wan temporal cache exceeds the causal padding"
+            buf = torch.cat([cache_x, x], dim=2)
+        else:
+            assert pad_t0 >= 0, "Wan temporal cache exceeds the causal padding"
+            buf = x
+        if pad_w0 or pad_w1 or pad_h0 or pad_h1 or pad_t0 or pad_t1:
+            buf = F.pad(buf, (pad_w0, pad_w1, pad_h0, pad_h1, pad_t0, pad_t1))
+
+        rank, world_size = wan_spatial_shard._rank_world(self.group)
+        halo = self.halo_size if world_size > 1 else 0
+        dim = self.split_tensor_dim
+        local_extent = int(buf.shape[dim])
+        if halo > 0:
+            buf = _functional_halo_cat(
+                wan_spatial_shard,
+                buf,
+                group=self.group,
+                halo_size=halo,
+                dim=dim,
+                rank=rank,
+                world_size=world_size,
+            )
+        return buf, local_extent
+
+    setattr(_functional_conv3d_assemble, _WAN_VAE_FUNCTIONAL_ASSEMBLE_PATCHED, True)
+    conv3d_cls._tpu_orig_assemble_input = orig_conv3d_assemble
+    conv3d_cls._assemble_input = _functional_conv3d_assemble
+
+    def _functional_halo_exchange(
+        x: torch.Tensor,
+        *,
+        group: Any,
+        halo_size: int,
+        split_dim: str = "height",
+        recv_top_buf: torch.Tensor | None = None,
+        recv_bottom_buf: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        if halo_size <= 0:
+            return x, recv_top_buf, recv_bottom_buf
+        rank, world_size = wan_spatial_shard._rank_world(group)
+        if world_size <= 1:
+            return x, recv_top_buf, recv_bottom_buf
+        dim = wan_spatial_shard._spatial_dim(split_dim)
+        out = _functional_halo_cat(
+            wan_spatial_shard,
+            x,
+            group=group,
+            halo_size=halo_size,
+            dim=dim,
+            rank=rank,
+            world_size=world_size,
+        )
+        return out, recv_top_buf, recv_bottom_buf
+
+    setattr(_functional_halo_exchange, _WAN_VAE_FUNCTIONAL_ASSEMBLE_PATCHED, True)
+    wan_spatial_shard._tpu_orig_halo_exchange = orig_halo_exchange
+    wan_spatial_shard.halo_exchange = _functional_halo_exchange
+
+    if conv2d_cls is not None and hasattr(conv2d_cls, "_assemble_input"):
+        orig_conv2d_assemble = conv2d_cls._assemble_input
+
+        def _functional_conv2d_assemble(
+            self: Any, x: torch.Tensor
+        ) -> tuple[torch.Tensor, int]:
+            buf = (
+                F.pad(x, self._non_split_padding) if any(self._non_split_padding) else x
+            )
+            rank, world_size = wan_spatial_shard._rank_world(self.group)
+            halo = self.halo_size if world_size > 1 else 0
+            dim = self.split_tensor_dim
+            local_extent = int(buf.shape[dim])
+            if halo > 0:
+                buf = _functional_halo_cat(
+                    wan_spatial_shard,
+                    buf,
+                    group=self.group,
+                    halo_size=halo,
+                    dim=dim,
+                    rank=rank,
+                    world_size=world_size,
+                )
+            return buf, local_extent
+
+        setattr(_functional_conv2d_assemble, _WAN_VAE_FUNCTIONAL_ASSEMBLE_PATCHED, True)
+        conv2d_cls._tpu_orig_assemble_input = orig_conv2d_assemble
+        conv2d_cls._assemble_input = _functional_conv2d_assemble
+
+    logger.info(
+        "Applied TPU patch: functional padding and halo exchange for Wan VAE "
+        "spatial-shard decode."
+    )

@@ -948,3 +948,170 @@ def test_wan_dist_vae_conv_out_lane_padding_opt_in_and_parity(
     torch.testing.assert_close(out_3_again, out_3, rtol=0, atol=0)
     torch.testing.assert_close(out_12, ref_12, rtol=0, atol=0)
     assert "_tpu_padded_weight" not in vars(dist_12)
+
+
+def _run_assemble_all_ranks(
+    *,
+    wan_spatial_shard,
+    monkeypatch,
+    world_size: int,
+    split_dim: str,
+    dim: int,
+    conv_kind: str,
+    src_3d,
+    src_1x1,
+    src_2d,
+    shards_x,
+    shards_cache,
+):
+    conv3d_cls = wan_spatial_shard.WanDistCausalConv3d
+    conv2d_cls = wan_spatial_shard.WanDistConv2d
+    pre_edges = []
+    for r in range(world_size):
+        if conv_kind == "3d":
+            c = conv3d_cls(src_3d, group=object(), split_dim=split_dim)
+            pw0, pw1, ph0, ph1, pt0, pt1 = c._padding
+            t = shards_x[r]
+            if shards_cache[r] is not None and pt0 > 0:
+                t = torch.cat([shards_cache[r], t], dim=2)
+                pt0 -= shards_cache[r].shape[2]
+            t = torch.nn.functional.pad(t, (pw0, pw1, ph0, ph1, pt0, pt1))
+        elif conv_kind == "2d":
+            c = conv2d_cls(src_2d, group=object(), split_dim=split_dim)
+            t = torch.nn.functional.pad(shards_x[r][:, :, 0], c._non_split_padding)
+        else:
+            continue
+        top = wan_spatial_shard._narrow_along_dim(t, dim, 0, c.halo_size)
+        bot = wan_spatial_shard._narrow_along_dim(
+            t, dim, t.shape[dim] - c.halo_size, c.halo_size
+        )
+        pre_edges.append(torch.stack([top, bot]))
+
+    def _fake_all_gather(out_list, local_tensor, group=None):
+        for idx, src_t in enumerate(pre_edges):
+            out_list[idx].copy_(src_t)
+
+    def _fake_all_gather_into_tensor(out_tensor, local_tensor, group=None):
+        out_tensor.copy_(torch.stack(pre_edges, dim=0))
+
+    monkeypatch.setattr(wan_spatial_shard.dist, "all_gather", _fake_all_gather)
+    monkeypatch.setattr(
+        wan_spatial_shard.dist,
+        "all_gather_into_tensor",
+        _fake_all_gather_into_tensor,
+        raising=False,
+    )
+    results = []
+    for r in range(world_size):
+        monkeypatch.setattr(
+            wan_spatial_shard, "_rank_world", lambda _g, rk=r: (rk, world_size)
+        )
+        if conv_kind == "3d":
+            c = conv3d_cls(src_3d, group=object(), split_dim=split_dim)
+            results.append(c._assemble_input(shards_x[r], shards_cache[r]))
+        elif conv_kind == "1x1":
+            c = conv3d_cls(src_1x1, group=object(), split_dim=split_dim)
+            results.append(c._assemble_input(shards_x[r], shards_cache[r]))
+        else:
+            c = conv2d_cls(src_2d, group=object(), split_dim=split_dim)
+            results.append(c._assemble_input(shards_x[r][:, :, 0]))
+    return results
+
+
+def test_wan_vae_functional_assemble_opt_in_and_bit_exact_parity(
+    wan_vae_modules, monkeypatch
+):
+    from diffusers.models.autoencoders.autoencoder_kl_wan import WanCausalConv3d
+
+    wan_spatial_shard = wan_vae_modules.wan_spatial_shard
+    conv3d_cls = wan_spatial_shard.WanDistCausalConv3d
+    conv2d_cls = wan_spatial_shard.WanDistConv2d
+
+    orig_3d = getattr(
+        conv3d_cls, "_tpu_orig_assemble_input", conv3d_cls._assemble_input
+    )
+    orig_2d = getattr(
+        conv2d_cls, "_tpu_orig_assemble_input", conv2d_cls._assemble_input
+    )
+    orig_he = getattr(
+        wan_spatial_shard, "_tpu_orig_halo_exchange", wan_spatial_shard.halo_exchange
+    )
+    monkeypatch.setattr(conv3d_cls, "_assemble_input", orig_3d)
+    monkeypatch.setattr(conv2d_cls, "_assemble_input", orig_2d)
+    monkeypatch.setattr(wan_spatial_shard, "halo_exchange", orig_he)
+    monkeypatch.delattr(conv3d_cls, "_tpu_orig_assemble_input", raising=False)
+    monkeypatch.delattr(conv2d_cls, "_tpu_orig_assemble_input", raising=False)
+    monkeypatch.delattr(wan_spatial_shard, "_tpu_orig_halo_exchange", raising=False)
+
+    # Default off leaves wan_spatial_shard untouched.
+    monkeypatch.delenv("VLLM_OMNI_WAN_VAE_FUNCTIONAL_ASSEMBLE", raising=False)
+    patches._patch_wan_vae_functional_assemble()
+    assert conv3d_cls._assemble_input is orig_3d
+    assert wan_spatial_shard.halo_exchange is orig_he
+
+    monkeypatch.setenv("VLLM_OMNI_WAN_VAE_MULTICHIP_PATCHES", "1")
+    patches._patch_wan_vae_halo_allgather()
+
+    world_size = 4
+    gen = torch.Generator().manual_seed(7)
+    for split_dim in ("width", "height"):
+        dim = -1 if split_dim == "width" else -2
+        src_3d = WanCausalConv3d(4, 4, kernel_size=3, padding=1).to(torch.bfloat16)
+        src_1x1 = WanCausalConv3d(4, 4, kernel_size=1, padding=0).to(torch.bfloat16)
+        src_2d = torch.nn.Conv2d(4, 4, kernel_size=3, padding=1).to(torch.bfloat16)
+
+        for use_cache in (False, True):
+            shards_x = [
+                torch.randn(1, 4, 4, 6, 8, generator=gen).to(torch.bfloat16)
+                for _ in range(world_size)
+            ]
+            shards_cache = (
+                [
+                    torch.randn(1, 4, 2, 6, 8, generator=gen).to(torch.bfloat16)
+                    for _ in range(world_size)
+                ]
+                if use_cache
+                else [None] * world_size
+            )
+            common = dict(
+                wan_spatial_shard=wan_spatial_shard,
+                monkeypatch=monkeypatch,
+                world_size=world_size,
+                split_dim=split_dim,
+                dim=dim,
+                src_3d=src_3d,
+                src_1x1=src_1x1,
+                src_2d=src_2d,
+                shards_x=shards_x,
+                shards_cache=shards_cache,
+            )
+
+            # Reference (upstream in-place _assemble_input)
+            monkeypatch.setattr(conv3d_cls, "_assemble_input", orig_3d)
+            monkeypatch.setattr(conv2d_cls, "_assemble_input", orig_2d)
+            monkeypatch.setattr(wan_spatial_shard, "halo_exchange", orig_he)
+            ref_3d = _run_assemble_all_ranks(conv_kind="3d", **common)
+            ref_1x1 = _run_assemble_all_ranks(conv_kind="1x1", **common)
+            ref_2d = _run_assemble_all_ranks(conv_kind="2d", **common)
+
+            # Candidate (functional _assemble_input)
+            monkeypatch.setenv("VLLM_OMNI_WAN_VAE_FUNCTIONAL_ASSEMBLE", "1")
+            patches._patch_wan_vae_functional_assemble()
+            patched_3d = conv3d_cls._assemble_input
+            assert getattr(
+                patched_3d, patches._WAN_VAE_FUNCTIONAL_ASSEMBLE_PATCHED, False
+            )
+            patches._patch_wan_vae_functional_assemble()
+            assert conv3d_cls._assemble_input is patched_3d
+
+            got_3d = _run_assemble_all_ranks(conv_kind="3d", **common)
+            got_1x1 = _run_assemble_all_ranks(conv_kind="1x1", **common)
+            got_2d = _run_assemble_all_ranks(conv_kind="2d", **common)
+
+            for r in range(world_size):
+                assert got_3d[r][1] == ref_3d[r][1]
+                assert torch.equal(got_3d[r][0], ref_3d[r][0])
+                assert got_1x1[r][1] == ref_1x1[r][1]
+                assert torch.equal(got_1x1[r][0], ref_1x1[r][0])
+                assert got_2d[r][1] == ref_2d[r][1]
+                assert torch.equal(got_2d[r][0], ref_2d[r][0])
