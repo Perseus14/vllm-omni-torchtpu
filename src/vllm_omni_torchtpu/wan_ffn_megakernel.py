@@ -227,18 +227,29 @@ def _wan_kn_linear_op(*, has_bias: bool) -> Any:
 
     if has_bias:
 
-        def _lin_bias(x: jax.Array, w_kn: jax.Array, b: jax.Array) -> jax.Array:
+        def _lin_bias(x, w_kn, b):
             return jnp.einsum("bsk,kn->bsn", x, w_kn) + b
 
+        _lin_bias.__annotations__ = {
+            "x": jax.Array,
+            "w_kn": jax.Array,
+            "b": jax.Array,
+            "return": jax.Array,
+        }
         op = pallas.jax_op("pallas::wan_kn_linear_bias", _lin_bias)
         op.register_fake(
             lambda x, w_kn, b: x.new_empty((*x.shape[:-1], w_kn.shape[-1]))
         )
         return op
 
-    def _lin_nobias(x: jax.Array, w_kn: jax.Array) -> jax.Array:
+    def _lin_nobias(x, w_kn):
         return jnp.einsum("bsk,kn->bsn", x, w_kn)
 
+    _lin_nobias.__annotations__ = {
+        "x": jax.Array,
+        "w_kn": jax.Array,
+        "return": jax.Array,
+    }
     op = pallas.jax_op("pallas::wan_kn_linear_nobias", _lin_nobias)
     op.register_fake(lambda x, w_kn: x.new_empty((*x.shape[:-1], w_kn.shape[-1])))
     return op
