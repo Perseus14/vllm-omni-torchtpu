@@ -599,3 +599,342 @@ def test_fused_2d_ring_ulysses_output_slice_a2a_env_and_stablehlo(monkeypatch) -
     monkeypatch.setenv("VLLM_OMNI_TPU_RING_OUTPUT_SLICE_A2A", "0")
     hlo_off = _lower_hlo(128)
     assert not _has_slice_output_a2a(hlo_off)
+
+
+def _make_sharded_qkv_stats(
+    q_hm: np.ndarray,
+    k_hm: np.ndarray,
+    v_hm: np.ndarray,
+    *,
+    shard_real: int,
+    cols: int,
+) -> np.ndarray:
+    """Compute local (outer, ring, uly, H, C) f32 stats matching qkv_norm_rope_bhsd."""
+    outer, ring, uly, heads, s_local, head_dim = q_hm.shape
+    stats = np.zeros((outer, ring, uly, heads, cols), dtype=np.float32)
+    for u in range(uly):
+        vlen = max(0, min(s_local, shard_real - u * s_local))
+        if vlen <= 0:
+            continue
+        qv = q_hm[:, :, u, :, :vlen, :].astype(np.float32)
+        kv = k_hm[:, :, u, :, :vlen, :].astype(np.float32)
+        vv = v_hm[:, :, u, :, :vlen, :].astype(np.float32)
+        stats[:, :, u, :, :head_dim] = kv.sum(axis=-2)
+        stats[:, :, u, :, head_dim] = (qv * qv).sum(axis=-1).max(axis=-1)
+        stats[:, :, u, :, head_dim + 1] = (kv * kv).sum(axis=-1).max(axis=-1)
+        stats[:, :, u, :, head_dim + 2] = np.abs(vv).max(axis=(-2, -1))
+    return stats
+
+
+@pytest.mark.parametrize("padded", [False, True])
+@pytest.mark.parametrize("qk_prescaled", [False, True])
+@pytest.mark.parametrize("output_slice_a2a", [False, True])
+def test_fused_2d_ring_ulysses_precomputed_stats_bit_exact_vs_1pass(
+    monkeypatch: pytest.MonkeyPatch,
+    padded: bool,
+    qk_prescaled: bool,
+    output_slice_a2a: bool,
+) -> None:
+    """precomputed_stats matches 1PASS to 0 ULP and handles |V|>256 fallback."""
+    monkeypatch.setenv("VLLM_OMNI_TPU_RING_FIXED_M_1PASS", "1")
+    rng = np.random.default_rng(
+        9000 + int(padded) * 100 + int(qk_prescaled) * 10 + int(output_slice_a2a)
+    )
+    outer, ring, uly = 2, 2, 2
+    shard_real = 24
+    pad_per_ring = 8 if padded else 0
+    shard_buf = shard_real + pad_per_ring
+    s_local = shard_buf // uly
+    heads, head_dim = 8, 32
+    kv_seq_len = shard_real if padded else None
+    scale = 1.0 / math.sqrt(head_dim)
+
+    q_real = rng.normal(0.0, 0.5, (outer, ring * shard_real, heads, head_dim)).astype(
+        np.float32
+    )
+    k_real = (
+        rng.normal(0.0, 0.5, (outer, ring * shard_real, heads, head_dim)) + 1.0
+    ).astype(np.float32)
+    v_real = rng.normal(0.0, 0.5, (outer, ring * shard_real, heads, head_dim)).astype(
+        np.float32
+    )
+    q_in_real = q_real * (scale * LOG2_E) if qk_prescaled else q_real
+
+    def _pad_and_shard(x: np.ndarray, *, pad_val: float) -> np.ndarray:
+        shards = np.split(x, ring, axis=1)
+        if pad_per_ring == 0:
+            arr = np.stack(shards, axis=1)
+        else:
+            pad_blk = np.full(
+                (outer, pad_per_ring, heads, head_dim), pad_val, dtype=np.float32
+            )
+            pad_blk[:, -2:, :, :] = np.nan
+            arr = np.stack(
+                [np.concatenate([s, pad_blk], axis=1) for s in shards], axis=1
+            )
+        return arr.reshape(outer, ring, uly, s_local, heads, head_dim).transpose(
+            0, 1, 2, 4, 3, 5
+        )
+
+    # Round to bf16 first so stats match exact bf16 inputs consumed by attention.
+    q_hm = np.asarray(
+        jnp.asarray(_pad_and_shard(q_in_real, pad_val=1e3), dtype=jnp.bfloat16)
+    )
+    k_hm = np.asarray(
+        jnp.asarray(_pad_and_shard(k_real, pad_val=1e3), dtype=jnp.bfloat16)
+    )
+    v_hm = np.asarray(
+        jnp.asarray(_pad_and_shard(v_real, pad_val=1e4), dtype=jnp.bfloat16)
+    )
+    stats_sh = _make_sharded_qkv_stats(
+        q_hm, k_hm, v_hm, shard_real=shard_real, cols=2 * head_dim
+    )
+
+    mesh = _make_mesh_3d(outer, ring, uly)
+    spec_hm = PartitionSpec("batch", "ring", "uly", None, None, None)
+    spec_2d = PartitionSpec("batch", "ring", "uly", None, None)
+
+    @functools.partial(
+        jax.shard_map,
+        mesh=mesh,
+        in_specs=(spec_hm, spec_hm, spec_hm),
+        out_specs=spec_2d,
+        check_vma=False,
+    )
+    def _run_1pass(q_s, k_s, v_s):
+        out = _ring_ulysses_attention_body(
+            q_s[0, 0, 0],
+            k_s[0, 0, 0],
+            v_s[0, 0, 0],
+            heads=heads,
+            head_dim=head_dim,
+            scale=scale,
+            qk_head_major=True,
+            v_head_major=True,
+            qk_prescaled=qk_prescaled,
+            kv_seq_len=kv_seq_len,
+            use_fixed_m=True,
+            output_slice_a2a=output_slice_a2a,
+            residual_fn=_cpu_residual_fn,
+        )
+        return out[None, None, None]
+
+    @functools.partial(
+        jax.shard_map,
+        mesh=mesh,
+        in_specs=(spec_hm, spec_hm, spec_hm, spec_2d),
+        out_specs=spec_2d,
+        check_vma=False,
+    )
+    def _run_stats(q_s, k_s, v_s, st_s):
+        out = _ring_ulysses_attention_body(
+            q_s[0, 0, 0],
+            k_s[0, 0, 0],
+            v_s[0, 0, 0],
+            heads=heads,
+            head_dim=head_dim,
+            scale=scale,
+            qk_head_major=True,
+            v_head_major=True,
+            qk_prescaled=qk_prescaled,
+            kv_seq_len=kv_seq_len,
+            use_fixed_m=True,
+            output_slice_a2a=output_slice_a2a,
+            precomputed_stats=st_s[0, 0, 0],
+            residual_fn=_cpu_residual_fn,
+        )
+        return out[None, None, None]
+
+    q_j, k_j, v_j = (
+        jnp.asarray(q_hm, dtype=jnp.bfloat16),
+        jnp.asarray(k_hm, dtype=jnp.bfloat16),
+        jnp.asarray(v_hm, dtype=jnp.bfloat16),
+    )
+    base = np.asarray(jax.jit(_run_1pass)(q_j, k_j, v_j), dtype=np.float32)
+    cand = np.asarray(
+        jax.jit(_run_stats)(q_j, k_j, v_j, jnp.asarray(stats_sh)), dtype=np.float32
+    )
+    # 0-ULP bit-identical on real tokens (and pad rows too!).
+    cand_real = cand.reshape(outer, ring, shard_buf, heads, head_dim)[
+        :, :, :shard_real, :, :
+    ]
+    base_real = base.reshape(outer, ring, shard_buf, heads, head_dim)[
+        :, :, :shard_real, :, :
+    ]
+    assert np.array_equal(cand_real, base_real)
+
+    # Real token |V|=300 at last valid token (uly_rank=1) must fall back accurately.
+    v_out = v_real.copy()
+    v_out[:, shard_real - 1, 5, 0] = 300.0
+    v_hm_out = np.asarray(
+        jnp.asarray(_pad_and_shard(v_out, pad_val=1e4), dtype=jnp.bfloat16)
+    )
+    stats_out = _make_sharded_qkv_stats(
+        q_hm, k_hm, v_hm_out, shard_real=shard_real, cols=2 * head_dim
+    )
+    got_out = np.asarray(
+        jax.jit(_run_stats)(
+            q_j,
+            k_j,
+            jnp.asarray(v_hm_out, dtype=jnp.bfloat16),
+            jnp.asarray(stats_out),
+        ),
+        dtype=np.float32,
+    ).reshape(outer, ring, shard_buf, heads, head_dim)[:, :, :shard_real, :, :]
+    ref_out = _reference_attention_bshd(
+        np.asarray(jnp.asarray(q_real, dtype=jnp.bfloat16), dtype=np.float32),
+        np.asarray(jnp.asarray(k_real, dtype=jnp.bfloat16), dtype=np.float32),
+        np.asarray(jnp.asarray(v_out, dtype=jnp.bfloat16), dtype=np.float32),
+        scale=scale,
+    )
+    np.testing.assert_allclose(
+        got_out.reshape(outer, ring * shard_real, heads, head_dim),
+        ref_out,
+        rtol=2e-2,
+        atol=2e-2,
+    )
+
+
+def test_fused_2d_ring_ulysses_precomputed_stats_stablehlo_eliminates_qkv_reduces() -> (
+    None
+):
+    """precomputed_stats lowers with zero partition_id and zero full-QKV reduces."""
+    outer, ring, uly = 2, 2, 2
+    s_local, heads, head_dim = 20, 8, 32
+    shard_real = 36
+    s_ring = uly * s_local  # 40 (distinct from head_dim=32)
+    mesh = _make_mesh_3d(outer, ring, uly)
+    spec_hm = PartitionSpec("batch", "ring", "uly", None, None, None)
+    spec_2d = PartitionSpec("batch", "ring", "uly", None, None)
+
+    def _stub_residual(q_in, k_in, v_in, *, mk=None, **_unused):
+        del k_in, mk
+        o_un = v_in.astype(jnp.float32) + q_in.astype(jnp.float32)
+        m_un = jnp.zeros((*q_in.shape[:3], 1), dtype=jnp.float32)
+        l_un = jnp.ones((*q_in.shape[:3], 1), dtype=jnp.float32)
+        return o_un, m_un, l_un
+
+    def _lower(with_stats: bool) -> str:
+        @functools.partial(
+            jax.shard_map,
+            mesh=mesh,
+            in_specs=(
+                (spec_hm, spec_hm, spec_hm, spec_2d)
+                if with_stats
+                else (spec_hm, spec_hm, spec_hm)
+            ),
+            out_specs=spec_2d,
+            check_vma=False,
+        )
+        def _fn(*args):
+            q_s, k_s, v_s = args[:3]
+            st_s = args[3][0, 0, 0] if with_stats else None
+            out = _ring_ulysses_attention_body(
+                q_s[0, 0, 0],
+                k_s[0, 0, 0],
+                v_s[0, 0, 0],
+                heads=heads,
+                head_dim=head_dim,
+                scale=1.0 / math.sqrt(head_dim),
+                qk_head_major=True,
+                v_head_major=True,
+                qk_prescaled=True,
+                kv_seq_len=shard_real,
+                use_fixed_m=True,
+                output_slice_a2a=False,
+                precomputed_stats=st_s,
+                residual_fn=_stub_residual,
+            )
+            return out[None, None, None]
+
+        q_spec = jax.ShapeDtypeStruct(
+            (outer, ring, uly, heads, s_local, head_dim), jnp.bfloat16
+        )
+        if with_stats:
+            st_spec = jax.ShapeDtypeStruct(
+                (outer, ring, uly, heads, 2 * head_dim), jnp.float32
+            )
+            lowered = jax.jit(_fn).lower(q_spec, q_spec, q_spec, st_spec)
+        else:
+            lowered = jax.jit(_fn).lower(q_spec, q_spec, q_spec)
+        return str(lowered.compiler_ir(dialect="stablehlo"))
+
+    hlo_base = _lower(with_stats=False)
+    hlo_stats = _lower(with_stats=True)
+    assert "stablehlo.partition_id" not in hlo_stats
+
+    def _seq_reduces(hlo: str) -> list[str]:
+        seq_tokens = (f"x{s_ring}x", f"x{shard_real}x", f"x{s_local}x")
+        return [
+            line
+            for line in hlo.splitlines()
+            if "stablehlo.reduce(" in line and any(tok in line for tok in seq_tokens)
+        ]
+
+    # Non-vacuous check: baseline lowers full-sequence QKV reductions; stats has zero.
+    assert len(_seq_reduces(hlo_base)) > 0
+    assert _seq_reduces(hlo_stats) == []
+
+
+def test_fused_2d_ring_ulysses_precomputed_stats_online_ring_fallback() -> None:
+    """When use_fixed_m=False (e.g. dummy_run), precomputed_stats is cleanly ignored."""
+    rng = np.random.default_rng(12345)
+    outer, ring, uly = 2, 2, 2
+    s_local, heads, head_dim = 16, 8, 32
+    s_total = ring * uly * s_local
+    scale = 1.0 / math.sqrt(head_dim)
+
+    q_real = rng.normal(0.0, 0.5, (outer, s_total, heads, head_dim)).astype(np.float32)
+    k_real = rng.normal(0.0, 0.5, (outer, s_total, heads, head_dim)).astype(np.float32)
+    v_real = rng.normal(0.0, 0.5, (outer, s_total, heads, head_dim)).astype(np.float32)
+    ref = _reference_attention_bshd(q_real, k_real, v_real, scale=scale)
+
+    q_hm = q_real.reshape(outer, ring, uly, s_local, heads, head_dim).transpose(
+        0, 1, 2, 4, 3, 5
+    )
+    k_hm = k_real.reshape(outer, ring, uly, s_local, heads, head_dim).transpose(
+        0, 1, 2, 4, 3, 5
+    )
+    v_hm = v_real.reshape(outer, ring, uly, s_local, heads, head_dim).transpose(
+        0, 1, 2, 4, 3, 5
+    )
+    # Pass NaN-filled stats to prove online path never reads them.
+    nan_stats = np.full((outer, ring, uly, heads, 2 * head_dim), np.nan, np.float32)
+
+    mesh = _make_mesh_3d(outer, ring, uly)
+    spec_hm = PartitionSpec("batch", "ring", "uly", None, None, None)
+    spec_2d = PartitionSpec("batch", "ring", "uly", None, None)
+
+    @functools.partial(
+        jax.shard_map,
+        mesh=mesh,
+        in_specs=(spec_hm, spec_hm, spec_hm, spec_2d),
+        out_specs=spec_2d,
+        check_vma=False,
+    )
+    def _fn(q_s, k_s, v_s, st_s):
+        out = _ring_ulysses_attention_body(
+            q_s[0, 0, 0],
+            k_s[0, 0, 0],
+            v_s[0, 0, 0],
+            heads=heads,
+            head_dim=head_dim,
+            scale=scale,
+            qk_head_major=True,
+            v_head_major=True,
+            use_fixed_m=False,
+            precomputed_stats=st_s[0, 0, 0],
+            residual_fn=_cpu_residual_fn,
+        )
+        return out[None, None, None]
+
+    got = np.asarray(
+        jax.jit(_fn)(
+            jnp.asarray(q_hm),
+            jnp.asarray(k_hm),
+            jnp.asarray(v_hm),
+            jnp.asarray(nan_stats),
+        ),
+        dtype=np.float32,
+    ).reshape(outer, s_total, heads, head_dim)
+    np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-4)

@@ -282,12 +282,110 @@ def ring_fixed_m_operands(
     return mk_arr, all_fixed_global
 
 
+def ring_fixed_m_operands_from_stats(
+    stats_local: jax.Array,
+    *,
+    head_dim: int,
+    score_scale: float,
+    ring_axis: str,
+    kv_seq_len: int,
+    uly_axis: str | None = None,
+    gate: float = FIXED_M_SAFE_BOUND,
+    v_max_bound: float = RING_V_MAX_BOUND,
+) -> tuple[jax.Array, jax.Array]:
+    """Computes ring-global 1-pass fixed-m metadata from precomputed local QKV stats.
+
+    Avoids re-reading full Q/K/V tensors from HBM after the Ulysses all-to-all by
+    exchanging only the compact ``(B, H, C)`` float32 statistics tensor produced
+    inside ``qkv_norm_rope_bhsd``:
+
+    - ``stats_local[..., :head_dim]``: masked sum of local K rows (float32).
+    - ``stats_local[..., head_dim]``: masked max local ``||q||_2^2`` (float32).
+    - ``stats_local[..., head_dim + 1]``: masked max local ``||k||_2^2`` (float32).
+    - ``stats_local[..., head_dim + 2]``: masked max local ``|v|`` (float32).
+
+    Uses ``lax.all_to_all`` over ``uly_axis`` (when ``uly_size > 1``) with zero
+    ``lax.axis_index`` / ``stablehlo.partition_id`` calls so TorchTPU's SPMD
+    partitioner compiles it cleanly.
+    """
+    stats = stats_local.astype(jnp.float32)
+    if stats.ndim == 2:
+        stats = stats[None]
+    if stats.ndim != 3:
+        raise ValueError(
+            f"precomputed_stats must have shape (B, H, C) or (H, C), got {stats.shape}"
+        )
+    batch, heads, cols = stats.shape
+    if cols < head_dim + 3:
+        raise ValueError(
+            f"precomputed_stats last dim must be >= head_dim + 3 ({head_dim + 3}), "
+            f"got {cols}"
+        )
+    if kv_seq_len <= 0:
+        raise ValueError(f"kv_seq_len must be positive, got {kv_seq_len}")
+
+    uly_size = lax.axis_size(uly_axis) if uly_axis is not None else 1
+    if heads % uly_size != 0:
+        raise ValueError(f"heads={heads} must be divisible by uly_size={uly_size}")
+    heads_per_uly = heads // uly_size
+
+    if uly_size > 1:
+        assert uly_axis is not None
+        if batch == 1:
+            gathered = lax.all_to_all(
+                stats[0].reshape(uly_size, heads_per_uly, cols),
+                uly_axis,
+                split_axis=0,
+                concat_axis=0,
+                tiled=False,
+            )[None]
+        else:
+            gathered = lax.all_to_all(
+                stats.reshape(batch, uly_size, heads_per_uly, cols),
+                uly_axis,
+                split_axis=1,
+                concat_axis=1,
+                tiled=False,
+            )
+    else:
+        gathered = stats[:, None, :, :]
+
+    k_sum_ring = gathered[:, :, :, :head_dim].sum(axis=1)
+    k_mean_local = k_sum_ring / float(kv_seq_len)
+    k_mean_global = lax.pmean(k_mean_local, axis_name=ring_axis)
+    kn_mean_norm = jnp.sqrt((k_mean_global**2).sum(axis=-1)).max(axis=0)
+
+    q_sq_max = gathered[:, :, :, head_dim].max(axis=(0, 1))
+    qn_max = jnp.sqrt(q_sq_max)
+    if score_scale != 1.0:
+        qn_max = qn_max * abs(score_scale)
+
+    k_sq_max_local = gathered[:, :, :, head_dim + 1].max(axis=(0, 1))
+    v_abs_max_local = gathered[:, :, :, head_dim + 2].max(axis=(0, 1))
+    kv_max_global = lax.pmax(
+        jnp.stack([k_sq_max_local, v_abs_max_local], axis=0),
+        axis_name=ring_axis,
+    )
+    kn_max = jnp.sqrt(kv_max_global[0])
+    v_ok = kv_max_global[1] <= v_max_bound
+
+    m_bound = qn_max * kn_max
+    gate_bound = qn_max * (kn_max + kn_mean_norm)
+    head_ok = (gate_bound <= gate) & v_ok
+    mk_arr = jnp.stack([jnp.ceil(m_bound), head_ok.astype(jnp.float32)])
+
+    all_fixed_local = jnp.all(head_ok).astype(jnp.int32)
+    all_fixed_global = lax.pmin(all_fixed_local, axis_name=ring_axis) > 0
+    return mk_arr, all_fixed_global
+
+
 def ring_flash_attention_bhsd(
     q: jax.Array,
     k: jax.Array,
     v: jax.Array,
     *,
     ring_axis: str = "ring",
+    uly_axis: str | None = None,
     scale: float | None = None,
     q_seq_len: int | None = None,
     kv_seq_len: int | None = None,
@@ -300,6 +398,7 @@ def ring_flash_attention_bhsd(
     gate: float = FIXED_M_SAFE_BOUND,
     v_max_bound: float = RING_V_MAX_BOUND,
     v_ok: jax.Array | None = None,
+    precomputed_stats: jax.Array | None = None,
     interpret: bool = False,
     output_uly_split: int = 1,
     residual_fn: Callable[..., tuple[jax.Array, jax.Array, jax.Array]] = (
@@ -404,19 +503,36 @@ def ring_flash_attention_bhsd(
             kwargs["skip_uniform_cond"] = True
         return residual_fn(q_in, k_in, v_in, **kwargs)
 
-    mk_arr, all_fixed_global = ring_fixed_m_operands(
-        q,
-        k,
-        v,
-        score_scale=score_scale,
-        ring_axis=ring_axis,
-        gate=gate,
-        v_max_bound=v_max_bound,
-        v_ok=v_ok,
-        seq_axis=2,
-        q_seq_len=q_seq_len,
-        kv_seq_len=kv_seq_len,
-    )
+    if precomputed_stats is not None:
+        if q.shape[1] != k.shape[1]:
+            raise ValueError(
+                "precomputed_stats requires equal Q and KV head counts, "
+                f"got {q.shape[1]} vs {k.shape[1]}"
+            )
+        mk_arr, all_fixed_global = ring_fixed_m_operands_from_stats(
+            precomputed_stats,
+            head_dim=head_dim,
+            score_scale=score_scale,
+            ring_axis=ring_axis,
+            uly_axis=uly_axis,
+            kv_seq_len=kv_orig_len,
+            gate=gate,
+            v_max_bound=v_max_bound,
+        )
+    else:
+        mk_arr, all_fixed_global = ring_fixed_m_operands(
+            q,
+            k,
+            v,
+            score_scale=score_scale,
+            ring_axis=ring_axis,
+            gate=gate,
+            v_max_bound=v_max_bound,
+            v_ok=v_ok,
+            seq_axis=2,
+            q_seq_len=q_seq_len,
+            kv_seq_len=kv_seq_len,
+        )
 
     if ring_size == 1:
 

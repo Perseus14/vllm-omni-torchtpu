@@ -33,6 +33,7 @@ from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
 from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
     RING_FIXED_M_ENV,
     ring_fixed_m_operands,
+    ring_fixed_m_operands_from_stats,
     ring_flash_attention_bhsd,
     ring_flash_attention_bshd,
 )
@@ -653,3 +654,217 @@ def test_ring_flash_attention_output_uly_split_exact(
         .reshape(b, h, s_total, d)
     )
     assert np.array_equal(reshaped, base)
+
+
+def _compute_local_qkv_stats(
+    q: np.ndarray,
+    k: np.ndarray,
+    v: np.ndarray,
+    *,
+    valid_local_len: int,
+    cols: int,
+) -> np.ndarray:
+    """Reference local (B, H, C) f32 stats matching qkv_norm_rope_bhsd contract."""
+    # Inputs have shape (B, H, S_local, D).
+    b, h, s_local, d = q.shape
+    assert cols >= d + 3
+    out = np.zeros((b, h, cols), dtype=np.float32)
+    if valid_local_len <= 0:
+        return out
+    qv = q[:, :, :valid_local_len, :].astype(np.float32)
+    kv = k[:, :, :valid_local_len, :].astype(np.float32)
+    vv = v[:, :, :valid_local_len, :].astype(np.float32)
+    out[:, :, :d] = kv.sum(axis=2)
+    out[:, :, d] = (qv * qv).sum(axis=-1).max(axis=2)
+    out[:, :, d + 1] = (kv * kv).sum(axis=-1).max(axis=2)
+    out[:, :, d + 2] = np.abs(vv).max(axis=(2, 3))
+    return out
+
+
+@pytest.mark.parametrize("padded", [False, True])
+@pytest.mark.parametrize("uly_size", [1, 2])
+@pytest.mark.parametrize("cols_mode", ["min", "aligned"])
+def test_ring_fixed_m_operands_from_stats_exact_parity(
+    padded: bool, uly_size: int, cols_mode: str
+) -> None:
+    """``ring_fixed_m_operands_from_stats`` matches 1-pass operands exactly."""
+    rng = np.random.default_rng(4242 + int(padded) * 10 + uly_size)
+    ring_size = 2
+    b, h, d = 1, 8, 32
+    shard_real = 24
+    pad_per_ring = 8 if padded else 0
+    shard_buf = shard_real + pad_per_ring
+    s_local = shard_buf // uly_size
+    cols = d + 3 if cols_mode == "min" else 2 * d
+    scale = 1.0 / math.sqrt(d)
+    score_scale = scale * LOG2_E
+
+    q_real = rng.normal(0.0, 0.5, (b, h, ring_size * shard_real, d)).astype(np.float32)
+    k_real = (
+        rng.normal(0.0, 0.5, (b, h, ring_size * shard_real, d)) + 1.5
+    ).astype(np.float32)
+    v_real = rng.normal(0.0, 0.5, (b, h, ring_size * shard_real, d)).astype(np.float32)
+
+    def _pad(x: np.ndarray, sentinel: float) -> np.ndarray:
+        shards = np.split(x, ring_size, axis=2)
+        if pad_per_ring == 0:
+            return np.stack(shards, axis=1)
+        pad_blk = np.full((b, h, pad_per_ring, d), sentinel, dtype=np.float32)
+        pad_blk[:, :, -2:, :] = np.nan
+        return np.stack(
+            [np.concatenate([s, pad_blk], axis=2) for s in shards], axis=1
+        )
+
+    # Shape: (b, ring, h, shard_buf, d)
+    q_r = _pad(q_real, 1e3)
+    k_r = _pad(k_real, 1e3)
+    v_r = _pad(v_real, 1e4)
+
+    # Per-(ring, uly) stats matching valid_local_len = clamp(shard_real - u*s_local).
+    stats_ru = np.zeros((b, ring_size, uly_size, h, cols), dtype=np.float32)
+    for r in range(ring_size):
+        for u in range(uly_size):
+            vlen = max(0, min(s_local, shard_real - u * s_local))
+            sl = slice(u * s_local, (u + 1) * s_local)
+            stats_ru[:, r, u] = _compute_local_qkv_stats(
+                q_r[:, r, :, sl, :],
+                k_r[:, r, :, sl, :],
+                v_r[:, r, :, sl, :],
+                valid_local_len=vlen,
+                cols=cols,
+            )
+
+    # Shard heads across uly for reference post-all_to_all Q/K/V:
+    # (b, ring, uly, h // uly, shard_buf, d)
+    q_ref_in = q_r.reshape(b, ring_size, uly_size, h // uly_size, shard_buf, d)
+    k_ref_in = k_r.reshape(b, ring_size, uly_size, h // uly_size, shard_buf, d)
+    v_ref_in = v_r.reshape(b, ring_size, uly_size, h // uly_size, shard_buf, d)
+
+    devs = jax.devices()
+    need = ring_size * uly_size
+    if len(devs) < need:
+        pytest.skip(f"Need {need} JAX devices, found {len(devs)}")
+    mesh = Mesh(np.array(devs[:need]).reshape(ring_size, uly_size), ("ring", "uly"))
+    spec_qkv = PartitionSpec(None, "ring", "uly", None, None, None)
+    spec_st = PartitionSpec(None, "ring", "uly", None, None)
+
+    @functools.partial(
+        jax.shard_map,
+        mesh=mesh,
+        in_specs=(spec_qkv, spec_qkv, spec_qkv, spec_st),
+        out_specs=(
+            PartitionSpec("ring", "uly", None, None),
+            PartitionSpec("ring", "uly"),
+            PartitionSpec("ring", "uly", None, None),
+            PartitionSpec("ring", "uly"),
+        ),
+        check_vma=False,
+    )
+    def _compare(q_s, k_s, v_s, st_s):
+        mk_ref, ok_ref = ring_fixed_m_operands(
+            q_s[:, 0, 0],
+            k_s[:, 0, 0],
+            v_s[:, 0, 0],
+            score_scale=score_scale,
+            ring_axis="ring",
+            kv_seq_len=shard_real if padded else None,
+            one_pass=True,
+        )
+        mk_st, ok_st = ring_fixed_m_operands_from_stats(
+            st_s[:, 0, 0],
+            head_dim=d,
+            score_scale=score_scale,
+            ring_axis="ring",
+            uly_axis="uly",
+            kv_seq_len=shard_real,
+        )
+        return (
+            mk_ref[None, None],
+            ok_ref[None, None],
+            mk_st[None, None],
+            ok_st[None, None],
+        )
+
+    mk_ref, ok_ref, mk_st, ok_st = jax.jit(_compare)(
+        jnp.asarray(q_ref_in),
+        jnp.asarray(k_ref_in),
+        jnp.asarray(v_ref_in),
+        jnp.asarray(stats_ru),
+    )
+    np.testing.assert_array_equal(np.asarray(ok_st), np.asarray(ok_ref))
+    np.testing.assert_allclose(np.asarray(mk_st), np.asarray(mk_ref), rtol=0, atol=0)
+
+
+def test_ring_fixed_m_operands_from_stats_large_v_fails_closed() -> None:
+    """Real token |V|>256 on uly_rank=1 flips all_fixed_global=False for its head."""
+    rng = np.random.default_rng(7777)
+    ring_size, uly_size = 2, 2
+    b, h, d = 1, 8, 32
+    shard_real, pad_per_ring = 24, 8
+    s_local = (shard_real + pad_per_ring) // uly_size
+    cols = 2 * d
+    score_scale = (1.0 / math.sqrt(d)) * LOG2_E
+
+    q = rng.normal(0.0, 0.4, (b, ring_size, h, shard_real + pad_per_ring, d)).astype(
+        np.float32
+    )
+    k = rng.normal(0.0, 0.4, (b, ring_size, h, shard_real + pad_per_ring, d)).astype(
+        np.float32
+    )
+    v = rng.normal(0.0, 0.4, (b, ring_size, h, shard_real + pad_per_ring, d)).astype(
+        np.float32
+    )
+    # Outlier |V|=300 at last valid token (idx=23 -> uly_rank=1) on head 5, ring 1.
+    v[0, 1, 5, shard_real - 1, 0] = 300.0
+    # Extreme NaN in pad tail must NOT corrupt any other head.
+    v[:, :, :, shard_real:, :] = np.nan
+
+    stats_ru = np.zeros((b, ring_size, uly_size, h, cols), dtype=np.float32)
+    for r in range(ring_size):
+        for u in range(uly_size):
+            vlen = max(0, min(s_local, shard_real - u * s_local))
+            sl = slice(u * s_local, (u + 1) * s_local)
+            stats_ru[:, r, u] = _compute_local_qkv_stats(
+                q[:, r, :, sl, :],
+                k[:, r, :, sl, :],
+                v[:, r, :, sl, :],
+                valid_local_len=vlen,
+                cols=cols,
+            )
+
+    devs = jax.devices()
+    if len(devs) < 4:
+        pytest.skip(f"Need 4 JAX devices, found {len(devs)}")
+    mesh = Mesh(np.array(devs[:4]).reshape(ring_size, uly_size), ("ring", "uly"))
+
+    @functools.partial(
+        jax.shard_map,
+        mesh=mesh,
+        in_specs=PartitionSpec(None, "ring", "uly", None, None),
+        out_specs=(
+            PartitionSpec("ring", "uly", None, None),
+            PartitionSpec("ring", "uly"),
+        ),
+        check_vma=False,
+    )
+    def _inspect(st_s):
+        mk, ok = ring_fixed_m_operands_from_stats(
+            st_s[:, 0, 0],
+            head_dim=d,
+            score_scale=score_scale,
+            ring_axis="ring",
+            uly_axis="uly",
+            kv_seq_len=shard_real,
+        )
+        return mk[None, None], ok[None, None]
+
+    mk_np, ok_np = jax.jit(_inspect)(jnp.asarray(stats_ru))
+    mk_np = np.asarray(mk_np)
+    ok_np = np.asarray(ok_np)
+    # uly_rank=0 owns heads 0..3 (clean) -> all_fixed_global=True.
+    assert np.all(ok_np[:, 0])
+    assert np.all(mk_np[:, 0, 1, :] == 1.0)
+    # uly_rank=1 owns heads 4..7; head 5 (local 1) has |V|=300 -> False on both ranks.
+    assert np.all(~ok_np[:, 1])
+    assert np.all(mk_np[:, 1, 1, 1] == 0.0)
+    assert np.all(mk_np[:, 1, 1, [0, 2, 3]] == 1.0)

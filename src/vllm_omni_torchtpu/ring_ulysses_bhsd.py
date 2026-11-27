@@ -103,6 +103,7 @@ def _ring_ulysses_attention_body(
     kv_seq_len: int | None = None,
     use_fixed_m: bool | None = None,
     output_slice_a2a: bool | None = None,
+    precomputed_stats: jax.Array | None = None,
     residual_fn: Callable[..., tuple[jax.Array, jax.Array, jax.Array]] = (
         residual_flash_attention_bhsd
     ),
@@ -150,12 +151,13 @@ def _ring_ulysses_attention_body(
         v_for_check = qkv[:, 2 * inner : 3 * inner]
         vh = v_for_check.reshape(s_local, heads, head_dim).transpose(1, 0, 2)
 
-    # When unpadded (kv_seq_len is None), compute the cross-(ring, uly) |V|
-    # safety verdict pre-all_to_all. Avoid lax.axis_index here: TorchTPU's
-    # pallas.jax_op SPMD partitioner rejects stablehlo.partition_id, so padded
-    # runs compute masked v_ok post-all_to_all inside ring_fixed_m_operands.
+    # When unpadded (kv_seq_len is None) and no precomputed_stats were supplied,
+    # compute the cross-(ring, uly) |V| safety verdict pre-all_to_all. Avoid
+    # lax.axis_index here: TorchTPU's pallas.jax_op SPMD partitioner rejects
+    # stablehlo.partition_id, so padded runs compute masked v_ok post-all_to_all
+    # inside ring_fixed_m_operands (or consume precomputed_stats directly).
     precomputed_v_ok: jax.Array | None = None
-    if kv_seq_len is None:
+    if kv_seq_len is None and precomputed_stats is None:
         v_max_local = jnp.max(jnp.abs(v_for_check)).astype(jnp.float32)
         v_max_global = lax.pmax(v_max_local, axis_name=(ring_axis, uly_axis))
         precomputed_v_ok = v_max_global <= RING_V_MAX_BOUND
@@ -182,11 +184,15 @@ def _ring_ulysses_attention_body(
         kh[None],
         vh[None],
         ring_axis=ring_axis,
+        uly_axis=uly_axis,
         scale=scale,
         kv_seq_len=kv_seq_len,
         use_fixed_m=use_fixed_m,
         qk_prescaled=qk_prescaled,
         v_ok=precomputed_v_ok,
+        precomputed_stats=(
+            precomputed_stats[None] if precomputed_stats is not None else None
+        ),
         output_uly_split=uly_size if use_slice_a2a else 1,
         residual_fn=residual_fn,
     )
@@ -224,6 +230,7 @@ def _ring_ulysses_attention_op(
     kv_seq_len: int | None,
     v_head_major: bool = False,
     output_slice_a2a: bool = False,
+    has_precomputed_stats: bool = False,
 ) -> Any:
     """Builds the fused 2D (outer, ring, uly) Ulysses + Ring torch custom op."""
     if output_slice_a2a:
@@ -239,6 +246,81 @@ def _ring_ulysses_attention_op(
     spec_qk = PartitionSpec("batch", "ring", "uly", None, None, None)
     spec_2d = PartitionSpec("batch", "ring", "uly", None, None)
     spec_v = spec_qk if v_head_major else spec_2d
+
+    v_tag = "_vhm" if v_head_major else ""
+    sa_tag = "_sa" if output_slice_a2a else ""
+    st_tag = "_st" if has_precomputed_stats else ""
+    op_name = (
+        f"pallas::wan_ring_ulysses_bhsd_{outer_size}_{ring_size}_{uly_size}"
+        f"_{heads}_{head_dim}_{'hm' if qk_head_major else 'sm'}"
+        f"_{'ps' if qk_prescaled else 'ns'}_{kv_seq_len or 0}"
+        f"{v_tag}{sa_tag}{st_tag}"
+    )
+
+    if has_precomputed_stats:
+
+        def _body_stats(
+            q: jax.Array,
+            k: jax.Array,
+            qkv: jax.Array,
+            stats: jax.Array,
+            scale: float,
+        ) -> jax.Array:
+            out = _ring_ulysses_attention_body(
+                q[0, 0, 0],
+                k[0, 0, 0],
+                qkv[0, 0, 0],
+                heads=heads,
+                head_dim=head_dim,
+                scale=scale,
+                ring_axis="ring",
+                uly_axis="uly",
+                qk_head_major=qk_head_major,
+                v_head_major=v_head_major,
+                qk_prescaled=qk_prescaled,
+                kv_seq_len=kv_seq_len,
+                output_slice_a2a=output_slice_a2a,
+                precomputed_stats=stats[0, 0, 0],
+            )
+            return out[None, None, None]
+
+        def _fn_stats(
+            q: jax.Array,
+            k: jax.Array,
+            qkv: jax.Array,
+            stats: jax.Array,
+            scale: float,
+        ) -> jax.Array:
+            return jax.shard_map(
+                functools.partial(_body_stats, scale=scale),
+                mesh=mesh,
+                in_specs=(spec_qk, spec_qk, spec_v, spec_2d),
+                out_specs=spec_2d,
+                check_vma=False,
+            )(q, k, qkv, stats)
+
+        # jax_op's stub types partition specs as tuple[tuple[str, ...], ...].
+        # pyrefly: ignore[no-matching-overload]
+        op = pallas.jax_op(
+            op_name,
+            _fn_stats,
+            mesh=mesh,
+            input_partition_specs=(spec_qk, spec_qk, spec_v, spec_2d, None),
+            output_partition_specs=(spec_2d,),
+        )
+        if v_head_major:
+            op.register_fake(
+                lambda q, k, v, stats, scale: v.new_empty(
+                    (*v.shape[:3], v.shape[4], v.shape[3] * v.shape[5])
+                )
+            )
+        else:
+            op.register_fake(
+                lambda q, k, qkv, stats, scale: qkv.new_empty(
+                    (*qkv.shape[:4], qkv.shape[4] // 3)
+                )
+            )
+        return op
 
     def _body(q: jax.Array, k: jax.Array, qkv: jax.Array, scale: float) -> jax.Array:
         out = _ring_ulysses_attention_body(
@@ -267,13 +349,6 @@ def _ring_ulysses_attention_op(
             check_vma=False,
         )(q, k, qkv)
 
-    v_tag = "_vhm" if v_head_major else ""
-    sa_tag = "_sa" if output_slice_a2a else ""
-    op_name = (
-        f"pallas::wan_ring_ulysses_bhsd_{outer_size}_{ring_size}_{uly_size}"
-        f"_{heads}_{head_dim}_{'hm' if qk_head_major else 'sm'}"
-        f"_{'ps' if qk_prescaled else 'ns'}_{kv_seq_len or 0}{v_tag}{sa_tag}"
-    )
     # jax_op's stub types partition specs as tuple[tuple[str, ...], ...].
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
@@ -443,6 +518,7 @@ def ring_ulysses_flash_attention(
     *,
     qk_prescaled: bool = False,
     value_bhsd: torch.Tensor | None = None,
+    precomputed_stats: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Fused 2D Ulysses + Ring self-attention for one ``WanSelfAttention`` call.
 
@@ -458,6 +534,9 @@ def ring_ulysses_flash_attention(
         value_bhsd: Optional pre-transposed head-major V ``(1, H, S_local, D)``
             from ``qkv_norm_rope_bhsd``; when set, bypasses V slicing/transpose
             and lets XLA free ``qkv`` immediately.
+        precomputed_stats: Optional ``(1, H, C)`` float32 local QKV statistics
+            (``C >= D + 3``) computed inside ``qkv_norm_rope_bhsd``; when set,
+            eliminates post-all-to-all Q/K/V HBM reduction passes.
 
     Returns:
         Pre-``to_out`` attention output ``(1, S_local, H * D)``.
@@ -480,6 +559,16 @@ def ring_ulysses_flash_attention(
         and value_bhsd.shape[2] == s_local
         and value_bhsd.shape[3] == head_dim
     )
+    if precomputed_stats is not None and (
+        precomputed_stats.ndim != 3
+        or precomputed_stats.shape[0] != 1
+        or precomputed_stats.shape[1] != heads
+        or precomputed_stats.shape[2] < head_dim + 3
+    ):
+        raise ValueError(
+            "precomputed_stats must have shape (1, heads, C) with "
+            f"C >= head_dim + 3 ({head_dim + 3}), got {tuple(precomputed_stats.shape)}"
+        )
     kv_seq_len = _ring_padded_kv_seq_len(
         s_local, ring_size=ring_size, uly_size=uly_size
     )
@@ -497,6 +586,7 @@ def ring_ulysses_flash_attention(
         kv_seq_len,
         v_head_major=v_head_major,
         output_slice_a2a=output_slice_a2a,
+        has_precomputed_stats=precomputed_stats is not None,
     )
     qk_shape = (
         (1, 1, 1, heads, s_local, head_dim)
@@ -516,12 +606,24 @@ def ring_ulysses_flash_attention(
         if v_head_major and value_bhsd is not None
         else qkv.reshape(1, 1, 1, s_local, width)
     )
-    out = op(
-        query.reshape(qk_shape),
-        key.reshape(qk_shape),
-        v_arg,
-        float(scale),
-    )
+    if precomputed_stats is not None:
+        stats_arg = precomputed_stats.reshape(
+            1, 1, 1, heads, precomputed_stats.shape[2]
+        )
+        out = op(
+            query.reshape(qk_shape),
+            key.reshape(qk_shape),
+            v_arg,
+            stats_arg,
+            float(scale),
+        )
+    else:
+        out = op(
+            query.reshape(qk_shape),
+            key.reshape(qk_shape),
+            v_arg,
+            float(scale),
+        )
     return out.reshape(1, s_local, heads * head_dim)
 
 
