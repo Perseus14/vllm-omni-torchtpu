@@ -159,11 +159,19 @@ def apply_omni_model_specific_patches() -> None:
     from vllm_omni_torchtpu.kernels.megakernels.block_persistent import (
         patch_wan_scan_blocks,
     )
+    from vllm_omni_torchtpu.kernels.megakernels.cross_attn_subblock import (
+        patch_wan_cross_attn_subblock,
+    )
     from vllm_omni_torchtpu.patches.wan_batch_text_encode import (
         patch_wan_batch_text_encode,
     )
+    from vllm_omni_torchtpu.patches.wan_nondit_dispatch import (
+        patch_wan_nondit_dispatch,
+    )
 
     patch_wan_batch_text_encode()
+    patch_wan_nondit_dispatch()
+    patch_wan_cross_attn_subblock()
     patch_wan_scan_blocks()
     _patch_wan_dit_compiler_options()
 
