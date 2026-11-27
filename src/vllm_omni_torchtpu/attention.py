@@ -30,8 +30,9 @@ import torch
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch_tpu._internal import pallas
 from vllm_omni.diffusion.attention.backends.sdpa import SDPABackend, SDPAImpl
-from vllm_torchtpu.kernels.diffusion_attention.kernel import flash_attention_bshd
 from vllm_torchtpu.logger import init_logger
+
+from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import flash_attention_bshd
 
 logger = init_logger(__name__)
 
@@ -94,15 +95,20 @@ class TpuSDPABackend(SDPABackend):
 
 
 @run_once
-def _flash_attention_op():
+def _flash_attention_op(qk_prescaled: bool = False):
     """Builds the torch custom op wrapping the Pallas kernel (once, eagerly)."""
+    op_name = (
+        "pallas::diffusion_flash_attention_prescaled"
+        if qk_prescaled
+        else "pallas::diffusion_flash_attention"
+    )
 
     def diffusion_flash_attention(
         q: jax.Array, k: jax.Array, v: jax.Array, scale: float
     ) -> jax.Array:
-        return flash_attention_bshd(q, k, v, scale=scale)
+        return flash_attention_bshd(q, k, v, scale=scale, qk_prescaled=qk_prescaled)
 
-    op = pallas.jax_op("pallas::diffusion_flash_attention", diffusion_flash_attention)
+    op = pallas.jax_op(op_name, diffusion_flash_attention)
     op.register_fake(lambda q, k, v, scale: q.new_empty((*q.shape[:3], v.shape[-1])))
     return op
 
@@ -112,8 +118,9 @@ class TpuFlashAttentionImpl(TpuSDPAImpl):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        # Build the op outside any compiled region.
-        self._op = _flash_attention_op()
+        # Build the ops outside any compiled region.
+        self._op = _flash_attention_op(False)
+        self._prescaled_op = _flash_attention_op(True)
 
     def _needs_sdpa_fallback(
         self,
@@ -154,7 +161,12 @@ class TpuFlashAttentionImpl(TpuSDPAImpl):
             )
         if self._needs_sdpa_fallback(query, key, attn_metadata):
             return super().forward(query, key, value, attn_metadata)
-        return self._op(query, key, value, self.softmax_scale)
+        op = (
+            self._prescaled_op
+            if getattr(self, "_tpu_qk_prescaled", False)
+            else self._op
+        )
+        return op(query, key, value, self.softmax_scale)
 
 
 class TpuFlashAttentionBackend(SDPABackend):
