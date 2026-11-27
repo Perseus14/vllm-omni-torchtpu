@@ -1007,11 +1007,21 @@ def _splash_attention_uly_split_forward(
     tail_lens: tuple[int, ...],
     score_scale: float,
     uniform_fixed_m: bool,
+    o_init: jax.Array | None = None,
+    l_init: jax.Array | None = None,
+    emit_norm_dtype: Any | None = None,
     disable_bounds_checks: bool | None = None,
     skip_device_barrier: bool | None = None,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """5D-grid native Ulysses-split splash kernel over ``(U * H_u, S_local, D)``."""
+    if (o_init is None) != (l_init is None):
+        raise ValueError("o_init and l_init must either both be set or both be None")
+    has_init = o_init is not None and l_init is not None
+    emit_norm = emit_norm_dtype is not None
+    if (has_init or emit_norm) and not uniform_fixed_m:
+        raise ValueError("o_init and emit_norm_dtype require uniform_fixed_m=True")
+
     total_q_heads, s_local, head_dim_qk = q.shape
     total_kv_heads, _, head_dim_v = v.shape
     num_q_heads = total_q_heads // uly_size
@@ -1062,11 +1072,21 @@ def _splash_attention_uly_split_forward(
         sv_dims = (((0,), (0,)), ((), ()))
         idx = 0
         if has_tail:
-            kt_ref, vt_ref = refs[0], refs[1]
-            idx = 2
+            kt_ref, vt_ref = refs[idx], refs[idx + 1]
+            idx += 2
         else:
             kt_ref = vt_ref = None
-        if skip_m:
+        if has_init:
+            oi_ref, li_ref = refs[idx], refs[idx + 1]
+            idx += 2
+        else:
+            oi_ref = li_ref = None
+        if emit_norm:
+            m_sc = None
+            l_sc, o_sc, o_out = refs[idx : idx + 3]
+            m_out = None
+            l_out = None
+        elif skip_m:
             m_sc = None
             l_sc, o_sc, o_out, l_out = refs[idx : idx + 4]
             m_out = None
@@ -1189,10 +1209,30 @@ def _splash_attention_uly_split_forward(
                     def tail_online():
                         _run_tail(False)
 
-            o_out[...] = o_sc[...]
-            if m_out is not None and m_sc is not None:
-                m_out[...] = m_sc[...]
-            l_out[...] = l_sc[...]
+            if emit_norm:
+                if has_init:
+                    assert oi_ref is not None and li_ref is not None
+                    o_tot = o_sc[...] + oi_ref[...]
+                    l_tot = l_sc[...] + li_ref[...]
+                else:
+                    o_tot = o_sc[...]
+                    l_tot = l_sc[...]
+                l_safe = jnp.maximum(l_tot, LSE_EPS)
+                inv_l = 1.0 / l_safe
+                o_norm = jnp.where(l_tot[0:1, :] > 0.0, o_tot * inv_l[0:1, :], 0.0)
+                o_out[...] = o_norm.astype(emit_norm_dtype)
+            else:
+                if has_init:
+                    assert oi_ref is not None and li_ref is not None
+                    o_out[...] = o_sc[...] + oi_ref[...]
+                    assert l_out is not None
+                    l_out[...] = l_sc[...] + li_ref[...]
+                else:
+                    o_out[...] = o_sc[...]
+                    if m_out is not None and m_sc is not None:
+                        m_out[...] = m_sc[...]
+                    assert l_out is not None
+                    l_out[...] = l_sc[...]
 
     in_specs = [
         pl.BlockSpec(
@@ -1235,7 +1275,27 @@ def _splash_attention_uly_split_forward(
     def out_map(h, uq, i, uk, j, *_):
         return (uq * num_q_heads + h, 0, i)
 
-    if skip_m:
+    if has_init:
+        in_specs.extend(
+            [
+                pl.BlockSpec((None, head_dim_v, bq), out_map),
+                pl.BlockSpec((None, NUM_SUBLANES, bq), out_map),
+            ]
+        )
+        call_args.extend([o_init, l_init])
+
+    if emit_norm:
+        out_shapes = [
+            jax.ShapeDtypeStruct((NUM_SUBLANES, bq), jnp.float32),
+            jax.ShapeDtypeStruct((head_dim_v, bq), jnp.float32),
+            jax.ShapeDtypeStruct((total_q_heads, head_dim_v, s_local), emit_norm_dtype),
+        ]
+        out_specs = [
+            pl.BlockSpec((NUM_SUBLANES, bq), lambda *_: (0, 0)),
+            pl.BlockSpec((head_dim_v, bq), lambda *_: (0, 0)),
+            pl.BlockSpec((None, head_dim_v, bq), out_map),
+        ]
+    elif skip_m:
         out_shapes = [
             jax.ShapeDtypeStruct((NUM_SUBLANES, bq), jnp.float32),
             jax.ShapeDtypeStruct((head_dim_v, bq), jnp.float32),
@@ -1296,6 +1356,9 @@ def _splash_attention_uly_split_forward(
         pallas_kwargs["interpret"] = True
 
     all_out = pl.pallas_call(_kern, **pallas_kwargs)(*call_args)
+    if emit_norm:
+        o_raw = all_out[2]
+        return o_raw, o_raw, o_raw
     if skip_m:
         o_raw, l_raw = all_out[2], all_out[3]
         return o_raw, l_raw, l_raw
@@ -1313,6 +1376,10 @@ def residual_flash_attention_uly_split_bhsd(
     kv_seq_len: int | None = None,
     uniform_fixed_m: bool = True,
     qk_prescaled: bool | None = None,
+    o_init: jax.Array | None = None,
+    l_init: jax.Array | None = None,
+    emit_norm_dtype: Any | None = None,
+    raw_l: bool = False,
     disable_bounds_checks: bool | None = None,
     skip_device_barrier: bool | None = None,
     zero_q_pad: bool | None = None,
@@ -1324,6 +1391,13 @@ def residual_flash_attention_uly_split_bhsd(
     Consumes ``(B, U * H_u, S_local, D)`` directly from ``all_to_all(split=0,
     concat=0)`` and returns ``(o_un, m, l)`` in ``(B, U * H_u, D|1, S_local)``
     with ``S_local`` minor for zero-transpose reverse ``all_to_all``.
+
+    When ``emit_norm_dtype`` is provided (requiring ``uniform_fixed_m=True``),
+    optional ``(o_init, l_init)`` from prior ring hops are added and normalized
+    in VMEM, emitting ``o`` directly in ``emit_norm_dtype`` with no extra HBM
+    pass. When ``raw_l=True`` (and ``emit_norm_dtype is None``), ``l`` keeps
+    its un-sliced ``(B, U * H_u, NUM_SUBLANES, S_local)`` shape for direct
+    handoff as ``l_init`` to the next ring hop.
     """
     _, _, s_local, head_dim = query.shape
     plan = _uly_split_plan(
@@ -1355,24 +1429,61 @@ def residual_flash_attention_uly_split_bhsd(
     k = key.astype(jnp.bfloat16)
     v = value.astype(jnp.bfloat16)
 
-    def _kernel_3d(q_3d, k_3d, v_3d):
-        return _splash_attention_uly_split_forward(
-            q_3d,
-            k_3d,
-            v_3d,
-            mk,
-            bsizes,
-            uly_size=uly_size,
-            full_tiles=full_tiles,
-            tail_lens=tail_lens,
-            score_scale=score_scale,
-            uniform_fixed_m=uniform_fixed_m,
-            disable_bounds_checks=disable_bounds_checks,
-            skip_device_barrier=skip_device_barrier,
-            interpret=interpret,
+    if o_init is not None or l_init is not None:
+        if o_init is None or l_init is None:
+            raise ValueError("o_init and l_init must either both be set or both None")
+
+        def _kernel_3d_init(q_3d, k_3d, v_3d, oi_3d, li_3d):
+            return _splash_attention_uly_split_forward(
+                q_3d,
+                k_3d,
+                v_3d,
+                mk,
+                bsizes,
+                uly_size=uly_size,
+                full_tiles=full_tiles,
+                tail_lens=tail_lens,
+                score_scale=score_scale,
+                uniform_fixed_m=uniform_fixed_m,
+                o_init=oi_3d,
+                l_init=li_3d,
+                emit_norm_dtype=emit_norm_dtype,
+                disable_bounds_checks=disable_bounds_checks,
+                skip_device_barrier=skip_device_barrier,
+                interpret=interpret,
+            )
+
+        o_raw, m_raw, l_raw = jax.vmap(
+            _kernel_3d_init, in_axes=(0, 0, 0, 0, 0), out_axes=0
+        )(q, k, v, o_init, l_init)
+    else:
+
+        def _kernel_3d(q_3d, k_3d, v_3d):
+            return _splash_attention_uly_split_forward(
+                q_3d,
+                k_3d,
+                v_3d,
+                mk,
+                bsizes,
+                uly_size=uly_size,
+                full_tiles=full_tiles,
+                tail_lens=tail_lens,
+                score_scale=score_scale,
+                uniform_fixed_m=uniform_fixed_m,
+                emit_norm_dtype=emit_norm_dtype,
+                disable_bounds_checks=disable_bounds_checks,
+                skip_device_barrier=skip_device_barrier,
+                interpret=interpret,
+            )
+
+        o_raw, m_raw, l_raw = jax.vmap(_kernel_3d, in_axes=(0, 0, 0), out_axes=0)(
+            q, k, v
         )
 
-    o_raw, m_raw, l_raw = jax.vmap(_kernel_3d, in_axes=(0, 0, 0), out_axes=0)(q, k, v)
+    if emit_norm_dtype is not None:
+        return o_raw, m_raw, l_raw
+    if raw_l:
+        return o_raw, m_raw, l_raw
     return o_raw, m_raw[:, :, 0:1, :], l_raw[:, :, 0:1, :]
 
 

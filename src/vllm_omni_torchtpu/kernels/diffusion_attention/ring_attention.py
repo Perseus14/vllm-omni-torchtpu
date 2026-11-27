@@ -61,10 +61,15 @@ from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
 
 RING_FIXED_M_ENV = "VLLM_OMNI_TPU_RING_FIXED_M"
 RING_FIXED_M_1PASS_ENV = "VLLM_OMNI_TPU_RING_FIXED_M_1PASS"
+RING_ULYSSES_FUSE_FINAL_NORM_ENV = "VLLM_OMNI_TPU_RING_ULYSSES_FUSE_FINAL_NORM"
 
 
 def ring_fixed_m_enabled() -> bool:
     return _env_flag(RING_FIXED_M_ENV)
+
+
+def ring_ulysses_fuse_final_norm_enabled() -> bool:
+    return _env_flag(RING_ULYSSES_FUSE_FINAL_NORM_ENV)
 
 
 def _seq_slices(x: jax.Array, split_u: int) -> tuple[jax.Array, ...]:
@@ -766,6 +771,7 @@ def ring_flash_attention_uly_split_bhsd(
     v_max_bound: float = RING_V_MAX_BOUND,
     v_ok: jax.Array | None = None,
     precomputed_stats: jax.Array | None = None,
+    fuse_final_norm: bool | None = None,
     interpret: bool = False,
     residual_fn: Callable[..., tuple[jax.Array, jax.Array, jax.Array]] = (
         residual_flash_attention_uly_split_bhsd
@@ -819,6 +825,13 @@ def ring_flash_attention_uly_split_bhsd(
             kv_seq_len=kv_seq_len,
         )
 
+    eff_fuse_norm = (
+        ring_ulysses_fuse_final_norm_enabled()
+        and residual_fn is residual_flash_attention_uly_split_bhsd
+        if fuse_final_norm is None
+        else bool(fuse_final_norm)
+    )
+
     def _call_residual(
         q_in: jax.Array,
         k_in: jax.Array,
@@ -826,7 +839,19 @@ def ring_flash_attention_uly_split_bhsd(
         *,
         uniform: bool,
         mk_in: jax.Array,
+        o_init: jax.Array | None = None,
+        l_init: jax.Array | None = None,
+        emit_norm_dtype: Any | None = None,
+        raw_l: bool = False,
     ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        extra: dict[str, Any] = {}
+        if o_init is not None or l_init is not None:
+            extra["o_init"] = o_init
+            extra["l_init"] = l_init
+        if emit_norm_dtype is not None:
+            extra["emit_norm_dtype"] = emit_norm_dtype
+        if raw_l:
+            extra["raw_l"] = True
         return residual_fn(
             q_in,
             k_in,
@@ -842,12 +867,18 @@ def ring_flash_attention_uly_split_bhsd(
             zero_q_pad=zero_q_pad,
             block_q_override=block_q_override,
             interpret=interpret,
+            **extra,
         )
 
     if ring_size == 1:
 
         def _single_uniform(_: None) -> jax.Array:
             mk_u = jnp.stack([mk_arr[0], jnp.ones_like(mk_arr[0])])
+            if eff_fuse_norm:
+                out, _, _ = _call_residual(
+                    q, k, v, uniform=True, mk_in=mk_u, emit_norm_dtype=q.dtype
+                )
+                return out
             o_un, _, l_un = _call_residual(q, k, v, uniform=True, mk_in=mk_u)
             l_safe = jnp.maximum(l_un, LSE_EPS)
             return jnp.where(l_un > 0.0, o_un / l_safe, 0.0).astype(q.dtype)
@@ -864,6 +895,31 @@ def ring_flash_attention_uly_split_bhsd(
     def _accumulate_scan(_: None) -> jax.Array:
         mk_uniform = jnp.stack([mk_arr[0], jnp.ones_like(mk_arr[0])])
         k_cur, v_cur = k, v
+        if eff_fuse_norm:
+            o_acc: jax.Array | None = None
+            l_acc: jax.Array | None = None
+            for hop in range(ring_size):
+                is_last = hop == ring_size - 1
+                if not is_last:
+                    k_next = lax.ppermute(k_cur, axis_name=ring_axis, perm=perm)
+                    v_next = lax.ppermute(v_cur, axis_name=ring_axis, perm=perm)
+                o_curr, _, l_curr = _call_residual(
+                    q,
+                    k_cur,
+                    v_cur,
+                    uniform=True,
+                    mk_in=mk_uniform,
+                    o_init=o_acc,
+                    l_init=l_acc,
+                    emit_norm_dtype=q.dtype if is_last else None,
+                    raw_l=not is_last,
+                )
+                o_acc, l_acc = o_curr, l_curr
+                if not is_last:
+                    k_cur, v_cur = k_next, v_next
+            assert o_acc is not None
+            return o_acc
+
         o_sum: jax.Array | None = None
         l_sum: jax.Array | None = None
         for hop in range(ring_size):

@@ -35,12 +35,14 @@ from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
 )
 from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
     RING_FIXED_M_ENV,
+    RING_ULYSSES_FUSE_FINAL_NORM_ENV,
     ring_fixed_m_operands,
     ring_fixed_m_operands_from_stats,
     ring_fixed_m_operands_uly_split,
     ring_flash_attention_bhsd,
     ring_flash_attention_bshd,
     ring_flash_attention_uly_split_bhsd,
+    ring_ulysses_fuse_final_norm_enabled,
 )
 
 
@@ -1203,3 +1205,160 @@ def test_ring_flash_attention_uly_split_bhsd_exact_parity(
         b, h, ring_size * shard_real, d
     )
     np.testing.assert_allclose(got_real, ref, rtol=1e-4, atol=1e-4)
+
+
+def test_ring_ulysses_fuse_final_norm_env_default_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """VLLM_OMNI_TPU_RING_ULYSSES_FUSE_FINAL_NORM defaults OFF."""
+    monkeypatch.delenv(RING_ULYSSES_FUSE_FINAL_NORM_ENV, raising=False)
+    assert ring_ulysses_fuse_final_norm_enabled() is False
+    monkeypatch.setenv(RING_ULYSSES_FUSE_FINAL_NORM_ENV, "0")
+    assert ring_ulysses_fuse_final_norm_enabled() is False
+    monkeypatch.setenv(RING_ULYSSES_FUSE_FINAL_NORM_ENV, "1")
+    assert ring_ulysses_fuse_final_norm_enabled() is True
+
+
+@pytest.mark.parametrize("tail_mode", ["none", "aligned", "unaligned"])
+@pytest.mark.parametrize("ring_hops", [1, 2])
+def test_splash_attention_uly_split_fused_final_norm_pallas_interpret(
+    tail_mode: str, ring_hops: int
+) -> None:
+    """Pallas interpret=True verifies fused o_init+l_init BF16 norm epilogue."""
+    mode_off = {"none": 0, "aligned": 1, "unaligned": 2}[tail_mode]
+    rng = np.random.default_rng(1400 + ring_hops * 17 + mode_off)
+    uly_size, num_q_heads, num_kv_heads, head_dim = 2, 2, 2, 16
+    bq, bkv, bkv_compute = 8, 16, 8
+    if tail_mode == "none":
+        s_local, full_tiles, tail_lens = 32, 2, (0, 0)
+    elif tail_mode == "aligned":
+        s_local, full_tiles, tail_lens = 40, 2, (8, 8)
+    else:
+        s_local, full_tiles, tail_lens = 40, 2, (8, 4)
+    s_main = full_tiles * bkv
+    scale = 1.0 / math.sqrt(head_dim)
+    score_scale = scale * LOG2_E
+
+    q_u = rng.normal(0.0, 0.5, (uly_size, num_q_heads, s_local, head_dim)).astype(
+        np.float32
+    )
+    q_bf = np.asarray(jnp.asarray(q_u, dtype=jnp.bfloat16), dtype=np.float32)
+    q_3d = jnp.asarray(
+        q_bf.reshape(uly_size * num_q_heads, s_local, head_dim), dtype=jnp.bfloat16
+    )
+
+    k_hops_3d = []
+    v_hops_3d = []
+    k_valid_all = []
+    v_valid_all = []
+    for _ in range(ring_hops):
+        k_u = rng.normal(0.0, 0.5, (uly_size, num_kv_heads, s_local, head_dim)).astype(
+            np.float32
+        )
+        v_u = rng.normal(0.0, 0.5, (uly_size, num_kv_heads, s_local, head_dim)).astype(
+            np.float32
+        )
+        k_bf = np.asarray(jnp.asarray(k_u, dtype=jnp.bfloat16), dtype=np.float32)
+        v_bf = np.asarray(jnp.asarray(v_u, dtype=jnp.bfloat16), dtype=np.float32)
+        for u, tl in enumerate(tail_lens):
+            k_valid_all.append(k_bf[u, :, : s_main + tl, :])
+            v_valid_all.append(v_bf[u, :, : s_main + tl, :])
+        k_in = k_bf.copy()
+        v_in = v_bf.copy()
+        for u, tl in enumerate(tail_lens):
+            if s_main + tl < s_local:
+                k_in[u, :, s_main + tl :, :] = np.nan
+                v_in[u, :, s_main + tl :, :] = np.nan
+        k_hops_3d.append(
+            jnp.asarray(
+                k_in.reshape(uly_size * num_kv_heads, s_local, head_dim),
+                dtype=jnp.bfloat16,
+            )
+        )
+        v_hops_3d.append(
+            jnp.asarray(
+                v_in.reshape(uly_size * num_kv_heads, s_local, head_dim),
+                dtype=jnp.bfloat16,
+            )
+        )
+
+    q_ref_in = q_bf.transpose(1, 0, 2, 3).reshape(
+        1, num_q_heads, uly_size * s_local, head_dim
+    )
+    k_ref_valid = np.concatenate(k_valid_all, axis=1)[None]
+    v_ref_valid = np.concatenate(v_valid_all, axis=1)[None]
+    ref_bhsd = _reference_attention_bhsd(
+        q_ref_in, k_ref_valid, v_ref_valid, scale=scale
+    )
+
+    mk = jnp.array([[20.0, 20.0], [1.0, 1.0]], dtype=jnp.float32)
+    bsizes = BlockSizes(bq, bkv, bkv_compute)
+
+    # Unfused reference path.
+    o_sum = None
+    l_sum = None
+    for kh, vh in zip(k_hops_3d, v_hops_3d):
+        o_h, _, l_h = _splash_attention_uly_split_forward(
+            q_3d,
+            kh,
+            vh,
+            mk,
+            bsizes,
+            uly_size=uly_size,
+            full_tiles=full_tiles,
+            tail_lens=tail_lens,
+            score_scale=score_scale,
+            uniform_fixed_m=True,
+            disable_bounds_checks=False,
+            skip_device_barrier=False,
+            interpret=True,
+        )
+        o_sum = o_h if o_sum is None else o_sum + o_h
+        l_sum = l_h if l_sum is None else l_sum + l_h
+    assert o_sum is not None and l_sum is not None
+    l_safe = jnp.maximum(l_sum[:, 0:1, :], LSE_EPS)
+    unfused_bf16 = jnp.where(l_sum[:, 0:1, :] > 0.0, o_sum / l_safe, 0.0).astype(
+        jnp.bfloat16
+    )
+
+    # Fused epilogue path.
+    o_acc: jax.Array | None = None
+    l_acc: jax.Array | None = None
+    for hop_idx, (kh, vh) in enumerate(zip(k_hops_3d, v_hops_3d)):
+        is_last = hop_idx == ring_hops - 1
+        o_curr, _, l_curr = _splash_attention_uly_split_forward(
+            q_3d,
+            kh,
+            vh,
+            mk,
+            bsizes,
+            uly_size=uly_size,
+            full_tiles=full_tiles,
+            tail_lens=tail_lens,
+            score_scale=score_scale,
+            uniform_fixed_m=True,
+            o_init=o_acc,
+            l_init=l_acc,
+            emit_norm_dtype=jnp.bfloat16 if is_last else None,
+            disable_bounds_checks=False,
+            skip_device_barrier=False,
+            interpret=True,
+        )
+        o_acc, l_acc = o_curr, l_curr
+    assert o_acc is not None
+    assert o_acc.dtype == jnp.bfloat16
+    assert np.all(np.isfinite(np.asarray(o_acc, dtype=np.float32)))
+    np.testing.assert_allclose(
+        np.asarray(o_acc, dtype=np.float32),
+        np.asarray(unfused_bf16, dtype=np.float32),
+        rtol=0.0,
+        atol=0.0,
+    )
+
+    got_bhsd = (
+        np.asarray(o_acc, dtype=np.float32)
+        .reshape(uly_size, num_q_heads, head_dim, s_local)
+        .transpose(1, 0, 3, 2)
+        .reshape(1, num_q_heads, uly_size * s_local, head_dim)
+    )
+    np.testing.assert_allclose(got_bhsd, ref_bhsd, rtol=2e-2, atol=2e-2)
