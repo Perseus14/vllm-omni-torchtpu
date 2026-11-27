@@ -94,10 +94,7 @@ def wan_mk_xattn_chain_enabled() -> bool:
 
 
 def wan_mk_to_out_res2_enabled() -> bool:
-    raw = os.environ.get(WAN_MK_TO_OUT_RES2_ENV)
-    if raw is not None and raw.strip() != "":
-        return _env_flag(WAN_MK_TO_OUT_RES2_ENV)
-    return wan_mk_oproj_xattn_enabled()
+    return _env_flag(WAN_MK_TO_OUT_RES2_ENV)
 
 
 def wan_mk_oproj_reva2a_enabled() -> bool:
