@@ -72,6 +72,7 @@ _SV_DIM_NUMBERS = (((0,), (0,)), ((), ()))
 _TN_DIM_NUMBERS = (((0,), (0,)), ((), ()))
 
 WAN_MK_XATTN_CHAIN_ENV = "VLLM_OMNI_TPU_WAN_MK_XATTN_CHAIN"
+WAN_MK_TO_OUT_RES2_ENV = "VLLM_OMNI_TPU_WAN_MK_TO_OUT_RES2"
 WAN_MK_OPROJ_REVA2A_ENV = "VLLM_OMNI_TPU_WAN_MK_OPROJ_REVA2A"
 WAN_MK_OPROJ_XATTN_ENV = "VLLM_OMNI_TPU_WAN_MK_OPROJ_XATTN"
 WAN_MK_OPROJ_SPLIT_ENV = "VLLM_OMNI_TPU_WAN_MK_OPROJ_SPLIT"
@@ -84,6 +85,13 @@ def _env_flag(name: str) -> bool:
 
 def wan_mk_xattn_chain_enabled() -> bool:
     return _env_flag(WAN_MK_XATTN_CHAIN_ENV)
+
+
+def wan_mk_to_out_res2_enabled() -> bool:
+    raw = os.environ.get(WAN_MK_TO_OUT_RES2_ENV)
+    if raw is not None and raw.strip() != "":
+        return _env_flag(WAN_MK_TO_OUT_RES2_ENV)
+    return wan_mk_oproj_xattn_enabled()
 
 
 def wan_mk_oproj_reva2a_enabled() -> bool:
@@ -489,9 +497,10 @@ def _to_out_res2_kernel(
                         for r_off in range(0, sub_m, sub_rows):
                             r_acc = slice(r_off, r_off + sub_rows)
                             r_sl = slice(sm + r_off, sm + r_off + sub_rows)
-                            proj = (acc[r_acc, :] + b_row).astype(jnp.bfloat16)
                             out_ref[r_sl, sn : sn + sub_n] = (
-                                x_ref[r_sl, sn : sn + sub_n] + proj
+                                x_ref[r_sl, sn : sn + sub_n].astype(jnp.float32)
+                                + acc[r_acc, :]
+                                + b_row
                             ).astype(jnp.bfloat16)
 
             pltpu.emit_pipeline(
@@ -510,6 +519,56 @@ def _to_out_res2_kernel(
         pltpu.VMEM((NUM_SUBLANES, dim), jnp.float32),
         pltpu.VMEM((dim, n_half_dim), jnp.bfloat16),
     )
+
+
+def to_out_res2_bshd(
+    attn_out: jax.Array,
+    w_o: jax.Array,
+    b_o: jax.Array,
+    x_res: jax.Array,
+    *,
+    bm: int = DEFAULT_BM,
+    vmem_limit_bytes: int | None = None,
+    interpret: bool = False,
+) -> jax.Array:
+    """Execute ``MK-TO-OUT-RES2`` (``to_out2 + residual2``) over ``(B, S_q, D)`` BF16."""
+    if attn_out.ndim != 3:
+        raise ValueError(f"Expected 3D attn_out (B, S_q, D), got {attn_out.shape}")
+    batch, seq_len, dim = attn_out.shape
+    eff_bm = _choose_bm(seq_len, bm)
+    vmem_limit = _resolve_vmem_limit_bytes(vmem_limit_bytes, interpret)
+    b_o_8 = jnp.broadcast_to(
+        b_o.reshape(-1).astype(jnp.float32)[None, :], (NUM_SUBLANES, dim)
+    )
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    compiler_kwargs: dict[str, Any] = {"vmem_limit_bytes": vmem_limit}
+    if not interpret:
+        compiler_kwargs["flags"] = {"XLA_TPU_FORCE_LP_LLO_SCHEDULER": True}
+        compiler_kwargs["disable_bounds_checks"] = True
+        compiler_kwargs["skip_device_barrier"] = True
+
+    def _run_one(a_2d: jax.Array, x_2d: jax.Array) -> jax.Array:
+        return pl.pallas_call(
+            functools.partial(
+                _to_out_res2_kernel,
+                seq_len=seq_len,
+                dim=dim,
+                bm=eff_bm,
+            ),
+            out_shape=jax.ShapeDtypeStruct((seq_len, dim), jnp.bfloat16),
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=0,
+                in_specs=[hbm] * 4,
+                out_specs=hbm,
+                scratch_shapes=[pltpu.SemaphoreType.DMA((1,))],
+            ),
+            compiler_params=pltpu.CompilerParams(**compiler_kwargs),
+            interpret=interpret,
+        )(a_2d, w_o, b_o_8, x_2d)
+
+    if batch == 1:
+        return _run_one(attn_out[0], x_res[0])[None, :, :]
+    return jax.vmap(_run_one, in_axes=(0, 0))(attn_out, x_res)
 
 
 def xattn_chain_bshd(
@@ -1420,6 +1479,25 @@ def _xattn_chain_op(ln_eps: float = 1e-6, q_eps: float = 1e-6) -> Any:
     return op
 
 
+@run_once
+def _to_out_res2_op() -> Any:
+    from torch_tpu._internal import pallas as torch_pallas
+
+    def _op(
+        attn_out: jax.Array,
+        w_o: jax.Array,
+        b_o: jax.Array,
+        x_res: jax.Array,
+    ) -> jax.Array:
+        return to_out_res2_bshd(attn_out, w_o, b_o, x_res)
+
+    op = torch_pallas.jax_op("pallas::wan_mk_to_out_res2", _op)
+    op.register_fake(
+        lambda attn_out, w_o, b_o, x_res: x_res.new_empty(x_res.shape)
+    )
+    return op
+
+
 @functools.cache
 def _oproj_xattn_ring_attn_only_op(
     outer_size: int,
@@ -1723,12 +1801,18 @@ def _get_flipped_weight_and_bias(linear: Any) -> tuple[torch.Tensor, torch.Tenso
     return w, b
 
 
-def _can_use_xattn_chain(block: Any, hidden_states: torch.Tensor) -> tuple[Any, Any, Any, Any, Any, Any] | None:
+def _can_use_xattn_chain(
+    block: Any,
+    hidden_states: torch.Tensor,
+    encoder_hidden_states: torch.Tensor | None = None,
+) -> tuple[Any, Any, Any, Any, Any, Any] | None:
     """Returns cached ``(k_hm, v_hm, w_q, b_q, w_o, b_o)`` if block is eligible."""
     from vllm_omni_torchtpu import wan_cross_kv_cache as kv_cache_mod
 
     ctx = getattr(kv_cache_mod._ACTIVE_STATE, "current", None)
     if ctx is None:
+        return None
+    if encoder_hidden_states is not None and encoder_hidden_states is not ctx.embedded_text:
         return None
     norm2 = getattr(block, "norm2", None)
     attn2 = getattr(block, "attn2", None)
@@ -1775,9 +1859,10 @@ def _can_use_xattn_chain(block: Any, hidden_states: torch.Tensor) -> tuple[Any, 
 def patch_wan_mk_oproj_xattn() -> None:
     """Install opt-in Track D megakernel hook on ``WanTransformerBlock``."""
     use_chain = wan_mk_xattn_chain_enabled()
+    use_to_out_res2 = wan_mk_to_out_res2_enabled()
     use_reva2a = wan_mk_oproj_reva2a_enabled()
     use_full = wan_mk_oproj_xattn_enabled()
-    if not (use_chain or use_reva2a or use_full):
+    if not (use_chain or use_to_out_res2 or use_reva2a or use_full):
         return
 
     from vllm_omni.diffusion.attention.backends.abstract import (
@@ -1803,8 +1888,16 @@ def patch_wan_mk_oproj_xattn() -> None:
         vsa_dit_seq_shape: tuple[int, int, int] | None = None,
         preserve_vsa_all_blocks: bool = False,
     ) -> torch.Tensor:
-        xattn_info = _can_use_xattn_chain(self, hidden_states) if use_chain else None
-        if use_chain and not (use_reva2a or use_full) and xattn_info is None:
+        xattn_info = (
+            _can_use_xattn_chain(self, hidden_states, encoder_hidden_states)
+            if (use_chain or use_to_out_res2)
+            else None
+        )
+        if (
+            (use_chain or use_to_out_res2)
+            and not (use_reva2a or use_full)
+            and xattn_info is None
+        ):
             return current(
                 self,
                 hidden_states,
@@ -1967,7 +2060,7 @@ def patch_wan_mk_oproj_xattn() -> None:
                 + self.attn1(norm_hidden_states, rotary_emb, self_attn_metadata) * gate_msa
             ).type_as(hidden_states)
 
-        if xattn_info is not None:
+        if xattn_info is not None and use_chain:
             k_hm, v_hm, w_q, b_q, w_o2, b_o2 = xattn_info
             attn2 = self.attn2
             softmax_scale = float(
@@ -1988,6 +2081,26 @@ def patch_wan_mk_oproj_xattn() -> None:
                 w_o2,
                 b_o2,
             )
+        elif xattn_info is not None and use_to_out_res2:
+            from vllm_omni_torchtpu import wan_fused_cross_attn as fca_mod
+
+            k_hm, v_hm, _, _, w_o2, b_o2 = xattn_info
+            attn2 = self.attn2
+            softmax_scale = float(
+                getattr(attn2.attn, "softmax_scale", 1.0 / math.sqrt(attn2.head_dim))
+            )
+            norm_hidden_states = self.norm2(hidden_states).type_as(hidden_states)
+            x_in = fca_mod._optimization_barrier_op()(norm_hidden_states)
+            to_q_fn = getattr(attn2.to_q, "_tpu_orig_forward", attn2.to_q)
+            q_raw = to_q_fn(x_in)
+            q_f32 = q_raw.to(torch.float32)
+            mean_sq = (q_f32 * q_f32).mean(dim=-1)
+            inv_rms = torch.rsqrt(mean_sq + float(attn2.norm_q.variance_epsilon))
+            gamma_scale = attn2.norm_q.weight.to(torch.float32) * (softmax_scale * LOG2_E)
+            attn_out = fca_mod._cross_attn_op(kv_head_major=True)(
+                q_raw, k_hm, v_hm, gamma_scale, inv_rms
+            )
+            hidden_states = _to_out_res2_op()(attn_out, w_o2, b_o2, hidden_states)
         else:
             norm_hidden_states = self.norm2(hidden_states).type_as(hidden_states)
             hidden_states = (
@@ -2018,7 +2131,8 @@ def patch_wan_mk_oproj_xattn() -> None:
     setattr(_mk_oproj_xattn_block_forward, _BLOCK_PATCHED, True)
     WanTransformerBlock.forward = _mk_oproj_xattn_block_forward
     logger.info(
-        "Applied TPU patch: Track D (reva2a=%s, xattn_chain=%s).",
+        "Applied TPU patch: Track D (reva2a=%s, to_out_res2=%s, xattn_chain=%s).",
         use_reva2a or use_full,
+        use_to_out_res2,
         use_chain,
     )
