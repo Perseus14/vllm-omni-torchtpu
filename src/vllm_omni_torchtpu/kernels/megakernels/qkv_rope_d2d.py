@@ -134,23 +134,15 @@ def _update_stats_k(
         )
 
 
-def _choose_bk(dim: int, override: int | None = None) -> int:
-    if override is not None and override > 0 and dim % override == 0:
-        return override
-    for cand in (2560, 1280, 1024, 512, 256, 128):
+def _choose_bk(dim: int) -> int:
+    for cand in (1280, 1024, 512, 256, 128):
         if dim % cand == 0:
             return cand
     raise ValueError(f"d_model={dim} must be divisible by 128")
 
 
-def _choose_h_grp(h_part: int, rows: int, override: int | None = None) -> int:
-    if override is not None and override > 0 and h_part % override == 0:
-        return override
-    min_grp = max(1, (256 + rows - 1) // rows)
-    for cand in (1, 2, 4, 8):
-        if cand >= min_grp and h_part % cand == 0:
-            return cand
-    for cand in range(min_grp, h_part + 1):
+def _choose_h_grp(h_part: int) -> int:
+    for cand in (20, 10, 8, 5, 4, 2, 1):
         if h_part % cand == 0:
             return cand
     return 1
@@ -214,24 +206,10 @@ def _run_qkv_rope_d2d_pallas(
     h_part_pad = ((h_part + 7) // 8) * 8
     seq_padded = x_pad.shape[1]
     n_m = seq_padded // bm
-    bk_env = int(os.environ.get("VLLM_OMNI_TPU_MK_QKV_BK", "0") or "0")
-    bk_step = _choose_bk(d_model, bk_env or None)
+    bk_step = _choose_bk(d_model)
     n_k = d_model // bk_step
     sub_n = 256 if n_part % 256 == 0 else 128
-    ep_env = int(os.environ.get("VLLM_OMNI_TPU_MK_QKV_EP_ROWS", "0") or "0")
-    if ep_env > 0 and sub_m % ep_env == 0:
-        ep_rows = ep_env
-    elif h_part % 2 == 0 and sub_m % 128 == 0:
-        ep_rows = min(128, sub_m)
-    else:
-        ep_rows = sub_m
-    h_grp_env = int(os.environ.get("VLLM_OMNI_TPU_MK_QKV_H_GRP", "0") or "0")
-    h_grp = _choose_h_grp(h_part, ep_rows, h_grp_env or None)
-    prefetch_w = (
-        os.environ.get("VLLM_OMNI_TPU_MK_QKV_PREFETCH_W", "0") == "1"
-        and n_part % (2 * sub_n) == 0
-    )
-    bn_half = n_part // 2
+    h_grp = _choose_h_grp(h_part)
     inv_d = 1.0 / float(d_model)
     n_stats_cols = 2 * head_dim
 
@@ -252,13 +230,8 @@ def _run_qkv_rope_d2d_pallas(
         v_out_hbm,
         stats_out_hbm,
         x_norm_hbm,
-        raw_a_hbm,
-        raw_b_hbm,
-        raw_c_hbm,
-        ss_q_hbm,
-        inv_q_hbm,
-        ss_k_hbm,
-        inv_k_hbm,
+        peer_raw_hbm,
+        sum_sq_hbm,
         sem_loc,
         sem_rsend,
         sem_rrecv,
@@ -287,7 +260,7 @@ def _run_qkv_rope_d2d_pallas(
             wk_p1,
             ps_v,
             stage_peer,
-            stage_peer_v,
+            own_raw_v,
             stats_vmem,
         ) -> None:
             for rs, rd, si in (
@@ -317,65 +290,16 @@ def _run_qkv_rope_d2d_pallas(
             stats_vmem[0] = jnp.zeros((h_part_pad, n_stats_cols), dtype=jnp.float32)
             stats_vmem[1] = jnp.zeros((h_part_pad, n_stats_cols), dtype=jnp.float32)
 
-            def _w_slice(
-                proj_idx: int, part_idx: int | jax.Array, half_idx: int | None = None
-            ) -> Any:
-                if half_idx is None:
-                    n_off = pl.multiple_of(
-                        proj_idx * d_model + part_idx * n_part, n_part
-                    )
-                    return (
-                        w_hbm.at[:, pl.ds(n_off, n_part)]
-                        if weights_kn
-                        else w_hbm.at[pl.ds(n_off, n_part), :]
-                    )
-                n_off = pl.multiple_of(
-                    proj_idx * d_model + part_idx * n_part + half_idx * bn_half,
-                    bn_half,
-                )
-                return (
-                    w_hbm.at[:, pl.ds(n_off, bn_half)]
-                    if weights_kn
-                    else w_hbm.at[pl.ds(n_off, bn_half), :]
-                )
-
-            def _copy_w_half(
-                proj_idx: int, part_idx: int | jax.Array, half_idx: int, slot: int
-            ) -> Any:
-                return pltpu.make_async_copy(
-                    _w_slice(proj_idx, part_idx, half_idx),
-                    w_vmem.at[slot],
-                    sem_loc.at[slot],
-                )
-
-            w_slots = [0, 1, 2]
-
             def _load_w(proj_idx: int, part_idx: int | jax.Array) -> None:
-                if prefetch_w:
-                    _copy_w_half(proj_idx, part_idx, 0, w_slots[0]).start()
-                    _copy_w_half(proj_idx, part_idx, 1, w_slots[1]).start()
-                    _copy_w_half(proj_idx, part_idx, 0, w_slots[0]).wait()
-                    _copy_w_half(proj_idx, part_idx, 1, w_slots[1]).wait()
-                    return
-                cp = pltpu.make_async_copy(
-                    _w_slice(proj_idx, part_idx), w_vmem, sem_loc.at[0]
+                n_off = pl.multiple_of(proj_idx * d_model + part_idx * n_part, n_part)
+                w_sl = (
+                    w_hbm.at[:, pl.ds(n_off, n_part)]
+                    if weights_kn
+                    else w_hbm.at[pl.ds(n_off, n_part), :]
                 )
+                cp = pltpu.make_async_copy(w_sl, w_vmem, sem_loc.at[0])
                 cp.start()
                 cp.wait()
-
-            def _prefetch_next_w_lo(proj_idx: int, part_idx: int | jax.Array) -> None:
-                if prefetch_w:
-                    _copy_w_half(proj_idx, part_idx, 0, w_slots[2]).start()
-
-            def _finish_next_w(proj_idx: int, part_idx: int | jax.Array) -> None:
-                if not prefetch_w:
-                    _load_w(proj_idx, part_idx)
-                    return
-                lo_s, hi_s, sp_s = w_slots[0], w_slots[1], w_slots[2]
-                _copy_w_half(proj_idx, part_idx, 1, lo_s).start()
-                _copy_w_half(proj_idx, part_idx, 0, sp_s).wait()
-                _copy_w_half(proj_idx, part_idx, 1, lo_s).wait()
-                w_slots[0], w_slots[1], w_slots[2] = sp_s, lo_s, hi_s
 
             class _InterpretStep:
                 def __init__(self, mi: Any) -> None:
@@ -415,654 +339,161 @@ def _run_qkv_rope_d2d_pallas(
                     ]
                     fn(_InterpretStep(jnp.int32(mi)), *sliced_in, *sliced_out)
 
-            def _dot_sub(
-                a_blk: jax.Array,
-                k_sl: slice,
-                sn: int,
-                lo_s: int = 0,
-                hi_s: int = 1,
-            ) -> jax.Array:
-                if prefetch_w:
-                    if sn < bn_half:
-                        w_ref = w_vmem.at[lo_s]
-                        sn_loc = sn
-                    else:
-                        w_ref = w_vmem.at[hi_s]
-                        sn_loc = sn - bn_half
-                else:
-                    w_ref = w_vmem
-                    sn_loc = sn
+            def _dot_sub(a_blk: jax.Array, k_sl: slice, sn: int) -> jax.Array:
                 if weights_kn:
                     return lax.dot(
                         a_blk,
-                        w_ref[k_sl, sn_loc : sn_loc + sub_n],
+                        w_vmem[k_sl, sn : sn + sub_n],
                         preferred_element_type=jnp.float32,
                     )
                 return lax.dot_general(
                     a_blk,
-                    w_ref[sn_loc : sn_loc + sub_n, k_sl],
+                    w_vmem[sn : sn + sub_n, k_sl],
                     (((1,), (1,)), ((), ())),
                     preferred_element_type=jnp.float32,
                 )
 
-            def _accum_tile(
-                xn_src: Any, sm: int, sn: int, lo_s: int, hi_s: int
-            ) -> jax.Array:
-                acc = _dot_sub(
-                    xn_src[sm : sm + sub_m, 0:bk_step],
-                    slice(0, bk_step),
-                    sn,
-                    lo_s,
-                    hi_s,
-                )
-                for ki in range(1, n_k):
-                    k_sl = slice(ki * bk_step, (ki + 1) * bk_step)
-                    acc = acc + _dot_sub(
-                        xn_src[sm : sm + sub_m, k_sl], k_sl, sn, lo_s, hi_s
-                    )
-                return acc
-
             def _start_d2d(
-                src_buf: Any,
-                proj_sem_id: int,
-                slot: int | jax.Array,
-                mi: jax.Array,
-                out_hbm: Any,
+                proj_sem_id: int, slot: int | jax.Array, mi: jax.Array, out_hbm: Any
             ) -> None:
                 m_off = pl.multiple_of(mi * bm, bm)
                 pltpu.make_async_remote_copy(
-                    src_buf.at[slot],
+                    stage_peer.at[slot],
                     out_hbm.at[0, my_part, :, pl.ds(m_off, bm), :],
                     sem_rsend.at[proj_sem_id, slot],
                     sem_rrecv.at[proj_sem_id, slot],
                     device_id={uly_axis_name: half0_part},
                 ).start()
 
-            def _wait_d2d_send(
-                src_buf: Any, proj_sem_id: int, slot: int, out_hbm: Any
-            ) -> None:
+            def _wait_d2d_send(proj_sem_id: int, slot: int, out_hbm: Any) -> None:
                 pltpu.make_async_remote_copy(
-                    src_buf.at[slot],
+                    stage_peer.at[slot],
                     out_hbm.at[0, my_part, :, pl.ds(0, bm), :],
                     sem_rsend.at[proj_sem_id, slot],
                     sem_rrecv.at[proj_sem_id, slot],
                     device_id={uly_axis_name: half0_part},
                 ).wait_send()
 
-            def _tile_mask_rows(mi: jax.Array, m_base: int, n_rows: int) -> jax.Array:
+            def _tile_mask_sub(mi: jax.Array, sm: int) -> jax.Array:
                 row_2d = (
                     pl.multiple_of(mi * bm, bm)
-                    + m_base
-                    + lax.broadcasted_iota(jnp.int32, (n_rows, head_dim), 0)
+                    + sm
+                    + lax.broadcasted_iota(jnp.int32, (sub_m, head_dim), 0)
                 )
                 return row_2d < vlen
-
-            def _tile_mask_sub(mi: jax.Array, sm: int) -> jax.Array:
-                return _tile_mask_rows(mi, sm, sub_m)
 
             def _bias_row(proj_idx: int, part_idx: int | jax.Array) -> jax.Array:
                 if uly_size > 1:
                     return jnp.where(part_idx == 0, b_v[proj_idx, 0], b_v[proj_idx, 1])
                 return b_v[proj_idx, int(part_idx)]
 
-            def _flush_stats_grp(
-                half_slot: int,
-                g0: int,
-                col_idx: int,
-                sqs_g: list[jax.Array],
-                sums_g: list[jax.Array] | None = None,
-            ) -> None:
-                iota_col = jax.lax.broadcasted_iota(jnp.int32, (8, 128), 1)
-                col_mask = iota_col == col_idx
-                grp_sq = _pad_heads_8(sqs_g, 8)
-                if sums_g is not None:
-                    grp_k = _pad_heads_8(sums_g, 8)
-                    stats_vmem[half_slot, g0 : g0 + 8, :128] = (
-                        stats_vmem[half_slot, g0 : g0 + 8, :128] + grp_k
+            # ---- PASS 0: LN1 + AdaLN1 (written once to x_norm_hbm) + V half 0 ----
+            _load_w(2, half0_part)
+
+            def _p0(step: Any, x_ref: Any, xn_out_ref: Any, v0_loc_ref: Any = None) -> None:
+                mi = step.index[0]
+                slot = mi & 1
+                if uly_size > 1:
+                    lax.cond(
+                        mi >= 2,
+                        lambda: _wait_d2d_send(0, slot, v_out_hbm),
+                        lambda: None,
                     )
-                cur_right = stats_vmem[half_slot, g0 : g0 + 8, 128:256]
-                stats_vmem[half_slot, g0 : g0 + 8, 128:256] = jnp.where(
-                    col_mask, jnp.maximum(cur_right, grp_sq), cur_right
-                )
-
-            def _rope_norm_group(
-                g_idx: int,
-                src_pr_ref: Any,
-                src_own_ref: Any,
-                inv_ref: Any,
-                cos_ref: Any,
-                sin_ref: Any,
-                wp_p0: Any,
-                wp_p1: Any,
-                mi: jax.Array,
-                sm: int,
-                slot: int | jax.Array,
-                scv: float,
-                isk_flag: bool,
-                d2d_stage_buf: Any,
-                own_out_ref: Any,
-                p0_loc_ref: Any,
-            ) -> tuple[list[jax.Array], list[jax.Array], list[jax.Array], list[jax.Array]]:
-                h0 = g_idx * h_grp
-                p_sqs = [jnp.zeros((1, head_dim), dtype=jnp.float32) for _ in range(h_grp)]
-                o_sqs = [jnp.zeros((1, head_dim), dtype=jnp.float32) for _ in range(h_grp)]
-                p_sums = (
-                    [jnp.zeros((1, head_dim), dtype=jnp.float32) for _ in range(h_grp)]
-                    if isk_flag
-                    else []
-                )
-                o_sums = (
-                    [jnp.zeros((1, head_dim), dtype=jnp.float32) for _ in range(h_grp)]
-                    if isk_flag
-                    else []
-                )
-
-                for er in range(0, sub_m, ep_rows):
-                    r_sl = slice(sm + er, sm + er + ep_rows)
-                    inv_e = inv_ref[r_sl, :]
-                    cos_e = cos_ref[r_sl, :].astype(jnp.float32)
-                    sin_e = sin_ref[r_sl, :].astype(jnp.float32)
-                    mask_e = _tile_mask_rows(mi, sm + er, ep_rows)
-                    if h_grp == 1:
-                        inv_g, cos_g, sin_g, mask_g = inv_e, cos_e, sin_e, mask_e
-                    else:
-                        inv_g = jnp.concatenate([inv_e] * h_grp, axis=0)
-                        cos_g = jnp.concatenate([cos_e] * h_grp, axis=0)
-                        sin_g = jnp.concatenate([sin_e] * h_grp, axis=0)
-                        mask_g = jnp.concatenate([mask_e] * h_grp, axis=0)
-
-                    for src_is_peer, src_ref, wp_arr, sqs_acc, sums_acc in (
-                        (True, src_pr_ref, wp_p0, p_sqs, p_sums),
-                        (False, src_own_ref, wp_p1, o_sqs, o_sums),
-                    ):
-                        if h_grp == 1:
-                            col_sl = slice(h0 * head_dim, (h0 + 1) * head_dim)
-                            x_raw = src_ref[r_sl, col_sl].astype(jnp.float32)
-                            w_raw = _broadcast_1_to_m(
-                                wp_arr[0:1, col_sl].astype(jnp.float32), ep_rows
-                            )
-                        else:
-                            xs = [
-                                src_ref[
-                                    r_sl, (h0 + i) * head_dim : (h0 + i + 1) * head_dim
-                                ].astype(jnp.float32)
-                                for i in range(h_grp)
-                            ]
-                            ws = [
-                                _broadcast_1_to_m(
-                                    wp_arr[
-                                        0:1, (h0 + i) * head_dim : (h0 + i + 1) * head_dim
-                                    ].astype(jnp.float32),
-                                    ep_rows,
-                                )
-                                for i in range(h_grp)
-                            ]
-                            x_raw = jnp.concatenate(xs, axis=0)
-                            w_raw = jnp.concatenate(ws, axis=0)
-                        xn = ((x_raw * inv_g) * w_raw).astype(jnp.bfloat16)
-                        rot = lax.dot_general(
-                            xn,
-                            ps_reg,
-                            (((1,), (0,)), ((), ())),
-                            preferred_element_type=jnp.float32,
+                for sm in range(0, bm, sub_m):
+                    s_acc = jnp.zeros((sub_m, head_dim), dtype=jnp.float32)
+                    sq_acc = jnp.zeros((sub_m, head_dim), dtype=jnp.float32)
+                    for ci in range(d_model // head_dim):
+                        c0, c1 = ci * head_dim, (ci + 1) * head_dim
+                        xc = x_ref[sm : sm + sub_m, c0:c1].astype(jnp.float32)
+                        s_acc = s_acc + xc
+                        sq_acc = sq_acc + xc * xc
+                    mean = _vpu_row_sum(s_acc, sub_m, head_dim) * inv_d
+                    msq = _vpu_row_sum(sq_acc, sub_m, head_dim) * inv_d
+                    inv_std = lax.rsqrt(jnp.maximum(msq - mean * mean, 0.0) + eps_norm1)
+                    for ci in range(d_model // head_dim):
+                        c0, c1 = ci * head_dim, (ci + 1) * head_dim
+                        xc = x_ref[sm : sm + sub_m, c0:c1].astype(jnp.float32)
+                        yn = ((xc - mean) * inv_std).astype(jnp.bfloat16)
+                        xn_out_ref[sm : sm + sub_m, c0:c1] = (
+                            yn * jnp.broadcast_to(sc_v[0:1, c0:c1], (sub_m, head_dim))
+                            + jnp.broadcast_to(sh_v[0:1, c0:c1], (sub_m, head_dim))
                         )
-                        of32 = xn.astype(jnp.float32) * cos_g + rot * sin_g
-                        if scv != 1.0:
-                            of32 = of32 * scv
-                        obf = of32.astype(jnp.bfloat16)
-                        xm = jnp.where(mask_g, obf.astype(jnp.float32), 0.0)
-                        sq_g = _vpu_row_sum(xm * xm, h_grp * ep_rows, head_dim)
-                        for i in range(h_grp):
-                            r0, r1 = i * ep_rows, (i + 1) * ep_rows
-                            if src_is_peer:
-                                if uly_size > 1:
-                                    d2d_stage_buf[slot, h0 + i, r_sl, :] = obf[r0:r1, :]
-                                else:
-                                    p0_loc_ref[h0 + i, r_sl, :] = obf[r0:r1, :]
-                            else:
-                                own_out_ref[h0 + i, r_sl, :] = obf[r0:r1, :]
-                            sqs_acc[i] = jnp.maximum(
-                                sqs_acc[i], jnp.max(sq_g[r0:r1, :], axis=0, keepdims=True)
-                            )
-                            if isk_flag:
-                                sums_acc[i] = sums_acc[i] + jnp.sum(
-                                    xm[r0:r1, :], axis=0, keepdims=True
-                                )
-                return p_sqs, p_sums, o_sqs, o_sums
 
-            heads_per_sub = sub_n // head_dim
-            n_sn = n_part // sub_n
-            n_g = h_part // h_grp
-
-            # ---- PASS 0: LN1 + AdaLN1 (x_norm_hbm) + Q0 (raw_a_hbm, ss_q_hbm) ----
-            _load_w(0, half0_part)
-            p0_lo, p0_hi = w_slots[0], w_slots[1]
-
-            def _p0(step: Any, x_ref: Any, xn_out_ref: Any, q_pr_ref: Any, ss_q_ref: Any) -> None:
-                del step
-                ln_rows = min(64, sub_m)
-                for sm in range(0, bm, sub_m):
-                    for lr in range(0, sub_m, ln_rows):
-                        r0, r1 = sm + lr, sm + lr + ln_rows
-                        s_acc = jnp.zeros((ln_rows, head_dim), dtype=jnp.float32)
-                        sq_acc = jnp.zeros((ln_rows, head_dim), dtype=jnp.float32)
-                        for ci in range(d_model // head_dim):
-                            c0, c1 = ci * head_dim, (ci + 1) * head_dim
-                            xc = x_ref[r0:r1, c0:c1].astype(jnp.float32)
-                            s_acc = s_acc + xc
-                            sq_acc = sq_acc + xc * xc
-                        mean = _vpu_row_sum(s_acc, ln_rows, head_dim) * inv_d
-                        msq = _vpu_row_sum(sq_acc, ln_rows, head_dim) * inv_d
-                        inv_std = lax.rsqrt(jnp.maximum(msq - mean * mean, 0.0) + eps_norm1)
-                        for ci in range(d_model // head_dim):
-                            c0, c1 = ci * head_dim, (ci + 1) * head_dim
-                            xc = x_ref[r0:r1, c0:c1].astype(jnp.float32)
-                            yn = ((xc - mean) * inv_std).astype(jnp.bfloat16)
-                            xn_out_ref[r0:r1, c0:c1] = (
-                                yn * jnp.broadcast_to(sc_v[0:1, c0:c1], (ln_rows, head_dim))
-                                + jnp.broadcast_to(sh_v[0:1, c0:c1], (ln_rows, head_dim))
-                            )
-
-                b_p = _bias_row(0, half0_part)
-                for sm in range(0, bm, sub_m):
-                    sq = jnp.zeros((sub_m, head_dim), dtype=jnp.float32)
-                    for sn in range(0, n_part, sub_n):
-                        acc = _accum_tile(xn_out_ref, sm, sn, p0_lo, p0_hi)
+                b_p = _bias_row(2, half0_part)
+                v_maxs = [jnp.zeros((1, head_dim), dtype=jnp.float32) for _ in range(h_part)]
+                heads_per_sub = sub_n // head_dim
+                for sn in range(0, n_part, sub_n):
+                    hb = sn // head_dim
+                    for sm in range(0, bm, sub_m):
+                        acc = jnp.zeros((sub_m, sub_n), dtype=jnp.float32)
+                        for ki in range(n_k):
+                            k_sl = slice(ki * bk_step, (ki + 1) * bk_step)
+                            acc = acc + _dot_sub(xn_out_ref[sm : sm + sub_m, k_sl], k_sl, sn)
                         val_bf = acc.astype(jnp.bfloat16) + jnp.broadcast_to(
                             b_p[0:1, sn : sn + sub_n], (sub_m, sub_n)
                         )
-                        q_pr_ref[sm : sm + sub_m, sn : sn + sub_n] = val_bf
+                        ms = _tile_mask_sub(mi, sm)
                         for hi in range(heads_per_sub):
-                            v32 = val_bf[:, hi * head_dim : (hi + 1) * head_dim].astype(
-                                jnp.float32
+                            vh = val_bf[:, hi * head_dim : (hi + 1) * head_dim]
+                            if uly_size > 1:
+                                stage_peer[slot, hb + hi, sm : sm + sub_m, :] = vh
+                            else:
+                                v0_loc_ref[hb + hi, sm : sm + sub_m, :] = vh
+                            cm = jnp.max(
+                                jnp.where(ms, jnp.abs(vh.astype(jnp.float32)), 0.0),
+                                axis=0,
+                                keepdims=True,
                             )
-                            sq = sq + v32 * v32
-                    ss_q_ref[sm : sm + sub_m, :] = sq
-
-            _prefetch_next_w_lo(0, my_part)
-            _run_stage(
-                _p0,
-                [pl.BlockSpec((bm, d_model), lambda mi: (mi, 0))],
-                [
-                    pl.BlockSpec((bm, d_model), lambda mi: (mi, 0)),
-                    pl.BlockSpec((bm, n_part), lambda mi: (mi, 0)),
-                    pl.BlockSpec((bm, head_dim), lambda mi: (mi, 0)),
-                ],
-                x_hbm.at[0],
-                x_norm_hbm,
-                raw_a_hbm,
-                ss_q_hbm,
-            )
-
-            # ---- PASS 1: Q1 (raw_b_hbm) + inv_rms_q (inv_q_hbm) ----
-            _finish_next_w(0, my_part)
-            p1_lo, p1_hi = w_slots[0], w_slots[1]
-
-            def _p1(step: Any, xn_ref: Any, ss_q_ref: Any, q_own_ref: Any, inv_q_ref: Any) -> None:
-                del step
-                b_o = _bias_row(0, my_part)
-                for sm in range(0, bm, sub_m):
-                    sq = ss_q_ref[sm : sm + sub_m, :]
-                    for sn in range(0, n_part, sub_n):
-                        acc = _accum_tile(xn_ref, sm, sn, p1_lo, p1_hi)
-                        val_bf = acc.astype(jnp.bfloat16) + jnp.broadcast_to(
-                            b_o[0:1, sn : sn + sub_n], (sub_m, sub_n)
-                        )
-                        q_own_ref[sm : sm + sub_m, sn : sn + sub_n] = val_bf
-                        for hi in range(heads_per_sub):
-                            v32 = val_bf[:, hi * head_dim : (hi + 1) * head_dim].astype(
-                                jnp.float32
+                            v_maxs[hb + hi] = jnp.maximum(
+                                v_maxs[hb + hi],
+                                jnp.broadcast_to(jnp.max(cm, axis=1, keepdims=True), (1, head_dim)),
                             )
-                            sq = sq + v32 * v32
-                    inv_q_ref[sm : sm + sub_m, :] = lax.rsqrt(
-                        _vpu_row_sum(sq, sub_m, head_dim) * inv_d + eps_qk
-                    )
-
-            _prefetch_next_w_lo(1, half0_part)
-            _run_stage(
-                _p1,
-                [
-                    pl.BlockSpec((bm, d_model), lambda mi: (mi, 0)),
-                    pl.BlockSpec((bm, head_dim), lambda mi: (mi, 0)),
-                ],
-                [
-                    pl.BlockSpec((bm, n_part), lambda mi: (mi, 0)),
-                    pl.BlockSpec((bm, head_dim), lambda mi: (mi, 0)),
-                ],
-                x_norm_hbm,
-                ss_q_hbm,
-                raw_b_hbm,
-                inv_q_hbm,
-            )
-
-            # ---- PASS 2: K0 matmul (raw_c_hbm, ss_k_hbm) + Q norm/RoPE/stats/D2D ----
-            _finish_next_w(1, half0_part)
-            p2_lo, p2_hi = w_slots[0], w_slots[1]
-
-            def _p2(
-                step: Any,
-                xn_ref: Any,
-                q_pr_ref: Any,
-                q_own_ref: Any,
-                inv_q_ref: Any,
-                cos_ref: Any,
-                sin_ref: Any,
-                k_pr_out_ref: Any,
-                ss_k_ref: Any,
-                q_own_out_ref: Any,
-                q_p0_loc_ref: Any = None,
-            ) -> None:
-                mi = step.index[0]
-                slot = mi & 1
                 if uly_size > 1:
-                    lax.cond(
-                        mi >= 2,
-                        lambda: _wait_d2d_send(stage_peer, 1, slot, q_out_hbm),
-                        lambda: None,
-                    )
-                b_p = _bias_row(1, half0_part)
-                for sm in range(0, bm, sub_m):
-                    sq_k = jnp.zeros((sub_m, head_dim), dtype=jnp.float32)
-                    p_sqs_g: list[jax.Array] = []
-                    o_sqs_g: list[jax.Array] = []
-                    g0_q = 0
-                    for step_i in range(max(n_sn, n_g)):
-                        if step_i < n_sn:
-                            sn = step_i * sub_n
-                            acc = _accum_tile(xn_ref, sm, sn, p2_lo, p2_hi)
-                            val_bf = acc.astype(jnp.bfloat16) + jnp.broadcast_to(
-                                b_p[0:1, sn : sn + sub_n], (sub_m, sub_n)
-                            )
-                            k_pr_out_ref[sm : sm + sub_m, sn : sn + sub_n] = val_bf
-                            for hi in range(heads_per_sub):
-                                v32 = val_bf[:, hi * head_dim : (hi + 1) * head_dim].astype(
-                                    jnp.float32
-                                )
-                                sq_k = sq_k + v32 * v32
-                        if step_i < n_g:
-                            psq, _, osq, _ = _rope_norm_group(
-                                step_i,
-                                q_pr_ref,
-                                q_own_ref,
-                                inv_q_ref,
-                                cos_ref,
-                                sin_ref,
-                                wq_p0,
-                                wq_p1,
-                                mi,
-                                sm,
-                                slot,
-                                q_scale,
-                                False,
-                                stage_peer,
-                                q_own_out_ref,
-                                q_p0_loc_ref,
-                            )
-                            p_sqs_g.extend(psq)
-                            o_sqs_g.extend(osq)
-                            if len(p_sqs_g) == 8 or step_i == n_g - 1:
-                                _flush_stats_grp(0, g0_q, 0, p_sqs_g)
-                                _flush_stats_grp(1, g0_q, 0, o_sqs_g)
-                                g0_q += len(p_sqs_g)
-                                p_sqs_g.clear()
-                                o_sqs_g.clear()
-                    ss_k_ref[sm : sm + sub_m, :] = sq_k
-                if uly_size > 1:
-                    _start_d2d(stage_peer, 1, slot, mi, q_out_hbm)
+                    _start_d2d(0, slot, mi, v_out_hbm)
+                _update_stats_col(stats_vmem, 0, h_part, h_part_pad, 2, v_maxs, take_max=True)
 
-            p2_in_specs = [
-                pl.BlockSpec((bm, d_model), lambda mi: (mi, 0)),
-                pl.BlockSpec((bm, n_part), lambda mi: (mi, 0)),
-                pl.BlockSpec((bm, n_part), lambda mi: (mi, 0)),
-                pl.BlockSpec((bm, head_dim), lambda mi: (mi, 0)),
-                pl.BlockSpec((bm, head_dim), lambda mi: (mi, 0)),
-                pl.BlockSpec((bm, head_dim), lambda mi: (mi, 0)),
-            ]
-            p2_out_base = [
-                pl.BlockSpec((bm, n_part), lambda mi: (mi, 0)),
-                pl.BlockSpec((bm, head_dim), lambda mi: (mi, 0)),
-                pl.BlockSpec((h_part, bm, head_dim), lambda mi: (0, mi, 0)),
-            ]
-            _prefetch_next_w_lo(1, my_part)
             if uly_size > 1:
                 _run_stage(
-                    lambda step, xn, qp, qo, iq, cr, sr, kpo, ssk, qoo: _p2(
-                        step, xn, qp, qo, iq, cr, sr, kpo, ssk, qoo
-                    ),
-                    p2_in_specs,
-                    p2_out_base,
+                    lambda step, xr, xnr: _p0(step, xr, xnr),
+                    [pl.BlockSpec((bm, d_model), lambda mi: (mi, 0))],
+                    [pl.BlockSpec((bm, d_model), lambda mi: (mi, 0))],
+                    x_hbm.at[0],
                     x_norm_hbm,
-                    raw_a_hbm,
-                    raw_b_hbm,
-                    inv_q_hbm,
-                    cos_hbm.at[0],
-                    sin_hbm.at[0],
-                    raw_c_hbm,
-                    ss_k_hbm,
-                    q_out_hbm.at[0, my_part],
                 )
                 for slot in range(min(2, n_m)):
-                    _wait_d2d_send(stage_peer, 1, slot, q_out_hbm)
+                    _wait_d2d_send(0, slot, v_out_hbm)
             else:
                 _run_stage(
-                    _p2,
-                    p2_in_specs,
-                    [*p2_out_base, pl.BlockSpec((h_part, bm, head_dim), lambda mi: (0, mi, 0))],
+                    _p0,
+                    [pl.BlockSpec((bm, d_model), lambda mi: (mi, 0))],
+                    [
+                        pl.BlockSpec((bm, d_model), lambda mi: (mi, 0)),
+                        pl.BlockSpec((h_part, bm, head_dim), lambda mi: (0, mi, 0)),
+                    ],
+                    x_hbm.at[0],
                     x_norm_hbm,
-                    raw_a_hbm,
-                    raw_b_hbm,
-                    inv_q_hbm,
-                    cos_hbm.at[0],
-                    sin_hbm.at[0],
-                    raw_c_hbm,
-                    ss_k_hbm,
-                    q_out_hbm.at[0, 1],
-                    q_out_hbm.at[0, 0],
-                )
-
-            # ---- PASS 3: K1 (reuses raw_a_hbm for k_own_raw) + inv_rms_k (inv_k_hbm) ----
-            _finish_next_w(1, my_part)
-            p3_lo, p3_hi = w_slots[0], w_slots[1]
-
-            def _p3(step: Any, xn_ref: Any, ss_k_ref: Any, k_own_ref: Any, inv_k_ref: Any) -> None:
-                del step
-                b_o = _bias_row(1, my_part)
-                for sm in range(0, bm, sub_m):
-                    sq = ss_k_ref[sm : sm + sub_m, :]
-                    for sn in range(0, n_part, sub_n):
-                        acc = _accum_tile(xn_ref, sm, sn, p3_lo, p3_hi)
-                        val_bf = acc.astype(jnp.bfloat16) + jnp.broadcast_to(
-                            b_o[0:1, sn : sn + sub_n], (sub_m, sub_n)
-                        )
-                        k_own_ref[sm : sm + sub_m, sn : sn + sub_n] = val_bf
-                        for hi in range(heads_per_sub):
-                            v32 = val_bf[:, hi * head_dim : (hi + 1) * head_dim].astype(
-                                jnp.float32
-                            )
-                            sq = sq + v32 * v32
-                    inv_k_ref[sm : sm + sub_m, :] = lax.rsqrt(
-                        _vpu_row_sum(sq, sub_m, head_dim) * inv_d + eps_qk
-                    )
-
-            _prefetch_next_w_lo(2, half0_part)
-            _run_stage(
-                _p3,
-                [
-                    pl.BlockSpec((bm, d_model), lambda mi: (mi, 0)),
-                    pl.BlockSpec((bm, head_dim), lambda mi: (mi, 0)),
-                ],
-                [
-                    pl.BlockSpec((bm, n_part), lambda mi: (mi, 0)),
-                    pl.BlockSpec((bm, head_dim), lambda mi: (mi, 0)),
-                ],
-                x_norm_hbm,
-                ss_k_hbm,
-                raw_a_hbm,
-                inv_k_hbm,
-            )
-
-            # ---- PASS 4: V0 matmul (stage_peer_v/D2D) + K norm/RoPE/stats/D2D ----
-            _finish_next_w(2, half0_part)
-            p4_lo, p4_hi = w_slots[0], w_slots[1]
-
-            def _wait_kv_d2d_sends(slot: int | jax.Array) -> None:
-                _wait_d2d_send(stage_peer, 2, slot, k_out_hbm)
-                _wait_d2d_send(stage_peer_v, 0, slot, v_out_hbm)
-
-            def _p4(
-                step: Any,
-                xn_ref: Any,
-                k_pr_ref: Any,
-                k_own_ref: Any,
-                inv_k_ref: Any,
-                cos_ref: Any,
-                sin_ref: Any,
-                k_own_out_ref: Any,
-                k_p0_loc_ref: Any = None,
-                v0_loc_ref: Any = None,
-            ) -> None:
-                mi = step.index[0]
-                slot = mi & 1
-                if uly_size > 1:
-                    lax.cond(
-                        mi >= 2,
-                        lambda: _wait_kv_d2d_sends(slot),
-                        lambda: None,
-                    )
-                b_v0 = _bias_row(2, half0_part)
-                for sm in range(0, bm, sub_m):
-                    ms = _tile_mask_sub(mi, sm)
-                    v_maxs_g: list[jax.Array] = []
-                    g0_v = 0
-                    p_sqs_g: list[jax.Array] = []
-                    p_sums_g: list[jax.Array] = []
-                    o_sqs_g: list[jax.Array] = []
-                    o_sums_g: list[jax.Array] = []
-                    g0_k = 0
-                    for step_i in range(max(n_sn, n_g)):
-                        if step_i < n_sn:
-                            sn = step_i * sub_n
-                            hb = sn // head_dim
-                            acc = _accum_tile(xn_ref, sm, sn, p4_lo, p4_hi)
-                            val_bf = acc.astype(jnp.bfloat16) + jnp.broadcast_to(
-                                b_v0[0:1, sn : sn + sub_n], (sub_m, sub_n)
-                            )
-                            for hi in range(heads_per_sub):
-                                vh = val_bf[:, hi * head_dim : (hi + 1) * head_dim]
-                                if uly_size > 1:
-                                    stage_peer_v[slot, hb + hi, sm : sm + sub_m, :] = vh
-                                else:
-                                    v0_loc_ref[hb + hi, sm : sm + sub_m, :] = vh
-                                cm = jnp.max(
-                                    jnp.where(ms, jnp.abs(vh.astype(jnp.float32)), 0.0),
-                                    axis=0,
-                                    keepdims=True,
-                                )
-                                v_maxs_g.append(
-                                    jnp.broadcast_to(
-                                        jnp.max(cm, axis=1, keepdims=True), (1, head_dim)
-                                    )
-                                )
-                            if len(v_maxs_g) == 8 or step_i == n_sn - 1:
-                                _flush_stats_grp(0, g0_v, 2, v_maxs_g)
-                                g0_v += len(v_maxs_g)
-                                v_maxs_g.clear()
-                        if step_i < n_g:
-                            psq, psm, osq, osm = _rope_norm_group(
-                                step_i,
-                                k_pr_ref,
-                                k_own_ref,
-                                inv_k_ref,
-                                cos_ref,
-                                sin_ref,
-                                wk_p0,
-                                wk_p1,
-                                mi,
-                                sm,
-                                slot,
-                                1.0,
-                                True,
-                                stage_peer,
-                                k_own_out_ref,
-                                k_p0_loc_ref,
-                            )
-                            p_sqs_g.extend(psq)
-                            p_sums_g.extend(psm)
-                            o_sqs_g.extend(osq)
-                            o_sums_g.extend(osm)
-                            if len(p_sqs_g) == 8 or step_i == n_g - 1:
-                                _flush_stats_grp(0, g0_k, 1, p_sqs_g, p_sums_g)
-                                _flush_stats_grp(1, g0_k, 1, o_sqs_g, o_sums_g)
-                                g0_k += len(p_sqs_g)
-                                p_sqs_g.clear()
-                                p_sums_g.clear()
-                                o_sqs_g.clear()
-                                o_sums_g.clear()
-                if uly_size > 1:
-                    _start_d2d(stage_peer, 2, slot, mi, k_out_hbm)
-                    _start_d2d(stage_peer_v, 0, slot, mi, v_out_hbm)
-
-            p4_in_specs = [
-                pl.BlockSpec((bm, d_model), lambda mi: (mi, 0)),
-                pl.BlockSpec((bm, n_part), lambda mi: (mi, 0)),
-                pl.BlockSpec((bm, n_part), lambda mi: (mi, 0)),
-                pl.BlockSpec((bm, head_dim), lambda mi: (mi, 0)),
-                pl.BlockSpec((bm, head_dim), lambda mi: (mi, 0)),
-                pl.BlockSpec((bm, head_dim), lambda mi: (mi, 0)),
-            ]
-            p4_out_spec = pl.BlockSpec((h_part, bm, head_dim), lambda mi: (0, mi, 0))
-            _prefetch_next_w_lo(2, my_part)
-            if uly_size > 1:
-                _run_stage(
-                    lambda step, xn, kp, ko, ik, cr, sr, koo: _p4(
-                        step, xn, kp, ko, ik, cr, sr, koo
-                    ),
-                    p4_in_specs,
-                    [p4_out_spec],
-                    x_norm_hbm,
-                    raw_c_hbm,
-                    raw_a_hbm,
-                    inv_k_hbm,
-                    cos_hbm.at[0],
-                    sin_hbm.at[0],
-                    k_out_hbm.at[0, my_part],
-                )
-                for slot in range(min(2, n_m)):
-                    _wait_kv_d2d_sends(slot)
-            else:
-                _run_stage(
-                    _p4,
-                    p4_in_specs,
-                    [p4_out_spec, p4_out_spec, p4_out_spec],
-                    x_norm_hbm,
-                    raw_c_hbm,
-                    raw_a_hbm,
-                    inv_k_hbm,
-                    cos_hbm.at[0],
-                    sin_hbm.at[0],
-                    k_out_hbm.at[0, 1],
-                    k_out_hbm.at[0, 0],
                     v_out_hbm.at[0, 0],
                 )
 
-            # ---- PASS 5: V1 (own) ----
-            _finish_next_w(2, my_part)
-            p5_lo, p5_hi = w_slots[0], w_slots[1]
+            # ---- PASS 1: V half 1 (own) ----
+            _load_w(2, my_part)
 
-            def _p5(step: Any, xn_ref: Any, v_out_ref: Any) -> None:
+            def _p1(step: Any, xn_ref: Any, v_out_ref: Any) -> None:
                 mi = step.index[0]
                 b_o = _bias_row(2, my_part)
-                for sm in range(0, bm, sub_m):
-                    ms = _tile_mask_sub(mi, sm)
-                    v_maxs_g: list[jax.Array] = []
-                    g0_v = 0
-                    for step_i in range(n_sn):
-                        sn = step_i * sub_n
-                        hb = sn // head_dim
-                        acc = _accum_tile(xn_ref, sm, sn, p5_lo, p5_hi)
+                v_maxs = [jnp.zeros((1, head_dim), dtype=jnp.float32) for _ in range(h_part)]
+                heads_per_sub = sub_n // head_dim
+                for sn in range(0, n_part, sub_n):
+                    hb = sn // head_dim
+                    for sm in range(0, bm, sub_m):
+                        acc = jnp.zeros((sub_m, sub_n), dtype=jnp.float32)
+                        for ki in range(n_k):
+                            k_sl = slice(ki * bk_step, (ki + 1) * bk_step)
+                            acc = acc + _dot_sub(xn_ref[sm : sm + sub_m, k_sl], k_sl, sn)
                         val_bf = acc.astype(jnp.bfloat16) + jnp.broadcast_to(
                             b_o[0:1, sn : sn + sub_n], (sub_m, sub_n)
                         )
+                        ms = _tile_mask_sub(mi, sm)
                         for hi in range(heads_per_sub):
                             vh = val_bf[:, hi * head_dim : (hi + 1) * head_dim]
                             v_out_ref[hb + hi, sm : sm + sub_m, :] = vh
@@ -1071,23 +502,263 @@ def _run_qkv_rope_d2d_pallas(
                                 axis=0,
                                 keepdims=True,
                             )
-                            v_maxs_g.append(
-                                jnp.broadcast_to(
-                                    jnp.max(cm, axis=1, keepdims=True), (1, head_dim)
-                                )
+                            v_maxs[hb + hi] = jnp.maximum(
+                                v_maxs[hb + hi],
+                                jnp.broadcast_to(jnp.max(cm, axis=1, keepdims=True), (1, head_dim)),
                             )
-                        if len(v_maxs_g) == 8 or step_i == n_sn - 1:
-                            _flush_stats_grp(1, g0_v, 2, v_maxs_g)
-                            g0_v += len(v_maxs_g)
-                            v_maxs_g.clear()
+                _update_stats_col(stats_vmem, 1, h_part, h_part_pad, 2, v_maxs, take_max=True)
 
             _run_stage(
-                _p5,
+                _p1,
                 [pl.BlockSpec((bm, d_model), lambda mi: (mi, 0))],
                 [pl.BlockSpec((h_part, bm, head_dim), lambda mi: (0, mi, 0))],
                 x_norm_hbm,
                 v_out_hbm.at[0, my_part],
             )
+
+            # ---- PASS 2 & 3 (Q), PASS 4 & 5 (K) ----
+            def _run_qk(
+                proj_idx: int,
+                sem_id: int,
+                out_hbm: Any,
+                wp_p0: Any,
+                wp_p1: Any,
+                scv: float,
+                isk: bool,
+            ) -> None:
+                _load_w(proj_idx, half0_part)
+                heads_per_sub = sub_n // head_dim
+
+                def _pa(step: Any, xn_ref: Any, pr_ref: Any, ss_ref: Any) -> None:
+                    del step
+                    b_p = _bias_row(proj_idx, half0_part)
+                    for sm in range(0, bm, sub_m):
+                        sq = jnp.zeros((sub_m, head_dim), dtype=jnp.float32)
+                        for sn in range(0, n_part, sub_n):
+                            acc = jnp.zeros((sub_m, sub_n), dtype=jnp.float32)
+                            for ki in range(n_k):
+                                k_sl = slice(ki * bk_step, (ki + 1) * bk_step)
+                                acc = acc + _dot_sub(xn_ref[sm : sm + sub_m, k_sl], k_sl, sn)
+                            val_bf = acc.astype(jnp.bfloat16) + jnp.broadcast_to(
+                                b_p[0:1, sn : sn + sub_n], (sub_m, sub_n)
+                            )
+                            pr_ref[sm : sm + sub_m, sn : sn + sub_n] = val_bf
+                            for hi in range(heads_per_sub):
+                                v32 = val_bf[:, hi * head_dim : (hi + 1) * head_dim].astype(
+                                    jnp.float32
+                                )
+                                sq = sq + v32 * v32
+                        ss_ref[sm : sm + sub_m, :] = sq
+
+                _run_stage(
+                    _pa,
+                    [pl.BlockSpec((bm, d_model), lambda mi: (mi, 0))],
+                    [
+                        pl.BlockSpec((bm, n_part), lambda mi: (mi, 0)),
+                        pl.BlockSpec((bm, head_dim), lambda mi: (mi, 0)),
+                    ],
+                    x_norm_hbm,
+                    peer_raw_hbm,
+                    sum_sq_hbm,
+                )
+
+                _load_w(proj_idx, my_part)
+
+                def _pb(
+                    step: Any,
+                    xn_ref: Any,
+                    pr_ref: Any,
+                    ss_ref: Any,
+                    cos_ref: Any,
+                    sin_ref: Any,
+                    own_ref: Any,
+                    p0_loc_ref: Any = None,
+                ) -> None:
+                    mi = step.index[0]
+                    slot = mi & 1
+                    if uly_size > 1:
+                        lax.cond(
+                            mi >= 2,
+                            lambda: _wait_d2d_send(sem_id, slot, out_hbm),
+                            lambda: None,
+                        )
+                    b_o = _bias_row(proj_idx, my_part)
+                    p_sqs = [jnp.zeros((1, head_dim), dtype=jnp.float32) for _ in range(h_part)]
+                    o_sqs = [jnp.zeros((1, head_dim), dtype=jnp.float32) for _ in range(h_part)]
+                    p_sums = (
+                        [jnp.zeros((1, head_dim), dtype=jnp.float32) for _ in range(h_part)]
+                        if isk
+                        else []
+                    )
+                    o_sums = (
+                        [jnp.zeros((1, head_dim), dtype=jnp.float32) for _ in range(h_part)]
+                        if isk
+                        else []
+                    )
+
+                    for sm in range(0, bm, sub_m):
+                        sq = ss_ref[sm : sm + sub_m, :]
+                        for sn in range(0, n_part, sub_n):
+                            acc = jnp.zeros((sub_m, sub_n), dtype=jnp.float32)
+                            for ki in range(n_k):
+                                k_sl = slice(ki * bk_step, (ki + 1) * bk_step)
+                                acc = acc + _dot_sub(xn_ref[sm : sm + sub_m, k_sl], k_sl, sn)
+                            val_bf = acc.astype(jnp.bfloat16) + jnp.broadcast_to(
+                                b_o[0:1, sn : sn + sub_n], (sub_m, sub_n)
+                            )
+                            own_raw_v[:, sn : sn + sub_n] = val_bf
+                            for hi in range(heads_per_sub):
+                                v32 = val_bf[:, hi * head_dim : (hi + 1) * head_dim].astype(
+                                    jnp.float32
+                                )
+                                sq = sq + v32 * v32
+
+                        inv_rms = lax.rsqrt(_vpu_row_sum(sq, sub_m, head_dim) * inv_d + eps_qk)
+                        inv_rms_g = jnp.concatenate([inv_rms] * h_grp, axis=0)
+                        cos_g = jnp.concatenate(
+                            [cos_ref[sm : sm + sub_m, :].astype(jnp.float32)] * h_grp, axis=0
+                        )
+                        sin_g = jnp.concatenate(
+                            [sin_ref[sm : sm + sub_m, :].astype(jnp.float32)] * h_grp, axis=0
+                        )
+                        mask_g = jnp.concatenate([_tile_mask_sub(mi, sm)] * h_grp, axis=0)
+
+                        # Half 0 (peer on uly==2, local group 0 on uly==1)
+                        for g in range(h_part // h_grp):
+                            h0 = g * h_grp
+                            xs = [
+                                pr_ref[
+                                    sm : sm + sub_m, (h0 + i) * head_dim : (h0 + i + 1) * head_dim
+                                ].astype(jnp.float32)
+                                for i in range(h_grp)
+                            ]
+                            ws = [
+                                _broadcast_1_to_m(
+                                    wp_p0[:, (h0 + i) * head_dim : (h0 + i + 1) * head_dim], sub_m
+                                ).astype(jnp.float32)
+                                for i in range(h_grp)
+                            ]
+                            xn = (
+                                (jnp.concatenate(xs, axis=0) * inv_rms_g)
+                                * jnp.concatenate(ws, axis=0)
+                            ).astype(jnp.bfloat16)
+                            rot = lax.dot_general(
+                                xn,
+                                ps_reg,
+                                (((1,), (0,)), ((), ())),
+                                preferred_element_type=jnp.float32,
+                            )
+                            of32 = xn.astype(jnp.float32) * cos_g + rot * sin_g
+                            if scv != 1.0:
+                                of32 = of32 * scv
+                            obf = of32.astype(jnp.bfloat16)
+                            xm = jnp.where(mask_g, obf.astype(jnp.float32), 0.0)
+                            sq_g = _vpu_row_sum(xm * xm, h_grp * sub_m, head_dim)
+                            for i in range(h_grp):
+                                r0, r1 = i * sub_m, (i + 1) * sub_m
+                                if uly_size > 1:
+                                    stage_peer[slot, h0 + i, sm : sm + sub_m, :] = obf[r0:r1, :]
+                                else:
+                                    p0_loc_ref[h0 + i, sm : sm + sub_m, :] = obf[r0:r1, :]
+                                p_sqs[h0 + i] = jnp.maximum(
+                                    p_sqs[h0 + i], jnp.max(sq_g[r0:r1, :], axis=0, keepdims=True)
+                                )
+                                if isk:
+                                    p_sums[h0 + i] = p_sums[h0 + i] + jnp.sum(
+                                        xm[r0:r1, :], axis=0, keepdims=True
+                                    )
+
+                        # Half 1 (own local)
+                        for g in range(h_part // h_grp):
+                            h0 = g * h_grp
+                            xs = [
+                                own_raw_v[
+                                    :, (h0 + i) * head_dim : (h0 + i + 1) * head_dim
+                                ].astype(jnp.float32)
+                                for i in range(h_grp)
+                            ]
+                            ws = [
+                                _broadcast_1_to_m(
+                                    wp_p1[:, (h0 + i) * head_dim : (h0 + i + 1) * head_dim], sub_m
+                                ).astype(jnp.float32)
+                                for i in range(h_grp)
+                            ]
+                            xn = (
+                                (jnp.concatenate(xs, axis=0) * inv_rms_g)
+                                * jnp.concatenate(ws, axis=0)
+                            ).astype(jnp.bfloat16)
+                            rot = lax.dot_general(
+                                xn,
+                                ps_reg,
+                                (((1,), (0,)), ((), ())),
+                                preferred_element_type=jnp.float32,
+                            )
+                            of32 = xn.astype(jnp.float32) * cos_g + rot * sin_g
+                            if scv != 1.0:
+                                of32 = of32 * scv
+                            obf = of32.astype(jnp.bfloat16)
+                            xm = jnp.where(mask_g, obf.astype(jnp.float32), 0.0)
+                            sq_g = _vpu_row_sum(xm * xm, h_grp * sub_m, head_dim)
+                            for i in range(h_grp):
+                                r0, r1 = i * sub_m, (i + 1) * sub_m
+                                own_ref[h0 + i, sm : sm + sub_m, :] = obf[r0:r1, :]
+                                o_sqs[h0 + i] = jnp.maximum(
+                                    o_sqs[h0 + i], jnp.max(sq_g[r0:r1, :], axis=0, keepdims=True)
+                                )
+                                if isk:
+                                    o_sums[h0 + i] = o_sums[h0 + i] + jnp.sum(
+                                        xm[r0:r1, :], axis=0, keepdims=True
+                                    )
+
+                    if uly_size > 1:
+                        _start_d2d(sem_id, slot, mi, out_hbm)
+                    if isk:
+                        _update_stats_k(stats_vmem, 0, h_part, h_part_pad, p_sums, p_sqs)
+                        _update_stats_k(stats_vmem, 1, h_part, h_part_pad, o_sums, o_sqs)
+                    else:
+                        _update_stats_col(stats_vmem, 0, h_part, h_part_pad, 0, p_sqs, take_max=True)
+                        _update_stats_col(stats_vmem, 1, h_part, h_part_pad, 0, o_sqs, take_max=True)
+
+                pb_in_specs = [
+                    pl.BlockSpec((bm, d_model), lambda mi: (mi, 0)),
+                    pl.BlockSpec((bm, n_part), lambda mi: (mi, 0)),
+                    pl.BlockSpec((bm, head_dim), lambda mi: (mi, 0)),
+                    pl.BlockSpec((bm, head_dim), lambda mi: (mi, 0)),
+                    pl.BlockSpec((bm, head_dim), lambda mi: (mi, 0)),
+                ]
+                pb_out_spec = pl.BlockSpec((h_part, bm, head_dim), lambda mi: (0, mi, 0))
+                if uly_size > 1:
+                    _run_stage(
+                        lambda step, xnr, prr, ssr, cr, sr, or_: _pb(
+                            step, xnr, prr, ssr, cr, sr, or_
+                        ),
+                        pb_in_specs,
+                        [pb_out_spec],
+                        x_norm_hbm,
+                        peer_raw_hbm,
+                        sum_sq_hbm,
+                        cos_hbm.at[0],
+                        sin_hbm.at[0],
+                        out_hbm.at[0, my_part],
+                    )
+                    for slot in range(min(2, n_m)):
+                        _wait_d2d_send(sem_id, slot, out_hbm)
+                else:
+                    _run_stage(
+                        _pb,
+                        pb_in_specs,
+                        [pb_out_spec, pb_out_spec],
+                        x_norm_hbm,
+                        peer_raw_hbm,
+                        sum_sq_hbm,
+                        cos_hbm.at[0],
+                        sin_hbm.at[0],
+                        out_hbm.at[0, 1],
+                        out_hbm.at[0, 0],
+                    )
+
+            _run_qk(0, 1, q_out_hbm, wq_p0, wq_p1, q_scale, False)
+            _run_qk(1, 2, k_out_hbm, wk_p0, wk_p1, 1.0, True)
 
             if uly_size > 1:
                 cp_sr = pltpu.make_async_remote_copy(
@@ -1107,14 +778,10 @@ def _run_qkv_rope_d2d_pallas(
                 cp_sr.wait_recv()
 
                 def _wr_pair(p_i: Any, _: Any) -> None:
-                    for sid, sbuf, oh in (
-                        (0, stage_peer_v, v_out_hbm),
-                        (1, stage_peer, q_out_hbm),
-                        (2, stage_peer, k_out_hbm),
-                    ):
+                    for sid, oh in ((0, v_out_hbm), (1, q_out_hbm), (2, k_out_hbm)):
                         for slot in range(2):
                             pltpu.make_async_remote_copy(
-                                sbuf.at[slot],
+                                stage_peer.at[slot],
                                 oh.at[0, my_part, :, pl.ds(0, bm), :],
                                 sem_rsend.at[sid, slot],
                                 sem_rrecv.at[sid, slot],
@@ -1125,13 +792,9 @@ def _run_qkv_rope_d2d_pallas(
                 if n_m >= 2:
                     lax.fori_loop(0, n_m // 2, _wr_pair, None)
                 if n_m % 2 == 1:
-                    for sid, sbuf, oh in (
-                        (0, stage_peer_v, v_out_hbm),
-                        (1, stage_peer, q_out_hbm),
-                        (2, stage_peer, k_out_hbm),
-                    ):
+                    for sid, oh in ((0, v_out_hbm), (1, q_out_hbm), (2, k_out_hbm)):
                         pltpu.make_async_remote_copy(
-                            sbuf.at[0],
+                            stage_peer.at[0],
                             oh.at[0, my_part, :, pl.ds(0, bm), :],
                             sem_rsend.at[sid, 0],
                             sem_rrecv.at[sid, 0],
@@ -1149,10 +812,7 @@ def _run_qkv_rope_d2d_pallas(
                 cp_s0.wait()
                 cp_s1.wait()
 
-        if prefetch_w:
-            w_vmem_shape = (3, d_model, bn_half) if weights_kn else (3, bn_half, d_model)
-        else:
-            w_vmem_shape = (d_model, n_part) if weights_kn else (n_part, d_model)
+        w_vmem_shape = (d_model, n_part) if weights_kn else (n_part, d_model)
         stage_shape = (2, h_part, bm, head_dim) if uly_size > 1 else (1, 1, 8, head_dim)
         pl.run_scoped(
             _body,
@@ -1166,7 +826,7 @@ def _run_qkv_rope_d2d_pallas(
             pltpu.VMEM((8, n_part), jnp.bfloat16),
             pltpu.VMEM((head_dim, head_dim), jnp.bfloat16),
             pltpu.VMEM(stage_shape, jnp.bfloat16),
-            pltpu.VMEM(stage_shape, jnp.bfloat16),
+            pltpu.VMEM((sub_m, n_part), jnp.bfloat16),
             pltpu.VMEM((2, h_part_pad, n_stats_cols), jnp.float32),
         )
         if uly_size > 1:
@@ -1177,25 +837,19 @@ def _run_qkv_rope_d2d_pallas(
     out_qkv_shape = jax.ShapeDtypeStruct(
         (batch, 2, h_part, seq_padded, head_dim), jnp.bfloat16
     )
-    out_st_shape = jax.ShapeDtypeStruct(
-        (batch, 2, h_part_pad, n_stats_cols), jnp.float32
-    )
-    eff_vmem_bytes = (
-        max(vmem_limit_bytes, 58 * 1024 * 1024) if prefetch_w else vmem_limit_bytes
-    )
+    out_st_shape = jax.ShapeDtypeStruct((batch, 2, h_part_pad, n_stats_cols), jnp.float32)
     compiler_params = pltpu.CompilerParams(
         collective_id=collective_id if uly_size > 1 else None,
-        vmem_limit_bytes=None if interpret else eff_vmem_bytes,
+        vmem_limit_bytes=None if interpret else vmem_limit_bytes,
         disable_bounds_checks=True,
-        skip_device_barrier=True,
         flags={"XLA_TPU_FORCE_LP_LLO_SCHEDULER": True} if not interpret else {},
     )
-    q_u, k_u, v_u, st_u, *_ = pl.pallas_call(
+    q_u, k_u, v_u, st_u, _, _, _ = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             in_specs=[hbm] * 10,
-            out_specs=[hbm] * 12,
+            out_specs=[hbm] * 7,
             scratch_shapes=[
                 pltpu.SemaphoreType.DMA((8,)),
                 pltpu.SemaphoreType.DMA((4, 2)),
@@ -1210,11 +864,6 @@ def _run_qkv_rope_d2d_pallas(
             out_st_shape,
             jax.ShapeDtypeStruct((seq_padded, d_model), jnp.bfloat16),
             jax.ShapeDtypeStruct((seq_padded, n_part), jnp.bfloat16),
-            jax.ShapeDtypeStruct((seq_padded, n_part), jnp.bfloat16),
-            jax.ShapeDtypeStruct((seq_padded, n_part), jnp.bfloat16),
-            jax.ShapeDtypeStruct((seq_padded, head_dim), jnp.float32),
-            jax.ShapeDtypeStruct((seq_padded, head_dim), jnp.float32),
-            jax.ShapeDtypeStruct((seq_padded, head_dim), jnp.float32),
             jax.ShapeDtypeStruct((seq_padded, head_dim), jnp.float32),
         ),
         compiler_params=compiler_params,
@@ -1271,6 +920,7 @@ def qkv_rope_d2d_jax(
     vmem_limit_bytes: int = DEFAULT_VMEM_LIMIT_BYTES,
     collective_id: int = 0,
     interpret: bool = False,
+    use_v4: bool | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Run fused LN1+AdaLN1+to_qkv+QKNorm+RoPE+stats+D2D A2A on one shard."""
     del k_chunk, n_sub  # Derived directly per d_model / head_dim in N-outer path.
@@ -1328,8 +978,15 @@ def qkv_rope_d2d_jax(
     wk_p_arr = jnp.broadcast_to(wk_norm.reshape(2, 1, n_part), (2, 8, n_part))
     pair_swap = jnp.asarray(_pair_swap_np(head_dim), dtype=jnp.bfloat16)
     vlen_arr = jnp.atleast_1d(valid_local_len).astype(jnp.int32)
+    eff_use_v4 = wan_mk_qkv_v4_enabled() if use_v4 is None else bool(use_v4)
+    if eff_use_v4:
+        from .qkv_rope_d2d_v4 import _run_qkv_rope_d2d_pallas_v4
 
-    return _run_qkv_rope_d2d_pallas(
+        launcher = _run_qkv_rope_d2d_pallas_v4
+    else:
+        launcher = _run_qkv_rope_d2d_pallas
+
+    return launcher(
         vlen_arr,
         x_pad,
         one_plus_sc,
@@ -1373,6 +1030,7 @@ def get_qkv_rope_d2d_op(
     n_sub: int = DEFAULT_N_SUB,
     weight_layout: str = "auto",
     weights_kn: bool = False,
+    use_v4: bool = False,
 ) -> Any:
     """Build cached ``torch.tpu.pallas.jax_op`` for Track C fused QKV+RoPE+D2D."""
     from torch.tpu import pallas
@@ -1436,6 +1094,7 @@ def get_qkv_rope_d2d_op(
                 n_sub=n_sub,
                 weight_layout=weight_layout,
                 weights_kn=weights_kn,
+                use_v4=use_v4,
             )
             return (
                 q_u[None, None, None],
@@ -1479,8 +1138,9 @@ def get_qkv_rope_d2d_op(
             valid_local_len,
         )
 
+    ver_tag = "v4" if use_v4 else "v3"
     name = (
-        f"pallas::wan_mk_qkv_d2d_no_{outer_size}_{ring_size}_{uly_size}"
+        f"pallas::wan_mk_qkv_d2d_{ver_tag}_{outer_size}_{ring_size}_{uly_size}"
         f"_{head_dim}_{block_rows}_{m_sub}_{'kn' if weights_kn else 'nk'}"
         f"_{'ps' if prescale else 'ns'}"
     )
@@ -1566,6 +1226,7 @@ def _init_mk_logger() -> logging.Logger:
 _logger = _init_mk_logger()
 
 WAN_MK_QKV_ENV = "VLLM_OMNI_TPU_WAN_MK_QKV"
+WAN_MK_QKV_V4_ENV = "VLLM_OMNI_TPU_WAN_MK_QKV_V4"
 WAN_MK_QKV_BLOCK_ROWS_ENV = "VLLM_OMNI_TPU_WAN_MK_QKV_BLOCK_ROWS"
 WAN_MK_QKV_K_CHUNK_ENV = "VLLM_OMNI_TPU_WAN_MK_QKV_K_CHUNK"
 WAN_MK_QKV_N_SUB_ENV = "VLLM_OMNI_TPU_WAN_MK_QKV_N_SUB"
@@ -1594,19 +1255,26 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
-def wan_mk_qkv_enabled() -> bool:
-    """Whether the Track C fused QKV+RoPE+D2D megakernel is enabled."""
+def _env_flag(name: str, default: bool = False) -> bool:
     try:
         from vllm_torchtpu.envs import env_bool  # type: ignore[import-not-found]
 
-        return bool(env_bool(WAN_MK_QKV_ENV, False)())
+        return bool(env_bool(name, default)())
     except ImportError:
-        return os.environ.get(WAN_MK_QKV_ENV, "0").strip().lower() in (
-            "1",
-            "true",
-            "yes",
-            "on",
-        )
+        raw = os.environ.get(name, "").strip().lower()
+        if not raw:
+            return default
+        return raw in ("1", "true", "yes", "on")
+
+
+def wan_mk_qkv_enabled() -> bool:
+    """Whether the Track C fused QKV+RoPE+D2D megakernel is enabled."""
+    return _env_flag(WAN_MK_QKV_ENV, False)
+
+
+def wan_mk_qkv_v4_enabled() -> bool:
+    """Whether Track C v4 cross-stage Q->K->V overlapped kernel is enabled."""
+    return _env_flag(WAN_MK_QKV_V4_ENV, False)
 
 
 def _mk_qkv_tiling() -> tuple[int, int, int, int, str]:
@@ -1756,14 +1424,16 @@ def wan_self_attention_mk_qkv(
     rope._set_qk_prescaled_flag(attn, prescale)
     block_rows, m_sub, k_chunk, n_sub, weight_layout = _mk_qkv_tiling()
     weights_kn = bool(_resolve_to_qkv_kn(attn.to_qkv, dim))
+    use_v4 = wan_mk_qkv_v4_enabled()
     if not _LOGGED_MK_QKV_ACTIVE:
         _LOGGED_MK_QKV_ACTIVE = True
         _logger.info(
             "Track C wan_self_attention_mk_qkv ACTIVE: shape=%s layout=%s "
-            "weights_kn=%s tiling=%s",
+            "weights_kn=%s v4=%s tiling=%s",
             tuple(hidden_states.shape),
             layout,
             weights_kn,
+            use_v4,
             (block_rows, m_sub, k_chunk, n_sub, weight_layout),
         )
 
@@ -1784,6 +1454,7 @@ def wan_self_attention_mk_qkv(
         n_sub=n_sub,
         weight_layout=weight_layout,
         weights_kn=weights_kn,
+        use_v4=use_v4,
     )
     q_u, k_u, v_u, stats_u = op(
         hidden_states.reshape(1, 1, 1, batch, seq_local, dim),
