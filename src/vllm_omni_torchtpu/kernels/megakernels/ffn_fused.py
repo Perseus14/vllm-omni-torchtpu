@@ -87,6 +87,13 @@ class FfnTiling:
     # projection streams (ffn_dim, bn) weight chunks over output columns.
     two_phase: bool = False
     bn: int = 256
+    # Timing diagnostics for the single-phase kernel. Both give WRONG results
+    # and exist only to attribute time; never set them outside a microbench.
+    #   debug_fixed_weight_chunk: every grid step reads weight chunk 0, so the
+    #     pipeline skips the weight DMA (same MXU work, no weight streaming).
+    #   debug_no_gelu: the GELU is replaced by the identity.
+    debug_fixed_weight_chunk: bool = False
+    debug_no_gelu: bool = False
 
 
 DEFAULT_TILING = FfnTiling()
@@ -190,7 +197,8 @@ def _ffn_kernel(
         _NN if weights_kn else _NT,
         preferred_element_type=F32,
     )
-    g = gelu_tanh_f32(h + bup_ref[0:1, :].astype(F32), t.tanh_impl).astype(BF16)
+    h = h + bup_ref[0:1, :].astype(F32)
+    g = (h if t.debug_no_gelu else gelu_tanh_f32(h, t.tanh_impl)).astype(BF16)
 
     # Down-projection, accumulated in f32 across ffn_dim chunks.
     for n in range(dim // t.nc):
@@ -461,8 +469,13 @@ def wan_ffn_fused(
         out_shape = jax.ShapeDtypeStruct((batch, seq_len, dim), x.dtype)
     if weights_kn:
         # Chunk-major packs: every streamed chunk is one contiguous HBM block.
-        wup_spec = pl.BlockSpec((None, dim, t.bf), lambda b, m, f: (f, 0, 0))
-        wdn_spec = pl.BlockSpec((None, t.bf, dim), lambda b, m, f: (f, 0, 0))
+        fixed = t.debug_fixed_weight_chunk
+        wup_spec = pl.BlockSpec(
+            (None, dim, t.bf), lambda b, m, f: (0 if fixed else f, 0, 0)
+        )
+        wdn_spec = pl.BlockSpec(
+            (None, t.bf, dim), lambda b, m, f: (0 if fixed else f, 0, 0)
+        )
     else:
         wup_spec = pl.BlockSpec((t.bf, dim), lambda b, m, f: (f, 0))
         wdn_spec = pl.BlockSpec((dim, t.bf), lambda b, m, f: (0, f))
