@@ -137,6 +137,12 @@ def apply_omni_model_specific_patches() -> None:
     from vllm_omni_torchtpu.wan_block_boundary import patch_wan_block_boundary
 
     patch_wan_block_boundary()
+    # Opt-in (VLLM_OMNI_TPU_WAN_CACHE_CROSS_ATTN_KV); a no-op when unset.
+    # Registered before _patch_wan_cross_attn_norm_opt so optional to_q
+    # barriers wrap outside cached cross-attention forward (#393).
+    from vllm_omni_torchtpu.wan_cross_kv_cache import patch_wan_cross_attn_kv_cache
+
+    patch_wan_cross_attn_kv_cache()
     _patch_wan_cross_attn_norm_opt()
 
 
