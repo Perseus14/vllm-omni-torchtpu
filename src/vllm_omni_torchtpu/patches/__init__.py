@@ -27,6 +27,7 @@ qwen3omni_thinker.py.
 """
 
 import importlib
+import math
 from functools import cache as run_once
 from typing import Any
 
@@ -206,6 +207,46 @@ def _patch_wan_pair_swap_rope() -> None:
     logger.info("Applied TPU patch: pair-swap matmul RotaryEmbeddingWan.")
 
 
+_GELU_SQRT_2_OVER_PI = math.sqrt(2.0 / math.pi)
+_GELU_CUBIC_COEFF = 0.044715
+_GELU_SQRT_2_OVER_PI_X_C = _GELU_SQRT_2_OVER_PI * _GELU_CUBIC_COEFF
+
+
+def _wan_exact_tanh_gelu_jax(y: Any) -> Any:
+    """Exact FP32 tanh-GELU lowering to ``lax.tanh(..., HIGHEST)``.
+
+    Uses compile-time FP32 constants (avoiding torch_tpu's runtime FP64
+    ``X64SplitLow`` scalar args for Python float literals) and emits a single
+    ``stablehlo.tanh`` with ``AccuracyMode.HIGHEST`` instead of PyTorch's
+    ``exp + divide`` lowering.
+    """
+    import jax.numpy as jnp
+    from jax import lax
+
+    yf = y.astype(jnp.float32)
+    u = yf * (
+        jnp.float32(_GELU_SQRT_2_OVER_PI)
+        + jnp.float32(_GELU_SQRT_2_OVER_PI_X_C) * (yf * yf)
+    )
+    accuracy = getattr(getattr(lax, "AccuracyMode", None), "HIGHEST", None)
+    t = lax.tanh(u, accuracy=accuracy) if accuracy is not None else lax.tanh(u)
+    return (jnp.float32(0.5) * yf * (jnp.float32(1.0) + t)).astype(y.dtype)
+
+
+@run_once
+def _wan_exact_tanh_gelu_op() -> Any:
+    """Builds the torch custom op for exact FP32 ``lax.tanh`` GELU."""
+    import jax
+    from torch.tpu import pallas
+
+    def wan_exact_tanh_gelu(y: jax.Array) -> jax.Array:
+        return _wan_exact_tanh_gelu_jax(y)
+
+    op = pallas.jax_op("pallas::wan_exact_tanh_gelu", wan_exact_tanh_gelu)
+    op.register_fake(lambda y: y.new_empty(y.shape))
+    return op
+
+
 def _patch_wan_ffn_gelu_fence() -> None:
     # -------------------------------------------------------------------------
     # TODO: Remove this patch once XLA stops duplicating the elementwise producer
@@ -230,12 +271,25 @@ def _patch_wan_ffn_gelu_fence() -> None:
         ColumnParallelGELU, "_tpu_orig_forward", ColumnParallelGELU.forward
     )
     ColumnParallelGELU._tpu_orig_forward = orig_forward
+    use_exact_tanh_gelu = env_bool("VLLM_OMNI_TPU_WAN_EXACT_TANH_GELU", False)()
 
     def _fenced_gelu_forward(self: Any, x: torch.Tensor) -> torch.Tensor:
+        if (
+            use_exact_tanh_gelu
+            and getattr(self, "approximate", None) == "tanh"
+            and x.device.type == "tpu"
+        ):
+            projected = self.proj(x)
+            if isinstance(projected, tuple):
+                projected = projected[0]
+            return _optimization_barrier_op()(_wan_exact_tanh_gelu_op()(projected))
         return _optimization_barrier_op()(orig_forward(self, x))
 
     ColumnParallelGELU.forward = _fenced_gelu_forward
-    logger.info("Applied TPU patch: fusion fence after Wan FFN GELU.")
+    logger.info(
+        "Applied TPU patch: fusion fence after Wan FFN GELU%s.",
+        " (with exact FP32 lax.tanh GELU)" if use_exact_tanh_gelu else "",
+    )
 
 
 _D2H_STREAM_PATCHED = "_tpu_d2h_stream_patched"
