@@ -1,0 +1,394 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Fixed-m ring attention orchestration over Pallas splash attention kernels.
+
+Opt-in environment switch (default OFF -> exact PR #38 online ring parity):
+- ``VLLM_OMNI_TPU_RING_FIXED_M=1``: compute ring-global k-centered Cauchy-Schwarz
+  fixed-m bounds once before the ring loop, then dispatch via ``jax.lax.cond`` on
+  the ring-agreed ``all_fixed_global`` predicate between:
+  1. ``_accumulate_scan``: single-body ``uniform_fixed_m=True`` residual kernel
+     accumulating unnormalized ``(o_sum, l_sum)`` directly across hops and
+     normalizing once inside the branch.
+  2. ``_lse_scan``: hybrid per-head ``use_fixed_m=True, uniform_fixed_m=False``
+     residual kernel (so clean heads still run ``body_fixed`` while outlier
+     heads fall back to online softmax) merged in exact f32 log2-sum-exp.
+
+Both branches issue ``lax.ppermute`` before the residual kernel on every non-last
+hop and skip the trailing rotation on the last hop so K/V communication overlaps
+the Pallas kernel with zero wasted trailing ICI traffic.
+"""
+
+from __future__ import annotations
+
+import functools
+import inspect
+import math
+import os
+from collections.abc import Callable
+from typing import Any
+
+import jax
+import jax.numpy as jnp
+from jax import lax
+
+from vllm_omni_torchtpu.kernels.diffusion_attention.block_sizes import detect_spec
+from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
+    ATTN_PRESCALE_ENV,
+    FIXED_M_SAFE_BOUND,
+    LOG2_E,
+    LSE_EPS,
+    _slice_seq,
+    max_row_norm_per_head,
+    merge_partials,
+    partial_to_lse,
+    residual_flash_attention_bhsd,
+)
+from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
+    ring_flash_attention_bhsd as _online_ring_flash_attention_bhsd,
+)
+
+RING_FIXED_M_ENV = "VLLM_OMNI_TPU_RING_FIXED_M"
+
+# Upper bound on |V| across all ring shards ensuring that
+# 2^FIXED_M_RECENTER * S_total * |V| stays well below float32 max (2^128).
+RING_V_MAX_BOUND = 256.0
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+@functools.cache
+def _accepts_kwarg(fn: Callable[..., Any], kwarg: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    if kwarg in sig.parameters:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
+
+def ring_fixed_m_operands(
+    query: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    *,
+    score_scale: float,
+    ring_axis: str,
+    gate: float = FIXED_M_SAFE_BOUND,
+    v_max_bound: float = RING_V_MAX_BOUND,
+    seq_axis: int = 2,
+    q_seq_len: int | None = None,
+    kv_seq_len: int | None = None,
+) -> tuple[jax.Array, jax.Array]:
+    """Computes ring-global k-centered fixed-m metadata and uniform predicate.
+
+    Args:
+        query: Local query shard ``(B, H_q, S_q, D)`` (unscaled if
+            ``score_scale != 1.0``, or pre-scaled by ``scale * LOG2_E``).
+        key: Local key shard ``(B, H_kv, S_kv, D)``.
+        value: Local value shard ``(B, H_kv, S_kv, D)``.
+        score_scale: Positive scalar converting ``q @ k.T`` to base-2 logits
+            (``1.0`` when Q is pre-scaled).
+        ring_axis: Collective axis name spanning the ring group.
+        gate: Upper bound on ``qn_max * (kn_cent_max + 2 * kn_mean_norm)``.
+        v_max_bound: Maximum allowed ``|v|`` for fixed-m accumulation safety.
+        seq_axis: Sequence dimension (``2`` for BHSD).
+        q_seq_len: Optional unpadded local query length.
+        kv_seq_len: Optional unpadded local KV length (assumed equal across ring
+            shards).
+
+    Returns:
+        ``(mk_arr, all_fixed_global)`` where:
+        - ``mk_arr`` has shape ``(2, H_q)`` float32: ``mk_arr[0] = ceil(m_bound)``
+          (before subtracting ``FIXED_M_RECENTER`` inside the kernel) and
+          ``mk_arr[1]`` is ``1.0`` for eligible heads and ``0.0`` otherwise.
+        - ``all_fixed_global`` is a scalar bool agreed across all ranks in
+          ``ring_axis`` via ``lax.pmin``.
+    """
+    effective_q_len = q_seq_len
+    if (
+        effective_q_len is None
+        and kv_seq_len is not None
+        and query.shape[seq_axis] == key.shape[seq_axis]
+    ):
+        effective_q_len = min(query.shape[seq_axis], kv_seq_len)
+    q_eff = _slice_seq(query, seq_axis, effective_q_len)
+    k_eff = _slice_seq(key, seq_axis, kv_seq_len)
+    v_eff = _slice_seq(value, seq_axis, kv_seq_len)
+
+    # Exact global key mean across all equal-length ring shards: tiny
+    # (B, H_kv, 1, D) reduction (~10 KiB for Wan2.2 c2r2u2).
+    k32 = k_eff.astype(jnp.float32)
+    k_mean_local = k32.mean(axis=seq_axis, keepdims=True)
+    k_mean_global = lax.pmean(k_mean_local, axis_name=ring_axis)
+
+    # Ring-global max centered key norm and norm of the global key mean.
+    kn_cent_max_local = max_row_norm_per_head(k32 - k_mean_global, seq_axis=seq_axis)
+    kn_cent_max = lax.pmax(kn_cent_max_local, axis_name=ring_axis)
+    kn_mean_norm = jnp.sqrt((k_mean_global**2).sum(axis=-1)).max(axis=(0, seq_axis))
+
+    # Each rank only evaluates its own local Q shard against all K shards.
+    qn_max = max_row_norm_per_head(q_eff, seq_axis=seq_axis)
+    if score_scale != 1.0:
+        qn_max = qn_max * abs(score_scale)
+
+    rep = qn_max.shape[0] // kn_cent_max.shape[0]
+    if rep > 1:
+        kn_cent_max = jnp.repeat(kn_cent_max, rep)
+        kn_mean_norm = jnp.repeat(kn_mean_norm, rep)
+
+    # For every local q_i and every global k_j across all ring shards:
+    #   q_i . k_j <= qn_max * (kn_cent_max + kn_mean_norm) = m_bound
+    #   max_j (q_i . k_j) >= mean_j (q_i . k_j) = q_i . k_mean_global
+    #                     >= -qn_max * kn_mean_norm
+    # Hence (m_bound - 88) - row_max <= gate_bound - 88 <= 112 < 126, preventing
+    # float32 normal underflow while keeping exp2(logit - m_fixed) <= 2^88.
+    m_bound = qn_max * (kn_cent_max + kn_mean_norm)
+    gate_bound = qn_max * (kn_cent_max + 2.0 * kn_mean_norm)
+
+    # Value magnitude guard computed in native dtype (bf16 abs/max are exact)
+    # and reduced across ring_axis so o_sum cannot overflow float32.
+    v_max_local = jnp.max(jnp.abs(v_eff)).astype(jnp.float32)
+    v_max_global = lax.pmax(v_max_local, axis_name=ring_axis)
+    v_ok = v_max_global <= v_max_bound
+
+    head_ok = (gate_bound <= gate) & v_ok
+    mk_arr = jnp.stack([jnp.ceil(m_bound), head_ok.astype(jnp.float32)])
+
+    # Every rank in ring_axis must agree on the lax.cond branch before issuing
+    # collective ppermute calls inside either branch.
+    all_fixed_local = jnp.all(head_ok).astype(jnp.int32)
+    all_fixed_global = lax.pmin(all_fixed_local, axis_name=ring_axis) > 0
+    return mk_arr, all_fixed_global
+
+
+def ring_flash_attention_bhsd(
+    q: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+    *,
+    ring_axis: str = "ring",
+    scale: float | None = None,
+    q_seq_len: int | None = None,
+    kv_seq_len: int | None = None,
+    use_fixed_m: bool | None = None,
+    qk_prescaled: bool | None = None,
+    disable_bounds_checks: bool | None = None,
+    skip_device_barrier: bool | None = None,
+    zero_q_pad: bool | None = None,
+    block_q_override: int | None = None,
+    gate: float = FIXED_M_SAFE_BOUND,
+    v_max_bound: float = RING_V_MAX_BOUND,
+    interpret: bool = False,
+    residual_fn: Callable[..., tuple[jax.Array, jax.Array, jax.Array]] = (
+        residual_flash_attention_bhsd
+    ),
+) -> jax.Array:
+    """Ring attention over ``(B, H, S_local, D)`` with optional fixed-m fast path.
+
+    When ``use_fixed_m`` is ``False`` (the default unless
+    ``VLLM_OMNI_TPU_RING_FIXED_M=1`` is set), delegates to the PR #38 online
+    ring implementation for exact baseline parity.
+    """
+    eff_fixed_m = (
+        _env_flag(RING_FIXED_M_ENV) if use_fixed_m is None else bool(use_fixed_m)
+    )
+    kv_orig_len = kv_seq_len if kv_seq_len is not None else k.shape[2]
+    if (
+        eff_fixed_m
+        and residual_fn is residual_flash_attention_bhsd
+        and kv_orig_len <= detect_spec().safe_kv_block
+    ):
+        # residual_flash_attention_bhsd disables fixed-m when kv_orig_len <=
+        # block_kv and returns hop-dependent online m_curr, which must be merged
+        # via LSE rather than summed in _accumulate_scan.
+        eff_fixed_m = False
+    if not eff_fixed_m:
+        return _online_ring_flash_attention_bhsd(
+            q,
+            k,
+            v,
+            ring_axis=ring_axis,
+            scale=scale,
+            residual_fn=residual_fn,
+        )
+
+    ring_size = lax.axis_size(ring_axis)
+    head_dim = q.shape[-1]
+    use_prescale = (
+        _env_flag(ATTN_PRESCALE_ENV) if qk_prescaled is None else bool(qk_prescaled)
+    )
+    if use_prescale:
+        score_scale = 1.0
+    else:
+        scale_factor = 1.0 / math.sqrt(head_dim) if scale is None else scale
+        score_scale = scale_factor * LOG2_E
+
+    supports_skip_cond = _accepts_kwarg(residual_fn, "skip_uniform_cond")
+
+    def _call_residual(
+        q_in: jax.Array,
+        k_in: jax.Array,
+        v_in: jax.Array,
+        *,
+        uniform: bool,
+        mk_in: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        kwargs: dict[str, Any] = {
+            "scale": scale,
+            "q_seq_len": q_seq_len,
+            "kv_seq_len": kv_seq_len,
+            "use_fixed_m": True,
+            "uniform_fixed_m": uniform,
+            "mk": mk_in,
+            "qk_prescaled": use_prescale,
+            "disable_bounds_checks": disable_bounds_checks,
+            "skip_device_barrier": skip_device_barrier,
+            "zero_q_pad": zero_q_pad,
+            "block_q_override": block_q_override,
+            "interpret": interpret,
+        }
+        if uniform and supports_skip_cond:
+            kwargs["skip_uniform_cond"] = True
+        return residual_fn(q_in, k_in, v_in, **kwargs)
+
+    mk_arr, all_fixed_global = ring_fixed_m_operands(
+        q,
+        k,
+        v,
+        score_scale=score_scale,
+        ring_axis=ring_axis,
+        gate=gate,
+        v_max_bound=v_max_bound,
+        seq_axis=2,
+        q_seq_len=q_seq_len,
+        kv_seq_len=kv_seq_len,
+    )
+
+    if ring_size == 1:
+
+        def _single_uniform(_: None) -> jax.Array:
+            mk_u = jnp.stack([mk_arr[0], jnp.ones_like(mk_arr[0])])
+            o_un, _, l_un = _call_residual(q, k, v, uniform=True, mk_in=mk_u)
+            l_safe = jnp.maximum(l_un, LSE_EPS)
+            return jnp.where(l_un > 0.0, o_un / l_safe, 0.0).astype(q.dtype)
+
+        def _single_hybrid(_: None) -> jax.Array:
+            o_un, m_un, l_un = _call_residual(q, k, v, uniform=False, mk_in=mk_arr)
+            o_norm, _ = partial_to_lse(o_un, m_un, l_un)
+            return o_norm.astype(q.dtype)
+
+        return lax.cond(all_fixed_global, _single_uniform, _single_hybrid, None)
+
+    perm = [(i, (i + 1) % ring_size) for i in range(ring_size)]
+
+    def _accumulate_scan(_: None) -> jax.Array:
+        mk_uniform = jnp.stack([mk_arr[0], jnp.ones_like(mk_arr[0])])
+        k_cur, v_cur = k, v
+        o_sum: jax.Array | None = None
+        l_sum: jax.Array | None = None
+        for hop in range(ring_size):
+            is_last = hop == ring_size - 1
+            if not is_last:
+                # Start next shard transfer before computing so ICI overlaps
+                # the Pallas attention kernel; skip trailing hop rotation.
+                k_next = lax.ppermute(k_cur, axis_name=ring_axis, perm=perm)
+                v_next = lax.ppermute(v_cur, axis_name=ring_axis, perm=perm)
+            o_curr, _, l_curr = _call_residual(
+                q, k_cur, v_cur, uniform=True, mk_in=mk_uniform
+            )
+            if o_sum is None or l_sum is None:
+                o_sum = o_curr
+                l_sum = l_curr
+            else:
+                o_sum = o_sum + o_curr
+                l_sum = l_sum + l_curr
+            if not is_last:
+                k_cur, v_cur = k_next, v_next
+        assert o_sum is not None and l_sum is not None
+        l_safe = jnp.maximum(l_sum, LSE_EPS)
+        o_norm = jnp.where(l_sum > 0.0, o_sum / l_safe, 0.0)
+        # Cast inside the lax.cond branch to halve the branch output copy.
+        return o_norm.astype(q.dtype)
+
+    def _lse_scan(_: None) -> jax.Array:
+        k_cur, v_cur = k, v
+        o_acc: jax.Array | None = None
+        lse_acc: jax.Array | None = None
+        for hop in range(ring_size):
+            is_last = hop == ring_size - 1
+            if not is_last:
+                k_next = lax.ppermute(k_cur, axis_name=ring_axis, perm=perm)
+                v_next = lax.ppermute(v_cur, axis_name=ring_axis, perm=perm)
+            o_curr, m_curr, l_curr = _call_residual(
+                q, k_cur, v_cur, uniform=False, mk_in=mk_arr
+            )
+            o_part, lse_part = partial_to_lse(o_curr, m_curr, l_curr)
+            if o_acc is None or lse_acc is None:
+                o_acc, lse_acc = o_part, lse_part
+            else:
+                o_acc, lse_acc = merge_partials(o_acc, lse_acc, o_part, lse_part)
+            if not is_last:
+                k_cur, v_cur = k_next, v_next
+        assert o_acc is not None
+        return o_acc.astype(q.dtype)
+
+    return lax.cond(all_fixed_global, _accumulate_scan, _lse_scan, None)
+
+
+def ring_flash_attention_bshd(
+    query: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    *,
+    ring_axis: str = "ring",
+    scale: float | None = None,
+    q_seq_len: int | None = None,
+    kv_seq_len: int | None = None,
+    use_fixed_m: bool | None = None,
+    qk_prescaled: bool | None = None,
+    disable_bounds_checks: bool | None = None,
+    skip_device_barrier: bool | None = None,
+    zero_q_pad: bool | None = None,
+    block_q_override: int | None = None,
+    gate: float = FIXED_M_SAFE_BOUND,
+    v_max_bound: float = RING_V_MAX_BOUND,
+    interpret: bool = False,
+    residual_fn: Callable[..., tuple[jax.Array, jax.Array, jax.Array]] = (
+        residual_flash_attention_bhsd
+    ),
+) -> jax.Array:
+    """Ring attention over ``(B, S_local, H, D)`` inputs inside ``shard_map``."""
+    out = ring_flash_attention_bhsd(
+        jnp.swapaxes(query, 1, 2),
+        jnp.swapaxes(key, 1, 2),
+        jnp.swapaxes(value, 1, 2),
+        ring_axis=ring_axis,
+        scale=scale,
+        q_seq_len=q_seq_len,
+        kv_seq_len=kv_seq_len,
+        use_fixed_m=use_fixed_m,
+        qk_prescaled=qk_prescaled,
+        disable_bounds_checks=disable_bounds_checks,
+        skip_device_barrier=skip_device_barrier,
+        zero_q_pad=zero_q_pad,
+        block_q_override=block_q_override,
+        gate=gate,
+        v_max_bound=v_max_bound,
+        interpret=interpret,
+        residual_fn=residual_fn,
+    )
+    return jnp.swapaxes(out, 1, 2)
