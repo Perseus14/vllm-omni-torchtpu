@@ -876,9 +876,7 @@ def test_qkv_norm_rope_bhsd_matches_qk_and_v_zero_ulp(
         interpret=True,
     )
     v_ref = (
-        qkv[:, :, 2 * dim :]
-        .reshape(batch, seq, heads, head_dim)
-        .transpose(0, 2, 1, 3)
+        qkv[:, :, 2 * dim :].reshape(batch, seq, heads, head_dim).transpose(0, 2, 1, 3)
     )
     q_got, k_got, v_got = qkv_norm_rope_bhsd(
         qkv,
@@ -895,3 +893,301 @@ def test_qkv_norm_rope_bhsd_matches_qk_and_v_zero_ulp(
     np.testing.assert_array_equal(np.asarray(q_got), np.asarray(q_ref))
     np.testing.assert_array_equal(np.asarray(k_got), np.asarray(k_ref))
     np.testing.assert_array_equal(np.asarray(v_got), np.asarray(v_ref))
+
+
+@pytest.mark.parametrize(
+    ("seq_len", "valid_len", "head_block", "prescale"),
+    [
+        (24, 24, None, False),
+        (24, 18, None, True),
+        (16, 0, None, True),
+        (16, 11, 2, True),
+    ],
+)
+def test_qkv_norm_rope_bhsd_with_stats_parity_and_nan_pad_mask(
+    seq_len: int,
+    valid_len: int,
+    head_block: int | None,
+    prescale: bool,
+) -> None:
+    """qkv_norm_rope_bhsd_with_stats matches Q/K/V 0-ULP and masks NaN/1e30 pad."""
+    import jax.numpy as jnp
+
+    from vllm_omni_torchtpu import rope as rope_mod
+    from vllm_omni_torchtpu.kernels.diffusion_attention.qk_norm_rope import (
+        qkv_norm_rope_bhsd,
+        qkv_norm_rope_bhsd_with_stats,
+    )
+
+    rng = np.random.default_rng(3100 + seq_len + valid_len + int(prescale))
+    batch, heads, head_dim = 1, 4, 128
+    dim = heads * head_dim
+    qkv_np = rng.normal(0.0, 0.5, (batch, seq_len, 3 * dim)).astype(np.float32)
+    if valid_len < seq_len:
+        mid = valid_len + max(1, (seq_len - valid_len) // 2)
+        qkv_np[:, valid_len:mid, :] = np.nan
+        qkv_np[:, mid:, :] = 1e30
+    qkv = jnp.asarray(qkv_np, dtype=jnp.bfloat16)
+    wq = jnp.asarray(rng.normal(1.0, 0.1, (dim,)), dtype=jnp.bfloat16)
+    wk = jnp.asarray(rng.normal(1.0, 0.1, (dim,)), dtype=jnp.bfloat16)
+    cos = jnp.asarray(rng.normal(0.0, 1.0, (1, seq_len, head_dim)), dtype=jnp.float32)
+    sin = jnp.asarray(rng.normal(0.0, 1.0, (1, seq_len, head_dim)), dtype=jnp.float32)
+    q_scale = (head_dim**-0.5) * rope_mod.LOG2_E if prescale else 1.0
+    vlen_arr = jnp.asarray([valid_len], dtype=jnp.int32)
+
+    lowered = qkv_norm_rope_bhsd_with_stats.lower(
+        qkv,
+        wq,
+        wk,
+        cos,
+        sin,
+        vlen_arr,
+        eps=1e-6,
+        head_dim=head_dim,
+        block_rows=8,
+        head_block=head_block,
+        q_scale=q_scale,
+        interpret=True,
+    )
+    assert "partition_id" not in str(lowered.compiler_ir())
+
+    q_ref, k_ref, v_ref = qkv_norm_rope_bhsd(
+        qkv,
+        wq,
+        wk,
+        cos,
+        sin,
+        eps=1e-6,
+        head_dim=head_dim,
+        block_rows=8,
+        head_block=head_block,
+        q_scale=q_scale,
+        interpret=True,
+    )
+    q_got, k_got, v_got, stats = qkv_norm_rope_bhsd_with_stats(
+        qkv,
+        wq,
+        wk,
+        cos,
+        sin,
+        vlen_arr,
+        eps=1e-6,
+        head_dim=head_dim,
+        block_rows=8,
+        head_block=head_block,
+        q_scale=q_scale,
+        interpret=True,
+    )
+    if valid_len > 0:
+        np.testing.assert_array_equal(
+            np.asarray(q_got[:, :, :valid_len, :]),
+            np.asarray(q_ref[:, :, :valid_len, :]),
+        )
+        np.testing.assert_array_equal(
+            np.asarray(k_got[:, :, :valid_len, :]),
+            np.asarray(k_ref[:, :, :valid_len, :]),
+        )
+        np.testing.assert_array_equal(
+            np.asarray(v_got[:, :, :valid_len, :]),
+            np.asarray(v_ref[:, :, :valid_len, :]),
+        )
+
+    st_np = np.asarray(stats)
+    assert st_np.shape == (batch, heads, 2 * head_dim)
+    assert st_np.dtype == np.float32
+    assert np.all(np.isfinite(st_np))
+    np.testing.assert_array_equal(st_np[:, :, head_dim + 3 :], 0.0)
+
+    if valid_len == 0:
+        np.testing.assert_array_equal(st_np, 0.0)
+    else:
+        qf = np.asarray(q_ref[:, :, :valid_len, :], dtype=np.float32)
+        kf = np.asarray(k_ref[:, :, :valid_len, :], dtype=np.float32)
+        vf = np.asarray(v_ref[:, :, :valid_len, :], dtype=np.float32)
+        np.testing.assert_allclose(
+            st_np[:, :, :head_dim], kf.sum(axis=2), rtol=2e-6, atol=2e-5
+        )
+        np.testing.assert_allclose(
+            st_np[:, :, head_dim],
+            (qf * qf).sum(axis=-1).max(axis=2),
+            rtol=2e-6,
+            atol=2e-5,
+        )
+        np.testing.assert_allclose(
+            st_np[:, :, head_dim + 1],
+            (kf * kf).sum(axis=-1).max(axis=2),
+            rtol=2e-6,
+            atol=2e-5,
+        )
+        np.testing.assert_array_equal(
+            st_np[:, :, head_dim + 2], np.abs(vf).max(axis=(2, 3))
+        )
+
+
+def test_wan_qkv_precompute_stats_handoff_and_valid_local_len(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """WAN_QKV_PRECOMPUTE_STATS is default-OFF, caches valid_len, and hands off."""
+    import sys
+
+    import vllm_omni.diffusion.forward_context as fc_mod
+
+    import vllm_omni_torchtpu
+    from vllm_omni_torchtpu import rope as rope_mod
+    from vllm_omni_torchtpu.patches import ulysses as ulysses_patches
+
+    monkeypatch.delenv(rope_mod.WAN_QKV_PRECOMPUTE_STATS_ENV, raising=False)
+    assert not rope_mod._wan_qkv_precompute_stats_enabled()
+    rope_mod._VALID_LOCAL_LEN_CACHE.clear()
+
+    # Check c2r2u2 Wan2.2 720p valid_local_len resolution: u=0 -> 18944, u=1 -> 18856.
+    fake_ctx = SimpleNamespace(
+        sp_original_seq_len=75600,
+        sp_padding_size=176,
+        sp_ring_shard_padded=True,
+    )
+    monkeypatch.setattr(fc_mod, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(fc_mod, "get_forward_context", lambda: fake_ctx)
+
+    def _mk_attn_for_rank(u_rank: int) -> SimpleNamespace:
+        sp_group = SimpleNamespace(
+            ring_world_size=2,
+            ulysses_world_size=2,
+            ulysses_rank=u_rank,
+        )
+        attn_layer = SimpleNamespace(
+            causal=False,
+            softmax_scale=128**-0.5,
+            attention=SimpleNamespace(softmax_scale=128**-0.5),
+            ring_runner=SimpleNamespace(_sp_group=sp_group),
+        )
+        return SimpleNamespace(
+            num_heads=4,
+            num_kv_heads=4,
+            head_dim=128,
+            attn=attn_layer,
+            norm_q=SimpleNamespace(
+                weight=torch.ones(512, dtype=torch.bfloat16),
+                variance_epsilon=1e-6,
+            ),
+            norm_k=SimpleNamespace(
+                weight=torch.ones(512, dtype=torch.bfloat16),
+                variance_epsilon=1e-6,
+            ),
+            to_qkv=lambda h: (
+                torch.zeros(h.shape[0], h.shape[1], 3 * 512, dtype=h.dtype),
+                None,
+            ),
+            to_out=lambda o: o,
+            dropout=lambda o: o,
+        )
+
+    attn_u0 = _mk_attn_for_rank(0)
+    attn_u1 = _mk_attn_for_rank(1)
+    assert rope_mod._resolve_valid_local_len(attn_u0, 18944) == 18944
+    assert rope_mod._resolve_valid_local_len(attn_u1, 18944) == 18856
+
+    t_u1_a = rope_mod._get_valid_local_len_tensor(attn_u1, 18944, torch.device("cpu"))
+    t_u1_b = rope_mod._get_valid_local_len_tensor(attn_u1, 18944, torch.device("cpu"))
+    assert t_u1_a is t_u1_b
+    assert t_u1_a.dtype == torch.int32
+    assert tuple(t_u1_a.shape) == (1,)
+    assert int(t_u1_a.item()) == 18856
+
+    # Verify wan_self_attention_fused handoff with WAN_QKV_PRECOMPUTE_STATS=1 vs 0.
+    batch, seq, heads, head_dim = 1, 16, 4, 128
+    dim = heads * head_dim
+    fake_ctx.sp_original_seq_len = 56
+    fake_ctx.sp_padding_size = 8
+    seen_stats_calls: list[tuple[int, float]] = []
+    seen_qkv_calls: list[float] = []
+    seen_ring_kw: dict[str, object] = {}
+
+    def _fake_stats_op(block_rows: int = 256, *, prescaled: bool = False):
+        def _run(qkv_in, wq, wk, c, s, vlen_t, eps, hd, q_sc=1.0):
+            seen_stats_calls.append((int(vlen_t.item()), float(q_sc)))
+            z = torch.zeros(batch, heads, seq, hd, dtype=qkv_in.dtype)
+            st = torch.ones(batch, heads, 2 * hd, dtype=torch.float32)
+            return z, z.clone(), z.clone(), st
+
+        return _run
+
+    def _fake_qkv_op(block_rows: int = 384, *, prescaled: bool = False):
+        def _run(qkv_in, wq, wk, c, s, eps, hd, q_sc=1.0):
+            seen_qkv_calls.append(float(q_sc))
+            z = torch.zeros(batch, heads, seq, hd, dtype=qkv_in.dtype)
+            return z, z.clone(), z.clone()
+
+        return _run
+
+    def _fake_ring_uly(
+        query,
+        key,
+        qkv_in,
+        attn_obj,
+        attn_metadata=None,
+        *,
+        qk_prescaled: bool = False,
+        value_bhsd=None,
+        precomputed_stats=None,
+    ):
+        seen_ring_kw.clear()
+        seen_ring_kw.update(
+            {
+                "qk_prescaled": qk_prescaled,
+                "has_value": value_bhsd is not None,
+                "stats_shape": (
+                    tuple(precomputed_stats.shape)
+                    if precomputed_stats is not None
+                    else None
+                ),
+            }
+        )
+        return query.transpose(1, 2).reshape(batch, seq, dim)
+
+    fake_ring_uly_mod = SimpleNamespace(
+        can_use_ring_ulysses_bhsd=lambda a, h, m=None: True,
+        ring_ulysses_flash_attention=_fake_ring_uly,
+    )
+    monkeypatch.setattr(
+        ulysses_patches,
+        "can_use_ulysses_bhsd",
+        lambda a, h, m=None: False,
+        raising=False,
+    )
+    monkeypatch.setattr(rope_mod, "_qkv_norm_rope_bhsd_stats_op", _fake_stats_op)
+    monkeypatch.setattr(rope_mod, "_qkv_norm_rope_bhsd_op", _fake_qkv_op)
+    monkeypatch.setitem(
+        sys.modules, "vllm_omni_torchtpu.ring_ulysses_bhsd", fake_ring_uly_mod
+    )
+    monkeypatch.setattr(
+        vllm_omni_torchtpu, "ring_ulysses_bhsd", fake_ring_uly_mod, raising=False
+    )
+
+    monkeypatch.setenv(rope_mod.WAN_QKNORM_BHSD_ENV, "1")
+    monkeypatch.setenv(rope_mod.WAN_QKV_BHSD_ENV, "1")
+    monkeypatch.setenv(rope_mod.WAN_PRESCALE_QK_ENV, "1")
+    cos = torch.ones(1, seq, 1, head_dim // 2, dtype=torch.float32)
+    sin = torch.zeros(1, seq, 1, head_dim // 2, dtype=torch.float32)
+    hs = torch.zeros(batch, seq, dim, dtype=torch.bfloat16)
+
+    # Default OFF -> calls _qkv_norm_rope_bhsd_op, no precomputed_stats.
+    rope_mod.wan_self_attention_fused(attn_u1, hs, (cos, sin))
+    assert len(seen_qkv_calls) == 1
+    assert len(seen_stats_calls) == 0
+    assert seen_ring_kw == {
+        "qk_prescaled": True,
+        "has_value": True,
+        "stats_shape": None,
+    }
+
+    # Enabled -> calls _qkv_norm_rope_bhsd_stats_op with valid_local_len=12 (28 - 16)
+    monkeypatch.setenv(rope_mod.WAN_QKV_PRECOMPUTE_STATS_ENV, "1")
+    rope_mod.wan_self_attention_fused(attn_u1, hs, (cos, sin))
+    assert len(seen_stats_calls) == 1
+    assert seen_stats_calls[0][0] == 12
+    assert seen_ring_kw == {
+        "qk_prescaled": True,
+        "has_value": True,
+        "stats_shape": (batch, heads, 2 * head_dim),
+    }

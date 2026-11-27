@@ -32,6 +32,7 @@ native formula term for term. On a v7x Wan2.2-A14B block at 480p (32760
 tokens) this cuts ~7 ms per transformer layer (80.8 -> 73.9 ms).
 """
 
+import contextlib
 import functools
 import math
 import os
@@ -45,14 +46,18 @@ from torch_tpu._internal import pallas
 from vllm_omni_torchtpu.kernels.diffusion_attention.qk_norm_rope import (
     DEFAULT_BLOCK_ROWS,
     DEFAULT_QKV_BLOCK_ROWS,
+    DEFAULT_QKV_STATS_BLOCK_ROWS,
     qk_norm_rope,
     qk_norm_rope_bhsd,
     qkv_norm_rope_bhsd,
+    qkv_norm_rope_bhsd_with_stats,
 )
 
 LOG2_E = 1.4426950408889634
 WAN_QKNORM_BHSD_ENV = "VLLM_OMNI_TPU_WAN_QKNORM_BHSD"
 WAN_QKV_BHSD_ENV = "VLLM_OMNI_TPU_WAN_QKV_BHSD"
+WAN_QKV_PRECOMPUTE_STATS_ENV = "VLLM_OMNI_TPU_WAN_QKV_PRECOMPUTE_STATS"
+WAN_QKV_STATS_BLOCK_ROWS_ENV = "VLLM_OMNI_TPU_WAN_QKV_STATS_BLOCK_ROWS"
 WAN_QKNORM_BLOCK_ROWS_ENV = "VLLM_OMNI_TPU_WAN_QKNORM_BLOCK_ROWS"
 WAN_PRESCALE_QK_ENV = "VLLM_OMNI_TPU_WAN_PRESCALE_QK"
 # Signals ulysses_bhsd / ring_ulysses_bhsd not to double-wrap WanSelfAttention.forward.
@@ -72,6 +77,10 @@ def _wan_qkv_bhsd_enabled() -> bool:
     return _env_enabled(WAN_QKV_BHSD_ENV)
 
 
+def _wan_qkv_precompute_stats_enabled() -> bool:
+    return _env_enabled(WAN_QKV_PRECOMPUTE_STATS_ENV)
+
+
 def _wan_prescale_qk_enabled() -> bool:
     return _env_enabled(WAN_PRESCALE_QK_ENV)
 
@@ -84,6 +93,11 @@ def _wan_qknorm_block_rows() -> int:
 def _wan_qkv_block_rows() -> int:
     raw = os.environ.get(WAN_QKNORM_BLOCK_ROWS_ENV, "").strip()
     return int(raw) if raw else DEFAULT_QKV_BLOCK_ROWS
+
+
+def _wan_qkv_stats_block_rows() -> int:
+    raw = os.environ.get(WAN_QKV_STATS_BLOCK_ROWS_ENV, "").strip()
+    return int(raw) if raw else DEFAULT_QKV_STATS_BLOCK_ROWS
 
 
 @functools.cache
@@ -409,6 +423,183 @@ def _qkv_norm_rope_bhsd_op(
 
     op.register_fake(fake)
     return op
+
+
+@functools.cache
+def _qkv_norm_rope_bhsd_stats_op(
+    block_rows: int = DEFAULT_QKV_STATS_BLOCK_ROWS, *, prescaled: bool = False
+):
+    """Builds the torch custom op emitting ``(q, k, v, stats)`` in ``(B, H, ...)``."""
+    suffix = "" if block_rows == DEFAULT_QKV_STATS_BLOCK_ROWS else f"_br{block_rows}"
+    if prescaled:
+
+        def wan_qkv_norm_rope_bhsd_stats_prescaled(
+            qkv: jax.Array,
+            wq: jax.Array,
+            wk: jax.Array,
+            cos: jax.Array,
+            sin: jax.Array,
+            valid_local_len: jax.Array,
+            eps: float,
+            head_dim: int,
+            q_scale: float,
+        ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+            return qkv_norm_rope_bhsd_with_stats(
+                qkv,
+                wq,
+                wk,
+                cos,
+                sin,
+                valid_local_len,
+                eps=eps,
+                head_dim=head_dim,
+                block_rows=block_rows,
+                q_scale=q_scale,
+                k_scale=1.0,
+            )
+
+        op = pallas.jax_op(
+            f"pallas::wan_qkv_norm_rope_bhsd_stats{suffix}_prescaled",
+            wan_qkv_norm_rope_bhsd_stats_prescaled,
+        )
+
+        def fake_prescaled(
+            qkv, wq, wk, cos, sin, valid_local_len, eps, head_dim, q_scale
+        ):
+            batch, seq, three_dim = qkv.shape
+            num_heads = (three_dim // 3) // head_dim
+            shape = (batch, num_heads, seq, head_dim)
+            stats_shape = (batch, num_heads, 2 * head_dim)
+            return (
+                qkv.new_empty(shape),
+                qkv.new_empty(shape),
+                qkv.new_empty(shape),
+                qkv.new_empty(stats_shape, dtype=torch.float32),
+            )
+
+        op.register_fake(fake_prescaled)
+        return op
+
+    def wan_qkv_norm_rope_bhsd_stats(
+        qkv: jax.Array,
+        wq: jax.Array,
+        wk: jax.Array,
+        cos: jax.Array,
+        sin: jax.Array,
+        valid_local_len: jax.Array,
+        eps: float,
+        head_dim: int,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        return qkv_norm_rope_bhsd_with_stats(
+            qkv,
+            wq,
+            wk,
+            cos,
+            sin,
+            valid_local_len,
+            eps=eps,
+            head_dim=head_dim,
+            block_rows=block_rows,
+        )
+
+    op = pallas.jax_op(
+        f"pallas::wan_qkv_norm_rope_bhsd_stats{suffix}", wan_qkv_norm_rope_bhsd_stats
+    )
+
+    def fake(qkv, wq, wk, cos, sin, valid_local_len, eps, head_dim):
+        batch, seq, three_dim = qkv.shape
+        num_heads = (three_dim // 3) // head_dim
+        shape = (batch, num_heads, seq, head_dim)
+        stats_shape = (batch, num_heads, 2 * head_dim)
+        return (
+            qkv.new_empty(shape),
+            qkv.new_empty(shape),
+            qkv.new_empty(shape),
+            qkv.new_empty(stats_shape, dtype=torch.float32),
+        )
+
+    op.register_fake(fake)
+    return op
+
+
+_VALID_LOCAL_LEN_CACHE: dict[tuple[str, int, int], torch.Tensor] = {}
+
+
+def _resolve_valid_local_len(attn: Any, seq_local: int) -> int:
+    """Return this rank's valid local token count ``in [0, seq_local]``."""
+    attn_layer = getattr(attn, "attn", None)
+    ring_runner = getattr(attn_layer, "ring_runner", None)
+    sp_group = getattr(ring_runner, "_sp_group", None)
+    if sp_group is None:
+        return seq_local
+    ring_size = int(getattr(sp_group, "ring_world_size", 1) or 1)
+    uly_size = int(getattr(sp_group, "ulysses_world_size", 1) or 1)
+    if ring_size <= 0 or uly_size <= 0:
+        return seq_local
+    try:
+        from vllm_omni.diffusion.forward_context import (
+            get_forward_context,
+            is_forward_context_available,
+        )
+    except ImportError:
+        return seq_local
+    if not is_forward_context_available():
+        return seq_local
+    ctx = get_forward_context()
+    orig_seq = getattr(ctx, "sp_original_seq_len", None)
+    pad_size = getattr(ctx, "sp_padding_size", 0) or 0
+    if (
+        not bool(getattr(ctx, "sp_ring_shard_padded", False))
+        or pad_size <= 0
+        or orig_seq is None
+        or orig_seq % ring_size != 0
+    ):
+        return seq_local
+    shard_real = int(orig_seq) // ring_size
+    if not (0 < shard_real < seq_local * uly_size):
+        return seq_local
+    uly_rank = getattr(sp_group, "ulysses_rank", None)
+    if uly_rank is None:
+        from vllm_omni.diffusion.distributed.parallel_state import (
+            get_ulysses_parallel_rank,
+        )
+
+        uly_rank = get_ulysses_parallel_rank()
+    valid = shard_real - int(uly_rank) * seq_local
+    return max(0, min(seq_local, valid))
+
+
+def _get_valid_local_len_tensor(
+    attn: Any, seq_local: int, device: torch.device
+) -> torch.Tensor:
+    """Return a cached, materialized ``int32[1]`` tensor for ``valid_local_len``."""
+    valid_len = _resolve_valid_local_len(attn, seq_local)
+    dev_key = f"{device.type}:{device.index if device.index is not None else 0}"
+    cache_key = (dev_key, seq_local, valid_len)
+    cached = _VALID_LOCAL_LEN_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    t = torch.tensor([valid_len], dtype=torch.int32, device=device)
+    if device.type == "tpu":
+        with contextlib.suppress(Exception):
+            import torch_tpu
+
+            torch_tpu.tpu.synchronize_tensors([t], wait=True)
+    _VALID_LOCAL_LEN_CACHE[cache_key] = t
+    return t
+
+
+@functools.cache
+def _provider_accepts_precomputed_stats(fn: Any) -> bool:
+    import inspect
+
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    if "precomputed_stats" in sig.parameters:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
 
 
 def qk_norm_rope_op_for(_attn):
@@ -741,8 +932,65 @@ def wan_self_attention_fused(
     q_scale = _resolve_softmax_scale(attn) * LOG2_E if prescale else 1.0
     _set_qk_prescaled_flag(attn, prescale)
 
+    from vllm_omni_torchtpu import attention as attn_mod
+    from vllm_omni_torchtpu.patches import ulysses as ulysses_patches
+
+    try:
+        from vllm_omni_torchtpu import ring_ulysses_bhsd as ring_uly_mod  # type: ignore[attr-defined]
+    except ImportError:
+        ring_uly_mod = None
+
+    active_ring_uly_provider = None
+    for provider in (ring_uly_mod, attn_mod, ulysses_patches):
+        if provider is None:
+            continue
+        can_use_ring_uly = getattr(provider, "can_use_ring_ulysses_bhsd", None)
+        if can_use_ring_uly is not None and can_use_ring_uly(
+            attn, hidden_states, attn_metadata
+        ):
+            active_ring_uly_provider = provider
+            break
+
     value_bhsd: torch.Tensor | None = None
-    if emit_bhsd and _wan_qkv_bhsd_enabled():
+    qkv_stats: torch.Tensor | None = None
+    use_qkv_stats = (
+        emit_bhsd
+        and _wan_qkv_bhsd_enabled()
+        and _wan_qkv_precompute_stats_enabled()
+        and active_ring_uly_provider is not None
+        and _provider_accepts_precomputed_stats(
+            getattr(active_ring_uly_provider, "ring_ulysses_flash_attention", None)
+        )
+    )
+    if use_qkv_stats:
+        valid_len_t = _get_valid_local_len_tensor(attn, seq, qkv.device)
+        stats_op = _qkv_norm_rope_bhsd_stats_op(
+            _wan_qkv_stats_block_rows(), prescaled=prescale
+        )
+        if prescale:
+            query, key, value_bhsd, qkv_stats = stats_op(
+                qkv,
+                attn.norm_q.weight,
+                attn.norm_k.weight,
+                cos_3d,
+                sin_3d,
+                valid_len_t,
+                attn.norm_q.variance_epsilon,
+                attn.head_dim,
+                q_scale,
+            )
+        else:
+            query, key, value_bhsd, qkv_stats = stats_op(
+                qkv,
+                attn.norm_q.weight,
+                attn.norm_k.weight,
+                cos_3d,
+                sin_3d,
+                valid_len_t,
+                attn.norm_q.variance_epsilon,
+                attn.head_dim,
+            )
+    elif emit_bhsd and _wan_qkv_bhsd_enabled():
         qkv_op = _qkv_norm_rope_bhsd_op(_wan_qkv_block_rows(), prescaled=prescale)
         if prescale:
             query, key, value_bhsd = qkv_op(
@@ -815,14 +1063,6 @@ def wan_self_attention_fused(
         query = query.reshape(batch, seq, *heads)
         key = key.reshape(batch, seq, *heads)
 
-    from vllm_omni_torchtpu import attention as attn_mod
-    from vllm_omni_torchtpu.patches import ulysses as ulysses_patches
-
-    try:
-        from vllm_omni_torchtpu import ring_ulysses_bhsd as ring_uly_mod  # type: ignore[attr-defined]
-    except ImportError:
-        ring_uly_mod = None
-
     can_use_bhsd = getattr(ulysses_patches, "can_use_ulysses_bhsd", None)
     if can_use_bhsd is not None and can_use_bhsd(attn, hidden_states, attn_metadata):
         out = ulysses_patches.ulysses_flash_attention(
@@ -835,25 +1075,21 @@ def wan_self_attention_fused(
         )
         return attn.dropout(attn.to_out(out.type_as(qkv)))
 
-    for provider in (ring_uly_mod, attn_mod, ulysses_patches):
-        if provider is None:
-            continue
-        can_use_ring_uly = getattr(provider, "can_use_ring_ulysses_bhsd", None)
-        if can_use_ring_uly is not None and can_use_ring_uly(
-            attn, hidden_states, attn_metadata
-        ):
-            ring_kwargs: dict[str, Any] = {"qk_prescaled": prescale}
-            if value_bhsd is not None:
-                ring_kwargs["value_bhsd"] = value_bhsd
-            out = provider.ring_ulysses_flash_attention(
-                query,
-                key,
-                qkv,
-                attn,
-                attn_metadata,
-                **ring_kwargs,
-            )
-            return attn.dropout(attn.to_out(out.type_as(query)))
+    if active_ring_uly_provider is not None:
+        ring_kwargs: dict[str, Any] = {"qk_prescaled": prescale}
+        if value_bhsd is not None:
+            ring_kwargs["value_bhsd"] = value_bhsd
+        if qkv_stats is not None:
+            ring_kwargs["precomputed_stats"] = qkv_stats
+        out = active_ring_uly_provider.ring_ulysses_flash_attention(
+            query,
+            key,
+            qkv,
+            attn,
+            attn_metadata,
+            **ring_kwargs,
+        )
+        return attn.dropout(attn.to_out(out.type_as(query)))
 
     if emit_bhsd and _can_use_ring_bhsd(attn, query, key, attn_metadata):
         out = _ulysses_ring_flash_attention_bhsd(

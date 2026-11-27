@@ -47,6 +47,7 @@ NUM_SUBLANES = 8
 NUM_LANES = 128
 DEFAULT_BLOCK_ROWS = 256
 DEFAULT_QKV_BLOCK_ROWS = 384
+DEFAULT_QKV_STATS_BLOCK_ROWS = 256
 DEFAULT_VMEM_LIMIT_BYTES = 64 * 1024 * 1024
 _VMEM_VALIDATED_TPU_KINDS = ("7x", "v6")
 
@@ -591,3 +592,349 @@ def qkv_norm_rope_bhsd(
         sin,
         jnp.asarray(_pair_swap(head_dim), jnp.bfloat16),
     )
+
+
+def _kernel_qkv_bhsd_stats(
+    valid_len_ref,
+    q_ref,
+    k_ref,
+    v_ref,
+    wq_ref,
+    wk_ref,
+    cos_ref,
+    sin_ref,
+    p_ref,
+    q_out_ref,
+    k_out_ref,
+    v_out_ref,
+    k_sum_out_ref,
+    v_abs_max_out_ref,
+    q_sq_max_out_ref,
+    k_sq_max_out_ref,
+    *,
+    eps: float,
+    head_dim: int,
+    num_heads: int,
+    head_block: int,
+    h_tile: int,
+    block_rows: int,
+    q_scale: float,
+    k_scale: float,
+):
+    """Fused Q/K RMSNorm + RoPE + V BHSD copy + masked per-head 1-pass stats."""
+    dim = num_heads * head_dim
+    inv_dim = jnp.float32(1.0 / dim)
+    all_heads = tuple(pl.ds(h * head_dim, head_dim) for h in range(num_heads))
+    blk = pl.program_id(2)
+    row_start = pl.program_id(1) * block_rows
+    valid_len = valid_len_ref[0]
+    zero_bf16 = jnp.array(0.0, dtype=v_out_ref.dtype)
+    zero_v_row = jnp.zeros((1, head_dim), v_out_ref.dtype)
+    zero_f32_row = jnp.zeros((1, head_dim), jnp.float32)
+    tail_pad = h_tile - head_block
+
+    # Phase 1: V BHSD copy + pure-bf16 v_abs_max, flushed before Q/K loops so
+    # per-head accumulators do not stay live across RMSNorm/RoPE register usage.
+    vmask_v = (
+        jax.lax.broadcasted_iota(jnp.int32, (block_rows, head_dim), 0) + row_start
+    ) < valid_len
+    v_max_rows: list[jax.Array] = []
+    for i in range(head_block):
+        if head_block == num_heads:
+            v_tile = v_ref[0, :, all_heads[i]]
+        else:
+            offset = pl.multiple_of((blk * head_block + i) * head_dim, head_dim)
+            v_tile = v_ref[0, :, pl.ds(offset, head_dim)]
+        v_out_ref[0, i] = v_tile
+        v_valid = jnp.where(vmask_v, jnp.abs(v_tile), zero_bf16)
+        v_max_rows.append(jnp.max(v_valid, axis=0, keepdims=True))
+    for _ in range(tail_pad):
+        v_max_rows.append(zero_v_row)
+    v_abs_max_out_ref[0, 0, 0] = jnp.concatenate(v_max_rows, axis=0)
+
+    cos = cos_ref[0].astype(jnp.float32)
+    sin = sin_ref[0].astype(jnp.float32)
+
+    # Phase 2: Q RMSNorm + RoPE + 1D-masked q_sq_max, flushed before K loop.
+    q_sum_sq = sum(
+        jnp.sum(jnp.square(q_ref[0, :, sl].astype(jnp.float32)), -1, keepdims=True)
+        for sl in all_heads
+    )
+    q_inv_rms = jax.lax.rsqrt(q_sum_sq * inv_dim + eps)
+    vmask_1d = (
+        jax.lax.broadcasted_iota(jnp.int32, (block_rows, 1), 0) + row_start
+    ) < valid_len
+    q_max_rows: list[jax.Array] = []
+    for i in range(head_block):
+        if head_block == num_heads:
+            x = q_ref[0, :, all_heads[i]].astype(jnp.float32)
+        else:
+            offset = pl.multiple_of((blk * head_block + i) * head_dim, head_dim)
+            x = q_ref[0, :, pl.ds(offset, head_dim)].astype(jnp.float32)
+        y = (x * q_inv_rms * wq_ref[i, 0:1, :].astype(jnp.float32)).astype(jnp.bfloat16)
+        swapped = jnp.dot(y, p_ref[...], preferred_element_type=jnp.float32)
+        out_f32 = y.astype(jnp.float32) * cos + swapped * sin
+        if q_scale != 1.0:
+            out_f32 = out_f32 * jnp.float32(q_scale)
+        q_bf16 = out_f32.astype(q_out_ref.dtype)
+        q_out_ref[0, i] = q_bf16
+        qf = q_bf16.astype(jnp.float32)
+        q_sq_col = jnp.where(vmask_1d, jnp.sum(qf * qf, -1, keepdims=True), 0.0)
+        q_max_rows.append(
+            jnp.broadcast_to(jnp.max(q_sq_col, axis=0, keepdims=True), (1, head_dim))
+        )
+    for _ in range(tail_pad):
+        q_max_rows.append(zero_f32_row)
+    q_sq_max_out_ref[0, 0, 0] = jnp.concatenate(q_max_rows, axis=0)
+
+    # Phase 3: K RMSNorm + RoPE + bf16-masked k_sum + k_sq_max.
+    k_sum_sq = sum(
+        jnp.sum(jnp.square(k_ref[0, :, sl].astype(jnp.float32)), -1, keepdims=True)
+        for sl in all_heads
+    )
+    k_inv_rms = jax.lax.rsqrt(k_sum_sq * inv_dim + eps)
+    vmask_k = (
+        jax.lax.broadcasted_iota(jnp.int32, (block_rows, head_dim), 0) + row_start
+    ) < valid_len
+    k_sum_rows: list[jax.Array] = []
+    k_max_rows: list[jax.Array] = []
+    for i in range(head_block):
+        if head_block == num_heads:
+            x = k_ref[0, :, all_heads[i]].astype(jnp.float32)
+        else:
+            offset = pl.multiple_of((blk * head_block + i) * head_dim, head_dim)
+            x = k_ref[0, :, pl.ds(offset, head_dim)].astype(jnp.float32)
+        y = (x * k_inv_rms * wk_ref[i, 0:1, :].astype(jnp.float32)).astype(jnp.bfloat16)
+        swapped = jnp.dot(y, p_ref[...], preferred_element_type=jnp.float32)
+        out_f32 = y.astype(jnp.float32) * cos + swapped * sin
+        if k_scale != 1.0:
+            out_f32 = out_f32 * jnp.float32(k_scale)
+        k_bf16 = out_f32.astype(k_out_ref.dtype)
+        k_out_ref[0, i] = k_bf16
+        k_valid = jnp.where(vmask_k, k_bf16, zero_bf16).astype(jnp.float32)
+        k_sum_rows.append(jnp.sum(k_valid, axis=0, keepdims=True))
+        k_sq_col = jnp.sum(k_valid * k_valid, -1, keepdims=True)
+        k_max_rows.append(
+            jnp.broadcast_to(jnp.max(k_sq_col, axis=0, keepdims=True), (1, head_dim))
+        )
+    for _ in range(tail_pad):
+        k_sum_rows.append(zero_f32_row)
+        k_max_rows.append(zero_f32_row)
+    k_sum_out_ref[0, 0, 0] = jnp.concatenate(k_sum_rows, axis=0)
+    k_sq_max_out_ref[0, 0, 0] = jnp.concatenate(k_max_rows, axis=0)
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=(
+        "eps",
+        "head_dim",
+        "block_rows",
+        "head_block",
+        "q_scale",
+        "k_scale",
+        "vmem_limit_bytes",
+        "interpret",
+    ),
+)
+def qkv_norm_rope_bhsd_with_stats(
+    qkv: jax.Array,
+    wq: jax.Array,
+    wk: jax.Array,
+    cos: jax.Array,
+    sin: jax.Array,
+    valid_local_len: jax.Array,
+    *,
+    eps: float,
+    head_dim: int,
+    block_rows: int = DEFAULT_QKV_STATS_BLOCK_ROWS,
+    head_block: int | None = None,
+    q_scale: float = 1.0,
+    k_scale: float = 1.0,
+    vmem_limit_bytes: int | None = None,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """``qkv_norm_rope_bhsd`` plus packed ``f32[B, H, 2*D]`` 1-pass ring stats.
+
+    ``valid_local_len`` is an ``int32[1]`` (or scalar) runtime tensor giving the
+    number of valid local tokens ``in [0, S_local]`` on this rank, loaded via
+    SMEM so every SPMD rank compiles identical HLO with zero ``partition_id``.
+
+    Returned ``stats`` has shape ``(B, H, 2 * head_dim)`` in ``float32``:
+    - ``stats[..., :head_dim]``: masked ``k_sum_local[B, H, head_dim]``
+    - ``stats[..., head_dim]``: masked ``q_sq_max_local[B, H]``
+    - ``stats[..., head_dim + 1]``: masked ``k_sq_max_local[B, H]``
+    - ``stats[..., head_dim + 2]``: masked ``v_abs_max_local[B, H]``
+    - ``stats[..., head_dim + 3 :]``: ``0.0`` (lane-aligned padding to ``2 * D``)
+    """
+    if head_dim % NUM_LANES != 0:
+        raise ValueError(
+            f"qkv_norm_rope_bhsd_with_stats requires head_dim to be a multiple "
+            f"of {NUM_LANES}, got {head_dim}."
+        )
+    if block_rows <= 0 or block_rows % NUM_SUBLANES != 0:
+        raise ValueError(
+            f"block_rows must be a positive multiple of {NUM_SUBLANES}, "
+            f"got {block_rows}."
+        )
+    batch, seq_len, three_dim = qkv.shape
+    dim = three_dim // 3
+    num_heads = dim // head_dim
+    eff_head_block = num_heads if head_block is None else head_block
+    if eff_head_block <= 0 or num_heads % eff_head_block != 0:
+        raise ValueError(
+            f"head_block ({eff_head_block}) must be positive and divide "
+            f"num_heads ({num_heads})."
+        )
+    if cos.ndim == 2:
+        cos = cos[None, :, :]
+    if sin.ndim == 2:
+        sin = sin[None, :, :]
+    cos_batch = cos.shape[0]
+    sin_batch = sin.shape[0]
+    valid_len_1d = valid_local_len.reshape(1).astype(jnp.int32)
+
+    vmem_limit = _resolve_vmem_limit_bytes(vmem_limit_bytes, interpret)
+    eff_block_rows = _cap_qkv_block_rows(
+        block_rows,
+        seq_len=seq_len,
+        dim=dim,
+        itemsize=qkv.dtype.itemsize,
+        vmem_limit_bytes=vmem_limit,
+    )
+    num_seq_blocks = pl.cdiv(seq_len, eff_block_rows)
+    num_head_tiles = num_heads // eff_head_block
+    h_tile = pl.cdiv(eff_head_block, NUM_SUBLANES) * NUM_SUBLANES
+
+    out = jax.ShapeDtypeStruct((batch, num_heads, seq_len, head_dim), qkv.dtype)
+    stat_f32_tile = jax.ShapeDtypeStruct(
+        (batch, num_seq_blocks, num_head_tiles, h_tile, head_dim), jnp.float32
+    )
+    stat_v_tile = jax.ShapeDtypeStruct(
+        (batch, num_seq_blocks, num_head_tiles, h_tile, head_dim), qkv.dtype
+    )
+    wq_3d = jnp.broadcast_to(
+        wq.reshape(num_heads, 1, head_dim), (num_heads, NUM_SUBLANES, head_dim)
+    )
+    wk_3d = jnp.broadcast_to(
+        wk.reshape(num_heads, 1, head_dim), (num_heads, NUM_SUBLANES, head_dim)
+    )
+    compiler_kwargs: dict[str, object] = {
+        "dimension_semantics": ("parallel", "parallel", "arbitrary"),
+        "vmem_limit_bytes": vmem_limit,
+    }
+    if not interpret:
+        compiler_kwargs["skip_device_barrier"] = True
+        if seq_len % eff_block_rows == 0:
+            compiler_kwargs["disable_bounds_checks"] = True
+
+    stat_spec = pl.BlockSpec(
+        (1, 1, 1, h_tile, head_dim), lambda b, s, h: (b, s, h, 0, 0)
+    )
+    (
+        q_out,
+        k_out,
+        v_out,
+        k_sum_blk,
+        v_abs_max_blk,
+        q_sq_max_blk,
+        k_sq_max_blk,
+    ) = pl.pallas_call(
+        functools.partial(
+            _kernel_qkv_bhsd_stats,
+            eps=eps,
+            head_dim=head_dim,
+            num_heads=num_heads,
+            head_block=eff_head_block,
+            h_tile=h_tile,
+            block_rows=eff_block_rows,
+            q_scale=q_scale,
+            k_scale=k_scale,
+        ),
+        grid=(batch, num_seq_blocks, num_head_tiles),
+        in_specs=[
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            pl.BlockSpec((1, eff_block_rows, dim), lambda b, s, h: (b, s, 0)),
+            pl.BlockSpec((1, eff_block_rows, dim), lambda b, s, h: (b, s, 1)),
+            pl.BlockSpec((1, eff_block_rows, dim), lambda b, s, h: (b, s, 2)),
+            pl.BlockSpec(
+                (eff_head_block, NUM_SUBLANES, head_dim), lambda b, s, h: (h, 0, 0)
+            ),
+            pl.BlockSpec(
+                (eff_head_block, NUM_SUBLANES, head_dim), lambda b, s, h: (h, 0, 0)
+            ),
+            pl.BlockSpec(
+                (1, eff_block_rows, head_dim),
+                lambda b, s, h: (0 if cos_batch == 1 else b, s, 0),
+            ),
+            pl.BlockSpec(
+                (1, eff_block_rows, head_dim),
+                lambda b, s, h: (0 if sin_batch == 1 else b, s, 0),
+            ),
+            pl.BlockSpec((head_dim, head_dim), lambda b, s, h: (0, 0)),
+        ],
+        out_specs=[
+            pl.BlockSpec(
+                (1, eff_head_block, eff_block_rows, head_dim),
+                lambda b, s, h: (b, h, s, 0),
+            ),
+            pl.BlockSpec(
+                (1, eff_head_block, eff_block_rows, head_dim),
+                lambda b, s, h: (b, h, s, 0),
+            ),
+            pl.BlockSpec(
+                (1, eff_head_block, eff_block_rows, head_dim),
+                lambda b, s, h: (b, h, s, 0),
+            ),
+            stat_spec,
+            stat_spec,
+            stat_spec,
+            stat_spec,
+        ],
+        out_shape=[
+            out,
+            out,
+            out,
+            stat_f32_tile,
+            stat_v_tile,
+            stat_f32_tile,
+            stat_f32_tile,
+        ],
+        compiler_params=pltpu.CompilerParams(**compiler_kwargs),
+        interpret=interpret,
+    )(
+        valid_len_1d,
+        qkv,
+        qkv,
+        qkv,
+        wq_3d,
+        wk_3d,
+        cos,
+        sin,
+        jnp.asarray(_pair_swap(head_dim), jnp.bfloat16),
+    )
+
+    k_sum = (
+        k_sum_blk[:, :, :, :eff_head_block, :]
+        .sum(axis=1)
+        .reshape(batch, num_heads, head_dim)
+    )
+    q_sq_max = (
+        q_sq_max_blk[:, :, :, :eff_head_block, 0:1]
+        .max(axis=1)
+        .reshape(batch, num_heads, 1)
+    )
+    k_sq_max = (
+        k_sq_max_blk[:, :, :, :eff_head_block, 0:1]
+        .max(axis=1)
+        .reshape(batch, num_heads, 1)
+    )
+    v_abs_max = (
+        v_abs_max_blk[:, :, :, :eff_head_block, :]
+        .max(axis=(1, 4))
+        .astype(jnp.float32)
+        .reshape(batch, num_heads, 1)
+    )
+    pad_zeros = jnp.zeros((batch, num_heads, head_dim - 3), dtype=jnp.float32)
+    stats = jnp.concatenate([k_sum, q_sq_max, k_sq_max, v_abs_max, pad_zeros], axis=-1)
+    return q_out, k_out, v_out, stats
