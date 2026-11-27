@@ -141,6 +141,14 @@ def apply_omni_model_specific_patches() -> None:
     from vllm_omni_torchtpu.wan_block_boundary import patch_wan_block_boundary
 
     patch_wan_block_boundary()
+    # Opt-in Track D megakernels: after wan_block_boundary (which replaces
+    # WanTransformerBlock.forward) and before _patch_wan_fused_norm_adaln
+    # (which wraps norm1/2/3 and delegates to the active block forward).
+    from vllm_omni_torchtpu.kernels.megakernels.oproj_xattn import (
+        patch_wan_mk_oproj_xattn,
+    )
+
+    patch_wan_mk_oproj_xattn()
     # Opt-in (VLLM_OMNI_TPU_WAN_FUSED_CROSS_ATTN); registered before KV cache
     # so cached cross-KV runs outer on cache hits while delegating query+attn.
     from vllm_omni_torchtpu.wan_fused_cross_attn import patch_wan_fused_cross_attn
