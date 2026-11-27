@@ -40,9 +40,9 @@ from jax.experimental.pallas import tpu as pltpu
 
 NUM_SUBLANES = 8
 NUM_LANES = 128
-DEFAULT_NORM_BLOCK_ROWS = 512
+DEFAULT_NORM_BLOCK_ROWS = 1024
 DEFAULT_NORM_SUB_ROWS = 64
-DEFAULT_NORM_CHUNK_C = 512
+DEFAULT_NORM_CHUNK_C = 256
 DEFAULT_NORM_VMEM_LIMIT_BYTES = 64 * 1024 * 1024
 _VMEM_VALIDATED_TPU_KINDS = ("7x", "v6")
 
@@ -150,6 +150,7 @@ def _norm_adaln_kernel(
     has_adaln: bool,
     has_weight: bool,
     has_bias: bool,
+    precomputed_one_plus_s: bool,
 ) -> None:
     inv_dim = jnp.float32(1.0 / dim)
     n_r = block_rows // sub_rows
@@ -181,14 +182,21 @@ def _norm_adaln_kernel(
                     # Match AdaLayerNorm.forward_native BF16 rounding steps:
                     # bf16(ln(x)) * bf16(1 + scale) + bf16(shift).
                     y16 = y.astype(jnp.bfloat16)
-                    one_plus_s = (jnp.float32(1.0) + p1.astype(jnp.float32)).astype(
-                        jnp.bfloat16
+                    one_plus_s = (
+                        p1.astype(jnp.bfloat16)
+                        if precomputed_one_plus_s
+                        else (jnp.float32(1.0) + p1.astype(jnp.float32)).astype(
+                            jnp.bfloat16
+                        )
                     )
                     y = y16 * one_plus_s + p2.astype(jnp.bfloat16)
                 else:
-                    y = y * (jnp.float32(1.0) + p1.astype(jnp.float32)) + p2.astype(
-                        jnp.float32
+                    one_plus_s = (
+                        p1.astype(jnp.float32)
+                        if precomputed_one_plus_s
+                        else jnp.float32(1.0) + p1.astype(jnp.float32)
                     )
+                    y = y * one_plus_s + p2.astype(jnp.float32)
             else:
                 if has_weight:
                     y = y * p1.astype(jnp.float32)
@@ -243,6 +251,12 @@ def wan_layer_norm_adaln(
     if not interpret:
         x = with_layout_constraint(x, Layout((0, 1, 2)))
 
+    precomputed_one_plus_s = has_adaln and not has_weight and not has_bias
+    if precomputed_one_plus_s:
+        p1 = jnp.float32(1.0) + p1.astype(jnp.float32)
+        if x.dtype == jnp.bfloat16:
+            p1 = p1.astype(jnp.bfloat16)
+
     p1_b, pb1 = _broadcast_mod_param(p1, dim)
     p2_b, pb2 = _broadcast_mod_param(p2, dim)
 
@@ -264,6 +278,9 @@ def wan_layer_norm_adaln(
         compiler_kwargs["vmem_limit_bytes"] = eff_vmem
     if not interpret:
         compiler_kwargs["skip_device_barrier"] = True
+        compiler_kwargs["disable_semaphore_checks"] = True
+        compiler_kwargs["shape_invariant_numerics"] = False
+        compiler_kwargs["needs_layout_passes"] = False
         if seq_len % eff_block_rows == 0:
             compiler_kwargs["disable_bounds_checks"] = True
 
@@ -278,6 +295,7 @@ def wan_layer_norm_adaln(
             has_adaln=has_adaln,
             has_weight=has_weight,
             has_bias=has_bias,
+            precomputed_one_plus_s=precomputed_one_plus_s,
         ),
         out_shape=jax.ShapeDtypeStruct((batch, seq_len, dim), x.dtype),
         grid=(batch, pl.cdiv(seq_len, eff_block_rows)),
