@@ -146,6 +146,7 @@ def apply_omni_model_specific_patches() -> None:
     patch_wan_cross_attn_kv_cache()
     _patch_wan_cross_attn_norm_opt()
     _patch_wan_norm3_dminor_fence()
+    _patch_wan_fused_norm_adaln()
     _patch_wan_dit_compiler_options()
 
 
@@ -1772,6 +1773,199 @@ def _patch_wan_norm3_dminor_fence() -> None:
     logger.info(
         "Applied TPU patch: WanTransformerBlock.norm3 D-minor layout constraint "
         "and FFN fusion barrier."
+    )
+
+
+_WAN_FUSED_NORM_ADALN_PATCHED = "_tpu_wan_fused_norm_adaln_patched"
+_WAN_FUSED_NORM_ADALN_WRAPPED = "_tpu_wan_fused_norm_adaln_wrapped"
+
+
+@run_once
+def _wan_adaln_op() -> Any:
+    """Build the torch custom op for single-pass D-minor Pallas AdaLayerNorm."""
+    import jax
+    from torch.tpu import pallas
+
+    from vllm_omni_torchtpu.kernels.wan_norm_adaln import wan_layer_norm_adaln
+
+    def wan_adaln(
+        x: jax.Array, scale: jax.Array, shift: jax.Array, eps: float
+    ) -> jax.Array:
+        return wan_layer_norm_adaln(
+            x,
+            scale,
+            shift,
+            eps=eps,
+            has_adaln=True,
+            has_weight=False,
+            has_bias=False,
+        )
+
+    op = pallas.jax_op("pallas::wan_adaln", wan_adaln)
+    op.register_fake(lambda x, scale, shift, eps: x.new_empty(x.shape))
+    return op
+
+
+@run_once
+def _wan_layernorm_op() -> Any:
+    """Build the torch custom op for single-pass D-minor Pallas LayerNorm."""
+    import jax
+    from torch.tpu import pallas
+
+    from vllm_omni_torchtpu.kernels.wan_norm_adaln import wan_layer_norm_adaln
+
+    def wan_layernorm(
+        x: jax.Array, weight: jax.Array, bias: jax.Array, eps: float
+    ) -> jax.Array:
+        return wan_layer_norm_adaln(
+            x,
+            weight,
+            bias,
+            eps=eps,
+            has_adaln=False,
+            has_weight=True,
+            has_bias=True,
+        )
+
+    op = pallas.jax_op("pallas::wan_layernorm", wan_layernorm)
+    op.register_fake(lambda x, weight, bias, eps: x.new_empty(x.shape))
+    return op
+
+
+def _is_wan_norm_tensor_supported(x: Any) -> bool:
+    return (
+        isinstance(x, torch.Tensor)
+        and x.device.type == "tpu"
+        and x.ndim == 3
+        and x.shape[0] >= 1
+        and x.shape[1] >= 8
+        and x.shape[2] >= 128
+        and x.shape[2] % 128 == 0
+        and x.dtype in (torch.bfloat16, torch.float32)
+    )
+
+
+def _is_wan_adaln_mod_supported(t: Any, batch: int, dim: int) -> bool:
+    if (
+        not isinstance(t, torch.Tensor)
+        or t.device.type != "tpu"
+        or t.dtype not in (torch.bfloat16, torch.float32)
+    ):
+        return False
+    if t.ndim == 1:
+        return t.shape[0] == dim
+    if t.ndim == 2:
+        return t.shape[1] == dim and t.shape[0] == 1
+    if t.ndim == 3:
+        return t.shape[2] == dim and t.shape[1] == 1 and t.shape[0] in (1, batch)
+    return False
+
+
+def _wrap_wan_adaln_module(norm: Any, *, is_norm3: bool = False) -> None:
+    if norm is None or getattr(norm.forward, _WAN_FUSED_NORM_ADALN_WRAPPED, False):
+        return
+    if getattr(norm, "elementwise_affine", False) or not hasattr(norm, "eps"):
+        return
+
+    orig_forward = norm.forward
+
+    def _fused_adaln_forward(
+        x: torch.Tensor, scale: torch.Tensor, shift: torch.Tensor
+    ) -> torch.Tensor:
+        if (
+            _is_wan_norm_tensor_supported(x)
+            and _is_wan_adaln_mod_supported(scale, x.shape[0], x.shape[2])
+            and _is_wan_adaln_mod_supported(shift, x.shape[0], x.shape[2])
+        ):
+            return _wan_adaln_op()(x, scale, shift, float(norm.eps))
+        if (
+            is_norm3
+            and isinstance(x, torch.Tensor)
+            and x.device.type == "tpu"
+            and env_bool("VLLM_OMNI_TPU_WAN_NORM3_DMINOR_FENCE", False)()
+        ):
+            if x.ndim == 3:
+                x = _wan_pin_dminor_op()(x)
+            out = orig_forward(x, scale, shift)
+            return _optimization_barrier_op()(out)
+        return orig_forward(x, scale, shift)
+
+    setattr(_fused_adaln_forward, _WAN_FUSED_NORM_ADALN_WRAPPED, True)
+    if is_norm3:
+        setattr(_fused_adaln_forward, _WAN_NORM3_DMINOR_FENCED, True)
+    norm._tpu_orig_fused_adaln_forward = orig_forward
+    norm.forward = _fused_adaln_forward
+
+
+def _wrap_wan_layernorm_module(norm: Any) -> None:
+    if norm is None or getattr(norm.forward, _WAN_FUSED_NORM_ADALN_WRAPPED, False):
+        return
+    if (
+        getattr(norm, "weight", None) is None
+        or getattr(norm, "bias", None) is None
+        or not hasattr(norm, "eps")
+    ):
+        return
+
+    orig_forward = norm.forward
+
+    def _fused_ln_forward(x: torch.Tensor) -> torch.Tensor:
+        w = getattr(norm, "weight", None)
+        b = getattr(norm, "bias", None)
+        if (
+            _is_wan_norm_tensor_supported(x)
+            and isinstance(w, torch.Tensor)
+            and isinstance(b, torch.Tensor)
+            and w.device.type == "tpu"
+            and b.device.type == "tpu"
+            and w.ndim == 1
+            and b.ndim == 1
+            and w.shape[0] == x.shape[2]
+            and b.shape[0] == x.shape[2]
+        ):
+            return _wan_layernorm_op()(x, w, b, float(norm.eps))
+        return orig_forward(x)
+
+    setattr(_fused_ln_forward, _WAN_FUSED_NORM_ADALN_WRAPPED, True)
+    norm._tpu_orig_fused_ln_forward = orig_forward
+    norm.forward = _fused_ln_forward
+
+
+def _patch_wan_fused_norm_adaln() -> None:
+    """Replace ``WanTransformerBlock`` ``norm1/2/3`` with single-pass Pallas ops.
+
+    Opt-in via ``VLLM_OMNI_TPU_WAN_FUSED_NORM_ADALN=1`` (off by default).
+
+    Replaces XLA's two-pass HBM ``multiply_reduce_fusion`` + elementwise
+    normalize/scale/shift fusions for ``norm1``, ``norm2``, and ``norm3`` with
+    single-pass in-VMEM Pallas TPU kernels operating directly in D-minor
+    ``Layout((0, 1, 2))`` (HLO ``{2,1,0}``), eliminating both the redundant HBM
+    read passes and SparseCore D<->S transposes around ``norm1``/``norm3``.
+    """
+    if not env_bool("VLLM_OMNI_TPU_WAN_FUSED_NORM_ADALN", False)():
+        return
+
+    from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import (
+        WanTransformerBlock,
+    )
+
+    if getattr(WanTransformerBlock.forward, _WAN_FUSED_NORM_ADALN_PATCHED, False):
+        return
+
+    orig_block_forward = WanTransformerBlock.forward
+    WanTransformerBlock._tpu_orig_fused_norm_adaln_forward = orig_block_forward
+
+    def _fused_norm_block_forward(self: Any, *args: Any, **kwargs: Any) -> Any:
+        _wrap_wan_adaln_module(getattr(self, "norm1", None), is_norm3=False)
+        _wrap_wan_layernorm_module(getattr(self, "norm2", None))
+        _wrap_wan_adaln_module(getattr(self, "norm3", None), is_norm3=True)
+        return orig_block_forward(self, *args, **kwargs)
+
+    setattr(_fused_norm_block_forward, _WAN_FUSED_NORM_ADALN_PATCHED, True)
+    WanTransformerBlock.forward = _fused_norm_block_forward
+    logger.info(
+        "Applied TPU patch: single-pass D-minor Pallas LayerNorm/AdaLN for "
+        "WanTransformerBlock norm1/norm2/norm3."
     )
 
 
