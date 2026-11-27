@@ -137,6 +137,11 @@ def apply_omni_model_specific_patches() -> None:
     patch_wan_ring_ulysses_bhsd()
     patch_wan_ulysses_bhsd()
     patch_wan_lane_pad()
+    from vllm_omni_torchtpu.kernels.megakernels.oproj_xattn import (
+        patch_wan_mk_oproj_xattn,
+    )
+
+    patch_wan_mk_oproj_xattn()
     # Opt-in (VLLM_OMNI_TPU_WAN_BLOCK_BOUNDARY); a no-op when unset.
     from vllm_omni_torchtpu.wan_block_boundary import patch_wan_block_boundary
 
