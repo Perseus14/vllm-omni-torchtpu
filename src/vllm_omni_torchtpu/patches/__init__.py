@@ -132,6 +132,7 @@ def apply_omni_model_specific_patches() -> None:
     from vllm_omni_torchtpu.wan_block_boundary import patch_wan_block_boundary
 
     patch_wan_block_boundary()
+    _patch_wan_cross_attn_norm_opt()
 
 
 def _patch_diffusion_ipc_cpu_pack() -> None:
@@ -1536,4 +1537,113 @@ def _patch_wan_vae_functional_assemble() -> None:
     logger.info(
         "Applied TPU patch: functional padding and halo exchange for Wan VAE "
         "spatial-shard decode."
+    )
+
+
+_WAN_CROSS_ATTN_NORM_OPT_PATCHED = "_tpu_wan_cross_attn_norm_opt_patched"
+_WAN_CROSS_ATTN_TO_Q_FENCED = "_tpu_wan_cross_attn_to_q_fenced"
+
+
+def _patch_wan_cross_attn_norm_opt() -> None:
+    """Fix RMSNorm runtime-scalar pow(2) and isolate WanCrossAttention.to_q.
+
+    Opt-in via VLLM_OMNI_TPU_WAN_CROSS_ATTN_NORM_OPT=1 (off by default).
+
+    Root causes (module_1258.tt_jit_mul HLO + Stage 3b DEFER_AND_FUSE bench):
+    1. ``vllm_omni.diffusion.layers.norm.RMSNorm.forward_native`` uses
+       ``x.pow(2)``, which torch_tpu lowers as ``power(x, runtime_f32_param)``
+       instead of ``multiply(x, x)``, emitting transcendental ``exp(p*log(|x|))``
+       inside the ``attn2.to_q`` (96.8M f32 elems) and ``attn2.to_k`` (2.6M f32
+       elems) matmul epilogues. Replacing ``x.pow(2)`` with exact FP32 ``x * x``
+       eliminates ``power()`` everywhere (installed on ``RMSNorm.forward`` too so
+       instances constructed before ``apply_omni_model_specific_patches()`` also
+       use it).
+    2. XLA fuses both upstream ``norm2`` LayerNorm apply (LHS operand, recomputed
+       per N-tile) and downstream ``norm_q`` sum-of-squares reduction into
+       ``WanCrossAttention.to_q``. Inserting XLA optimization barriers strictly
+       before and after ``WanCrossAttention.to_q`` (leaving small S=512 ``to_k``
+       and ``to_v`` untouched) separates ``norm2``, ``to_q``, and ``norm_q`` into
+       clean fusions (1.284x on S=18900, ~-1.035 s E2E at P-state 7).
+    """
+    if not env_bool("VLLM_OMNI_TPU_WAN_CROSS_ATTN_NORM_OPT", False)():
+        return
+
+    from vllm_omni.diffusion.layers.norm import RMSNorm
+    from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import (
+        WanCrossAttention,
+    )
+
+    if not getattr(RMSNorm.forward, _WAN_CROSS_ATTN_NORM_OPT_PATCHED, False):
+        orig_rms_forward = RMSNorm.forward
+        orig_rms_native = RMSNorm.forward_native
+        RMSNorm._tpu_orig_forward = orig_rms_forward
+        RMSNorm._tpu_orig_forward_native = orig_rms_native
+
+        def _tpu_rmsnorm_forward_native(
+            self: Any,
+            x: torch.Tensor,
+            residual: torch.Tensor | None = None,
+        ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+            if residual is not None:
+                residual = residual + x
+                x = residual
+            input_dtype = x.dtype
+            x = x.to(torch.float32)
+            variance = (x * x).mean(-1, keepdim=True)
+            out = x * torch.rsqrt(variance + self.variance_epsilon)
+            out = self.weight.to(torch.float32) * out
+            out = out.to(input_dtype)
+            return (out, residual) if residual is not None else out
+
+        def _tpu_rmsnorm_forward(
+            self: Any,
+            x: torch.Tensor,
+            residual: torch.Tensor | None = None,
+        ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+            return _tpu_rmsnorm_forward_native(self, x, residual)
+
+        setattr(_tpu_rmsnorm_forward_native, _WAN_CROSS_ATTN_NORM_OPT_PATCHED, True)
+        setattr(_tpu_rmsnorm_forward, _WAN_CROSS_ATTN_NORM_OPT_PATCHED, True)
+        RMSNorm.forward_native = _tpu_rmsnorm_forward_native
+        RMSNorm.forward = _tpu_rmsnorm_forward
+
+    use_to_q_barrier = env_bool("VLLM_OMNI_TPU_WAN_CROSS_ATTN_TO_Q_BARRIER", True)()
+    if use_to_q_barrier and not getattr(
+        WanCrossAttention.forward, _WAN_CROSS_ATTN_NORM_OPT_PATCHED, False
+    ):
+        orig_cross_forward = WanCrossAttention.forward
+        WanCrossAttention._tpu_orig_forward = orig_cross_forward
+
+        def _fenced_cross_attn_forward(
+            self: Any, *args: Any, **kwargs: Any
+        ) -> torch.Tensor:
+            to_q = getattr(self, "to_q", None)
+            if to_q is not None and not getattr(
+                to_q.forward, _WAN_CROSS_ATTN_TO_Q_FENCED, False
+            ):
+                orig_to_q_forward = to_q.forward
+
+                def _fenced_to_q_forward(
+                    x: torch.Tensor, *q_args: Any, **q_kwargs: Any
+                ) -> Any:
+                    if x.device.type == "tpu":
+                        barrier = _optimization_barrier_op()
+                        x = barrier(x)
+                        out = orig_to_q_forward(x, *q_args, **q_kwargs)
+                        if isinstance(out, tuple):
+                            return (barrier(out[0]), *out[1:])
+                        return barrier(out)
+                    return orig_to_q_forward(x, *q_args, **q_kwargs)
+
+                setattr(_fenced_to_q_forward, _WAN_CROSS_ATTN_TO_Q_FENCED, True)
+                to_q._tpu_orig_forward = orig_to_q_forward
+                to_q.forward = _fenced_to_q_forward
+            return orig_cross_forward(self, *args, **kwargs)
+
+        setattr(_fenced_cross_attn_forward, _WAN_CROSS_ATTN_NORM_OPT_PATCHED, True)
+        WanCrossAttention.forward = _fenced_cross_attn_forward
+
+    logger.info(
+        "Applied TPU patch: exact FP32 x*x RMSNorm%s.",
+        " and WanCrossAttention.to_q fusion barriers" if use_to_q_barrier else "",
     )
