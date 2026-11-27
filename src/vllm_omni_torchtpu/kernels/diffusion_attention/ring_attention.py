@@ -754,6 +754,7 @@ def ring_flash_attention_uly_split_bhsd(
     *,
     uly_size: int,
     ring_axis: str = "ring",
+    uly_axis: str | None = None,
     scale: float | None = None,
     kv_seq_len: int | None = None,
     qk_prescaled: bool | None = None,
@@ -764,6 +765,7 @@ def ring_flash_attention_uly_split_bhsd(
     gate: float = FIXED_M_SAFE_BOUND,
     v_max_bound: float = RING_V_MAX_BOUND,
     v_ok: jax.Array | None = None,
+    precomputed_stats: jax.Array | None = None,
     interpret: bool = False,
     residual_fn: Callable[..., tuple[jax.Array, jax.Array, jax.Array]] = (
         residual_flash_attention_uly_split_bhsd
@@ -786,18 +788,36 @@ def ring_flash_attention_uly_split_bhsd(
         scale_factor = 1.0 / math.sqrt(head_dim) if scale is None else scale
         score_scale = scale_factor * LOG2_E
 
-    mk_arr, all_fixed_global = ring_fixed_m_operands_uly_split(
-        q,
-        k,
-        v,
-        uly_size=uly_size,
-        score_scale=score_scale,
-        ring_axis=ring_axis,
-        gate=gate,
-        v_max_bound=v_max_bound,
-        v_ok=v_ok,
-        kv_seq_len=kv_seq_len,
-    )
+    if precomputed_stats is not None:
+        if q.shape[1] != k.shape[1]:
+            raise ValueError(
+                "precomputed_stats requires equal Q and KV head counts, "
+                f"got {q.shape[1]} vs {k.shape[1]}"
+            )
+        kv_orig_len = uly_size * q.shape[2] if kv_seq_len is None else kv_seq_len
+        mk_arr, all_fixed_global = ring_fixed_m_operands_from_stats(
+            precomputed_stats,
+            head_dim=head_dim,
+            score_scale=score_scale,
+            ring_axis=ring_axis,
+            uly_axis=uly_axis,
+            kv_seq_len=kv_orig_len,
+            gate=gate,
+            v_max_bound=v_max_bound,
+        )
+    else:
+        mk_arr, all_fixed_global = ring_fixed_m_operands_uly_split(
+            q,
+            k,
+            v,
+            uly_size=uly_size,
+            score_scale=score_scale,
+            ring_axis=ring_axis,
+            gate=gate,
+            v_max_bound=v_max_bound,
+            v_ok=v_ok,
+            kv_seq_len=kv_seq_len,
+        )
 
     def _call_residual(
         q_in: jax.Array,

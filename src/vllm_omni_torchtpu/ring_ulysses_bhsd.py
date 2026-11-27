@@ -209,10 +209,14 @@ def _ring_ulysses_attention_body(
             v_u[None],
             uly_size=uly_size,
             ring_axis=ring_axis,
+            uly_axis=uly_axis,
             scale=scale,
             kv_seq_len=kv_seq_len,
             qk_prescaled=qk_prescaled,
             v_ok=precomputed_v_ok,
+            precomputed_stats=(
+                precomputed_stats[None] if precomputed_stats is not None else None
+            ),
             residual_fn=uly_split_residual_fn,
         )[0]
         out_u = lax.all_to_all(
@@ -350,6 +354,7 @@ def _ring_ulysses_attention_op(
                 kv_seq_len=kv_seq_len,
                 output_slice_a2a=output_slice_a2a,
                 precomputed_stats=stats[0, 0, 0],
+                native_uly_split=native_uly_split,
             )
             return out[None, None, None]
 
