@@ -1697,14 +1697,20 @@ def _oproj_reva2a_op(
         )
         return out[None, None, None]
 
-    def _fn(*args: jax.Array) -> jax.Array:
+    def _fn(
+        out_ring: jax.Array,
+        w_o1: jax.Array,
+        b_o1: jax.Array,
+        x_res: jax.Array,
+        gate1: jax.Array,
+    ) -> jax.Array:
         return jax.shard_map(
             _body,
             mesh=mesh,
             in_specs=(spec_ring, spec_rep, spec_rep, spec_2d, spec_rep),
             out_specs=spec_2d,
             check_vma=False,
-        )(*args)
+        )(out_ring, w_o1, b_o1, x_res, gate1)
 
     op_name = (
         f"pallas::wan_mk_oproj_reva2a_{outer_size}_{ring_size}_{uly_size}_{int(weights_kn)}"
@@ -1777,7 +1783,22 @@ def _oproj_xattn_fused_op(
         )
         return out[None, None, None]
 
-    def _fn(*args: jax.Array) -> jax.Array:
+    def _fn(
+        out_ring: jax.Array,
+        w_o1: jax.Array,
+        b_o1: jax.Array,
+        x_res: jax.Array,
+        gate1: jax.Array,
+        ln2_w: jax.Array,
+        ln2_b: jax.Array,
+        w_q: jax.Array,
+        b_q: jax.Array,
+        k_hm: jax.Array,
+        v_hm: jax.Array,
+        gamma_scale: jax.Array,
+        w_o2: jax.Array,
+        b_o2: jax.Array,
+    ) -> jax.Array:
         return jax.shard_map(
             _body,
             mesh=mesh,
@@ -1799,7 +1820,22 @@ def _oproj_xattn_fused_op(
             ),
             out_specs=spec_2d,
             check_vma=False,
-        )(*args)
+        )(
+            out_ring,
+            w_o1,
+            b_o1,
+            x_res,
+            gate1,
+            ln2_w,
+            ln2_b,
+            w_q,
+            b_q,
+            k_hm,
+            v_hm,
+            gamma_scale,
+            w_o2,
+            b_o2,
+        )
 
     op_name = f"pallas::wan_mk_oproj_xattn_fused_{outer_size}_{ring_size}_{uly_size}"
     op = torch_pallas.jax_op(
