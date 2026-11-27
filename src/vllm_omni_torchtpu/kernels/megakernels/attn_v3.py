@@ -86,6 +86,16 @@ def attn_v3_enabled() -> bool:
     return _env_flag(ATTN_V3_ENV, False)
 
 
+def attn_v3_rev_d2d_enabled() -> bool:
+    return _env_flag(ATTN_V3_REV_D2D_ENV, False)
+
+
+def attn_v3_rev_d2d_t_enabled() -> bool:
+    return attn_v3_rev_d2d_enabled() and _env_flag(
+        "VLLM_OMNI_TPU_ATTN_V3_REV_D2D_T", False
+    )
+
+
 def _pad_and_concat_tails(
     k: jax.Array,
     v: jax.Array,
@@ -1023,13 +1033,43 @@ def _splash_uly_split_stacked2_3d(
 # ==============================================================================
 
 
-def _ring_barrier(ring_axis: str, peer: Any, bsem: Any) -> None:
-    """Two-phase barrier across ring=2 peers before/after remote HBM DMA."""
+def _ring_barrier(
+    ring_axis: str,
+    peer: Any,
+    bsem: Any = None,
+    *,
+    uly_axis: str | None = None,
+    uly_peer: Any = None,
+) -> None:
+    """Barrier across ring=2 peers (and optional uly=2 peer) before/after DMA."""
     barrier = pltpu.get_barrier_semaphore()
     pl.semaphore_signal(barrier, device_id={ring_axis: peer})
-    pl.semaphore_wait(barrier)
-    pl.semaphore_signal(bsem, device_id={ring_axis: peer})
-    pl.semaphore_wait(bsem)
+    if uly_axis is not None and uly_peer is not None:
+        pl.semaphore_signal(barrier, device_id={uly_axis: uly_peer})
+        pl.semaphore_wait(barrier, 2)
+    else:
+        pl.semaphore_wait(barrier)
+    if bsem is not None:
+        pl.semaphore_signal(bsem, device_id={ring_axis: peer})
+        pl.semaphore_wait(bsem)
+
+
+def _make_persistent_step_fn(run_one_q_tile_fn: Any) -> Any:
+    """Module-level factory so lax.fori_loop avoids PF108 local closure lint."""
+
+    def _step(step: Any, _: None) -> None:
+        run_one_q_tile_fn(step)
+
+    return _step
+
+
+def _make_kv_step_fn(run_kv_tile_fn: Any) -> Any:
+    """Module-level factory for inner KV double-buffered loop."""
+
+    def _kv_step(kv_idx: Any, _: None) -> None:
+        run_kv_tile_fn(kv_idx)
+
+    return _kv_step
 
 
 def persistent_ring_flash_attention_uly_split_v3(
@@ -1044,10 +1084,13 @@ def persistent_ring_flash_attention_uly_split_v3(
     tail_lens: tuple[int, ...],
     score_scale: float,
     ring_axis: str = "ring",
-    fixed_mode: bool = True,
+    uly_axis: str | None = None,
+    rev_d2d: bool | None = None,
+    fixed_mode: bool | str = True,
     use_pingpong: bool = False,
     bkv_compute_override: int | None = None,
     disable_bounds_checks: bool | None = None,
+    skip_device_barrier: bool | None = None,
     interpret: bool = False,
 ) -> jax.Array:
     """Persistent 2-hop Ring Splash Megakernel with in-kernel remote K/V DMA.
@@ -1091,27 +1134,52 @@ def persistent_ring_flash_attention_uly_split_v3(
     )
     has_tail = tot_tail > 0
 
-    _, eff_disable_bc, _, _ = _resolve_compiler_flags(
-        uniform_fixed_m=fixed_mode,
+    fast_barrier = _env_flag("VLLM_OMNI_TPU_ATTN_V3_FAST_BARRIER", True)
+    zero_copy_kv = _env_flag("VLLM_OMNI_TPU_ATTN_V3_ZERO_COPY_KV", True)
+    db_q_out = _env_flag("VLLM_OMNI_TPU_ATTN_V3_DB_Q_OUT", True)
+    eff_rev_d2d = (
+        (attn_v3_rev_d2d_enabled() if rev_d2d is None else bool(rev_d2d))
+        and uly_axis is not None
+        and uly_size == 2
+        and db_q_out
+    )
+    eff_rev_d2d_t = eff_rev_d2d and _env_flag("VLLM_OMNI_TPU_ATTN_V3_REV_D2D_T", False)
+    cont_kv = (
+        _env_flag("VLLM_OMNI_TPU_ATTN_V3_CONT_KV", True)
+        and fixed_mode is True
+        and zero_copy_kv
+        and kv_tiles_per_hop >= 1
+    )
+
+    _, eff_disable_bc, eff_skip_db, _ = _resolve_compiler_flags(
+        uniform_fixed_m=bool(fixed_mode is True),
         disable_bounds_checks=disable_bounds_checks,
-        skip_device_barrier=False,
+        skip_device_barrier=skip_device_barrier,
         cost_estimate=False,
     )
 
-    # Reshape K/V to (num_kv_heads, uly_size * full_tiles, bkv, D) so each head's
-    # main tiles are contiguous for chunked remote DMA and emit_pipeline!
-    k_main_5d = k3[:, :s_main, :].reshape(
-        uly_size, num_kv_heads, full_tiles, bkv, head_dim_qk
-    )
-    k_main_h = jnp.swapaxes(k_main_5d, 0, 1).reshape(
-        num_kv_heads, kv_tiles_per_hop, bkv, head_dim_qk
-    )
-    v_main_5d = v3[:, :s_main, :].reshape(
-        uly_size, num_kv_heads, full_tiles, bkv, head_dim_v
-    )
-    v_main_h = jnp.swapaxes(v_main_5d, 0, 1).reshape(
-        num_kv_heads, kv_tiles_per_hop, bkv, head_dim_v
-    )
+    if zero_copy_kv:
+        # Zero-copy view of k3/v3: (uly_size, num_kv_heads, s_local, D)
+        k_in_arr = k3.reshape(uly_size, num_kv_heads, s_local, head_dim_qk)
+        v_in_arr = v3.reshape(uly_size, num_kv_heads, s_local, head_dim_v)
+        k_rem_shape = (uly_size, num_kv_heads, s_main, head_dim_qk)
+        v_rem_shape = (uly_size, num_kv_heads, s_main, head_dim_v)
+    else:
+        # Reshape K/V to (num_kv_heads, uly_size * full_tiles, bkv, D)
+        k_main_5d = k3[:, :s_main, :].reshape(
+            uly_size, num_kv_heads, full_tiles, bkv, head_dim_qk
+        )
+        k_in_arr = jnp.swapaxes(k_main_5d, 0, 1).reshape(
+            num_kv_heads, kv_tiles_per_hop, bkv, head_dim_qk
+        )
+        v_main_5d = v3[:, :s_main, :].reshape(
+            uly_size, num_kv_heads, full_tiles, bkv, head_dim_v
+        )
+        v_in_arr = jnp.swapaxes(v_main_5d, 0, 1).reshape(
+            num_kv_heads, kv_tiles_per_hop, bkv, head_dim_v
+        )
+        k_rem_shape = k_in_arr.shape
+        v_rem_shape = v_in_arr.shape
 
     # Group heads into 3 remote DMA chunks so h=0 arrives immediately (~0.18 ms)
     # while h=1..3 and h=4..num_kv_heads-1 overlap behind Hop-0 compute.
@@ -1122,12 +1190,6 @@ def persistent_ring_flash_attention_uly_split_v3(
     else:
         head_chunks = ((0, num_kv_heads),)
     n_chunks = len(head_chunks)
-
-    def _chunk_of(h_idx: int) -> int:
-        for ci, (lo, hi) in enumerate(head_chunks):
-            if lo <= h_idx < hi:
-                return ci
-        return n_chunks - 1
 
     def _kern(
         mk_ref,
@@ -1152,8 +1214,7 @@ def persistent_ring_flash_attention_uly_split_v3(
             idx += 2
         else:
             kt_rem_hbm = vt_rem_hbm = None
-        # Semaphores: bsem, send_k[n_chunks], recv_k[n_chunks], send_v[n_chunks], recv_v[n_chunks]
-        # + send_kt, recv_kt, send_vt, recv_vt (when has_tail)
+        # Semaphores: bsem, send_k, recv_k, send_v, recv_v (+ tail sems)
         bsem = args[idx]
         send_k = args[idx + 1]
         recv_k = args[idx + 2]
@@ -1165,17 +1226,77 @@ def persistent_ring_flash_attention_uly_split_v3(
             idx += 4
         else:
             send_kt = recv_kt = send_vt = recv_vt = None
+        if eff_rev_d2d:
+            out_r_send, out_r_recv = args[idx], args[idx + 1]
+            idx += 2
+        else:
+            out_r_send = out_r_recv = None
 
         my_ring = lax.axis_index(ring_axis)
         peer = 1 - my_ring
+        my_uly = lax.axis_index(uly_axis) if eff_rev_d2d else None
+        uly_peer = (1 - my_uly) if my_uly is not None else None
         dbg_local = os.environ.get("VLLM_OMNI_TPU_ATTN_V3_DBG_LOCAL", "0") == "1"
 
         # 1. Rendezvous before issuing remote HBM writes so peer's scratch buffers
         #    and semaphores are live.
-        _ring_barrier(ring_axis, peer, bsem.at[0])
+        _ring_barrier(
+            ring_axis,
+            peer,
+            None if fast_barrier else bsem.at[0],
+            uly_axis=uly_axis if eff_rev_d2d else None,
+            uly_peer=uly_peer,
+        )
 
-        # 2. Fire tail remote copies first (small, needed by head 0), then
-        #    chunked K/V copies in head order.
+        # 2. Fire h=0 uk=0 remote copies FIRST (only ~9 MiB needed at Hop-1 step 0),
+        #    then h=0 uk=1, then h=0 tail, then remaining head chunks + tails.
+        k_copies: list[list[Any]] = []
+        v_copies: list[list[Any]] = []
+        for ci, (lo, hi) in enumerate(head_chunks):
+            hs = pl.ds(lo, hi - lo)
+            if zero_copy_kv:
+                kc_list = []
+                vc_list = []
+                for uk in range(uly_size):
+                    sem_i = ci * uly_size + uk
+                    cp_k = pltpu.make_async_remote_copy(
+                        src_ref=k_hbm.at[uk, hs, pl.ds(0, s_main), :],
+                        dst_ref=k_rem_hbm.at[uk, hs, :, :],
+                        send_sem=send_k.at[sem_i],
+                        recv_sem=recv_k.at[sem_i],
+                        device_id={ring_axis: peer},
+                    )
+                    cp_v = pltpu.make_async_remote_copy(
+                        src_ref=v_hbm.at[uk, hs, pl.ds(0, s_main), :],
+                        dst_ref=v_rem_hbm.at[uk, hs, :, :],
+                        send_sem=send_v.at[sem_i],
+                        recv_sem=recv_v.at[sem_i],
+                        device_id={ring_axis: peer},
+                    )
+                    kc_list.append(cp_k)
+                    vc_list.append(cp_v)
+                k_copies.append(kc_list)
+                v_copies.append(vc_list)
+            else:
+                cp_k = pltpu.make_async_remote_copy(
+                    src_ref=k_hbm.at[hs],
+                    dst_ref=k_rem_hbm.at[hs],
+                    send_sem=send_k.at[ci],
+                    recv_sem=recv_k.at[ci],
+                    device_id={ring_axis: peer},
+                )
+                cp_v = pltpu.make_async_remote_copy(
+                    src_ref=v_hbm.at[hs],
+                    dst_ref=v_rem_hbm.at[hs],
+                    send_sem=send_v.at[ci],
+                    recv_sem=recv_v.at[ci],
+                    device_id={ring_axis: peer},
+                )
+                k_copies.append([cp_k])
+                v_copies.append([cp_v])
+
+        kt_copies: list[Any] = []
+        vt_copies: list[Any] = []
         if has_tail:
             assert (
                 kt_hbm is not None
@@ -1183,49 +1304,35 @@ def persistent_ring_flash_attention_uly_split_v3(
                 and kt_rem_hbm is not None
                 and vt_rem_hbm is not None
             )
-            cp_kt = pltpu.make_async_remote_copy(
-                src_ref=kt_hbm,
-                dst_ref=kt_rem_hbm,
-                send_sem=send_kt.at[0],
-                recv_sem=recv_kt.at[0],
-                device_id={ring_axis: peer},
-            )
-            cp_vt = pltpu.make_async_remote_copy(
-                src_ref=vt_hbm,
-                dst_ref=vt_rem_hbm,
-                send_sem=send_vt.at[0],
-                recv_sem=recv_vt.at[0],
-                device_id={ring_axis: peer},
-            )
-            if not dbg_local:
-                cp_kt.start()
-                cp_vt.start()
-        else:
-            cp_kt = cp_vt = None
+            for ci, (lo, hi) in enumerate(head_chunks):
+                hs = pl.ds(lo, hi - lo)
+                kt_copies.append(
+                    pltpu.make_async_remote_copy(
+                        src_ref=kt_hbm.at[hs],
+                        dst_ref=kt_rem_hbm.at[hs],
+                        send_sem=send_kt.at[ci],
+                        recv_sem=recv_kt.at[ci],
+                        device_id={ring_axis: peer},
+                    )
+                )
+                vt_copies.append(
+                    pltpu.make_async_remote_copy(
+                        src_ref=vt_hbm.at[hs],
+                        dst_ref=vt_rem_hbm.at[hs],
+                        send_sem=send_vt.at[ci],
+                        recv_sem=recv_vt.at[ci],
+                        device_id={ring_axis: peer},
+                    )
+                )
 
-        k_copies = []
-        v_copies = []
-        for ci, (lo, hi) in enumerate(head_chunks):
-            hs = pl.ds(lo, hi - lo)
-            cp_k = pltpu.make_async_remote_copy(
-                src_ref=k_hbm.at[hs],
-                dst_ref=k_rem_hbm.at[hs],
-                send_sem=send_k.at[ci],
-                recv_sem=recv_k.at[ci],
-                device_id={ring_axis: peer},
-            )
-            cp_v = pltpu.make_async_remote_copy(
-                src_ref=v_hbm.at[hs],
-                dst_ref=v_rem_hbm.at[hs],
-                send_sem=send_v.at[ci],
-                recv_sem=recv_v.at[ci],
-                device_id={ring_axis: peer},
-            )
-            if not dbg_local:
-                cp_k.start()
-                cp_v.start()
-            k_copies.append(cp_k)
-            v_copies.append(cp_v)
+        if not dbg_local:
+            for ci in range(n_chunks):
+                for uk in range(len(k_copies[ci])):
+                    k_copies[ci][uk].start()
+                    v_copies[ci][uk].start()
+                if has_tail:
+                    kt_copies[ci].start()
+                    vt_copies[ci].start()
 
         # 3. Persistent head -> (uq, q_tile) loop.
         def _run_one_q_tile_db(
@@ -1239,20 +1346,49 @@ def persistent_ring_flash_attention_uly_split_v3(
             m_sc: Any,
             kt_vmem: Any,
             vt_vmem: Any,
+            k_vmem: Any,
+            v_vmem: Any,
+            k_sem: Any,
+            v_sem: Any,
             out_vmem: Any,
             dma_sem: Any,
+            q_sem: Any,
             out_sem: Any,
             *,
+            total_steps: int,
+            steps_per_head: int,
             wait_remote_here: Any,
-            chunk_idx: int,
+            wait_remote_uk0: Any,
+            wait_remote_uk_gt0: Any,
+            wait_remote_tail: Any,
         ) -> None:
             m_fixed = mk_ref[0, h_idx] - FIXED_M_RECENTER
             q_off = pl.multiple_of(qi_idx * bq, bq)
             q_src = q_hbm.at[
                 uq_idx * num_q_heads + h_idx, pl.ds(q_off, bq), :
             ]
-            cp_q = pltpu.make_async_copy(q_src, q_vmem, dma_sem.at[0])
-            cp_q.start()
+            q_slot = step_global % 2 if db_q_out else 0
+            if db_q_out:
+                next_step = step_global + 1
+
+                @pl.when(next_step < total_steps)
+                def _prefetch_next_q():
+                    nh = next_step // steps_per_head
+                    nrem = next_step % steps_per_head
+                    nuq = nrem // q_tiles
+                    nqi = nrem % q_tiles
+                    nq_off = pl.multiple_of(nqi * bq, bq)
+                    nq_src = q_hbm.at[
+                        nuq * num_q_heads + nh, pl.ds(nq_off, bq), :
+                    ]
+                    pltpu.make_async_copy(
+                        nq_src, q_vmem.at[1 - q_slot], q_sem.at[1 - q_slot]
+                    ).start()
+            else:
+                pltpu.make_async_copy(
+                    q_src, q_vmem.at[0], q_sem.at[0]
+                ).start()
+
             o_sc[...] = jnp.zeros_like(o_sc)
             l_sc[...] = jnp.zeros_like(l_sc)
             if m_sc is not None:
@@ -1269,138 +1405,243 @@ def persistent_ring_flash_attention_uly_split_v3(
                 cp_vt_l.start()
             else:
                 cp_kt_l = cp_vt_l = None
-            cp_q.wait()
-            q_tile = q_vmem
+            pltpu.make_async_copy(
+                q_src, q_vmem.at[q_slot], q_sem.at[q_slot]
+            ).wait()
+            q_tile = q_vmem.at[q_slot]
             is_fixed_h = mk_ref[1, h_idx] > 0.5
 
-            def _dispatch(fn):
-                if fixed_mode == "hybrid":
+            if cont_kv:
+                assert (
+                    k_vmem is not None
+                    and v_vmem is not None
+                    and k_sem is not None
+                    and v_sem is not None
+                )
 
-                    @pl.when(is_fixed_h)
-                    def _f():
-                        fn(True)
+                def _start_kv(k_ref, v_ref, h_val, kv_idx, slot):
+                    uk = kv_idx // full_tiles
+                    j = kv_idx % full_tiles
+                    j_off = pl.multiple_of(j * bkv, bkv)
+                    pltpu.make_async_copy(
+                        k_ref.at[uk, h_val, pl.ds(j_off, bkv), :],
+                        k_vmem.at[slot],
+                        k_sem.at[slot],
+                    ).start()
+                    pltpu.make_async_copy(
+                        v_ref.at[uk, h_val, pl.ds(j_off, bkv), :],
+                        v_vmem.at[slot],
+                        v_sem.at[slot],
+                    ).start()
 
-                    @pl.when(jnp.logical_not(is_fixed_h))
-                    def _o():
-                        fn(False)
+                def _wait_kv(k_ref, v_ref, h_val, kv_idx, slot):
+                    uk = kv_idx // full_tiles
+                    j = kv_idx % full_tiles
+                    j_off = pl.multiple_of(j * bkv, bkv)
+                    pltpu.make_async_copy(
+                        k_ref.at[uk, h_val, pl.ds(j_off, bkv), :],
+                        k_vmem.at[slot],
+                        k_sem.at[slot],
+                    ).wait()
+                    pltpu.make_async_copy(
+                        v_ref.at[uk, h_val, pl.ds(j_off, bkv), :],
+                        v_vmem.at[slot],
+                        v_sem.at[slot],
+                    ).wait()
 
-                else:
-                    fn(bool(fixed_mode))
+                def _run_hop_cont(k_ref, v_ref, *, staged_remote: bool = False):
+                    def _kv_iter(kv_idx: Any) -> None:
+                        slot = kv_idx % 2
+                        next_kv = kv_idx + 1
 
-            def _make_body(fixed_mode):
-              def _kv_pipe_body(k_tile_ref, v_tile_ref):
-                if fixed_mode and use_pingpong:
-                    _run_pingpong_block(
+                        if staged_remote and not dbg_local and uly_size > 1:
+                            for uk_r in range(1, uly_size):
+
+                                @pl.when(next_kv == uk_r * full_tiles)
+                                def _wait_uk_r(_uk_r=uk_r):
+                                    wait_remote_uk_gt0(_uk_r)
+
+                        @pl.when(next_kv < kv_tiles_per_hop)
+                        def _prefetch_kv():
+                            _start_kv(k_ref, v_ref, h_idx, next_kv, 1 - slot)
+
+                        _wait_kv(k_ref, v_ref, h_idx, kv_idx, slot)
+                        k_tile_ref = k_vmem.at[slot]
+                        v_tile_ref = v_vmem.at[slot]
+                        if use_pingpong:
+                            _run_pingpong_block(
+                                q_tile,
+                                k_tile_ref,
+                                v_tile_ref,
+                                o_sc,
+                                l_sc,
+                                m_fixed,
+                                bkv=bkv,
+                                score_scale=score_scale,
+                            )
+                        else:
+                            for k_idx in range(bkv // bkv_compute):
+                                sk = pl.ds(k_idx * bkv_compute, bkv_compute)
+                                _update_fixed_single(
+                                    q_tile,
+                                    k_tile_ref[sk, :],
+                                    v_tile_ref[sk, :],
+                                    o_sc,
+                                    l_sc,
+                                    m_fixed,
+                                    score_scale=score_scale,
+                                )
+
+                    lax.fori_loop(
+                        0, kv_tiles_per_hop, _make_kv_step_fn(_kv_iter), None
+                    )
+
+                _run_hop_cont(k_hbm, v_hbm)
+
+                if has_tail:
+                    assert cp_kt_l is not None and cp_vt_l is not None
+                    cp_kt_l.wait()
+                    cp_vt_l.wait()
+
+                if not dbg_local:
+                    wait_remote_uk0()
+
+                k_r_src = k_hbm if dbg_local else k_rem_hbm
+                v_r_src = v_hbm if dbg_local else v_rem_hbm
+                # Overlap Hop-1 tile 0 load behind Tail-0 compute (after reading kt_vmem/vt_vmem!).
+                _start_kv(k_r_src, v_r_src, h_idx, 0, 0)
+
+                if has_tail:
+                    _run_tail_fixed(
+                        kt_vmem,
+                        vt_vmem,
                         q_tile,
-                        k_tile_ref,
-                        v_tile_ref,
                         o_sc,
                         l_sc,
                         m_fixed,
-                        bkv=bkv,
+                        tot_tail=tot_tail,
+                        pad_tail=pad_tail,
+                        bkv_compute=bkv_compute,
                         score_scale=score_scale,
                     )
-                elif fixed_mode:
-                    for k_idx in range(bkv // bkv_compute):
-                        sk = pl.ds(k_idx * bkv_compute, bkv_compute)
-                        _update_fixed_single(
-                            q_tile,
-                            k_tile_ref[sk, :],
-                            v_tile_ref[sk, :],
-                            o_sc,
-                            l_sc,
-                            m_fixed,
-                            score_scale=score_scale,
-                        )
+
+                _run_hop_cont(k_r_src, v_r_src, staged_remote=True)
+
+                if has_tail:
+                    if not dbg_local:
+                        wait_remote_tail()
+                    assert kt_rem_hbm is not None and vt_rem_hbm is not None
+                    cp_kt_r = pltpu.make_async_copy(
+                        (kt_hbm if dbg_local else kt_rem_hbm).at[h_idx],
+                        kt_vmem,
+                        dma_sem.at[1],
+                    )
+                    cp_vt_r = pltpu.make_async_copy(
+                        (vt_hbm if dbg_local else vt_rem_hbm).at[h_idx],
+                        vt_vmem,
+                        dma_sem.at[1],
+                    )
+                    cp_kt_r.start()
+                    cp_vt_r.start()
                 else:
-                    for k_idx in range(bkv // bkv_compute):
-                        sk = pl.ds(k_idx * bkv_compute, bkv_compute)
-                        _update_online_single(
-                            q_tile,
-                            k_tile_ref[sk, :],
-                            v_tile_ref[sk, :],
-                            m_sc,
-                            l_sc,
-                            o_sc,
-                            score_scale=score_scale,
-                        )
-              return _kv_pipe_body
+                    cp_kt_r = cp_vt_r = None
 
-            def _hop(_fm):
-                (
-                pltpu.emit_pipeline(
-                    _make_body(_fm),
-                    grid=(kv_tiles_per_hop,),
-                    in_specs=[
-                        pl.BlockSpec(
-                            (None, None, bkv, head_dim_qk),
-                            lambda t: (h_idx, t, 0, 0),
-                        ),
-                        pl.BlockSpec(
-                            (None, None, bkv, head_dim_v),
-                            lambda t: (h_idx, t, 0, 0),
-                        ),
-                    ],
-                    out_specs=(),
-                )
-                )(k_hbm, v_hbm)
-            _dispatch(_hop)
+                # Prefetch Hop-0 tile 0 of next Q step behind Tail-1 + o_norm!
+                @pl.when(step_global + 1 < total_steps)
+                def _prefetch_next_step_kv0():
+                    nh = (step_global + 1) // steps_per_head
+                    _start_kv(k_hbm, v_hbm, nh, 0, 0)
 
-            if has_tail:
-                assert cp_kt_l is not None and cp_vt_l is not None
-                cp_kt_l.wait()
-                cp_vt_l.wait()
-                def _tail(_fm):
-                    if _fm:
-                        _run_tail_fixed(
-                            kt_vmem,
-                            vt_vmem,
-                            q_tile,
-                            o_sc,
-                            l_sc,
-                            m_fixed,
-                            tot_tail=tot_tail,
-                            pad_tail=pad_tail,
-                            bkv_compute=bkv_compute,
-                            score_scale=score_scale,
-                        )
-                    else:
-                        _run_tail_online(
-                            kt_vmem,
-                            vt_vmem,
-                            q_tile,
-                            m_sc,
-                            l_sc,
-                            o_sc,
-                            tot_tail=tot_tail,
-                            pad_tail=pad_tail,
-                            bkv_compute=bkv_compute,
-                            score_scale=score_scale,
-                        )
-                _dispatch(_tail)
-
-            if not dbg_local:
-                wait_remote_here()
-
-            if has_tail:
-                assert kt_rem_hbm is not None and vt_rem_hbm is not None
-                cp_kt_r = pltpu.make_async_copy(
-                    (kt_hbm if dbg_local else kt_rem_hbm).at[h_idx], kt_vmem, dma_sem.at[1]
-                )
-                cp_vt_r = pltpu.make_async_copy(
-                    (vt_hbm if dbg_local else vt_rem_hbm).at[h_idx], vt_vmem, dma_sem.at[1]
-                )
-                cp_kt_r.start()
-                cp_vt_r.start()
+                if has_tail:
+                    assert cp_kt_r is not None and cp_vt_r is not None
+                    cp_kt_r.wait()
+                    cp_vt_r.wait()
+                    _run_tail_fixed(
+                        kt_vmem,
+                        vt_vmem,
+                        q_tile,
+                        o_sc,
+                        l_sc,
+                        m_fixed,
+                        tot_tail=tot_tail,
+                        pad_tail=pad_tail,
+                        bkv_compute=bkv_compute,
+                        score_scale=score_scale,
+                    )
             else:
-                cp_kt_r = cp_vt_r = None
 
-            def _hop(_fm):
-                (
-                pltpu.emit_pipeline(
-                    _make_body(_fm),
-                    grid=(kv_tiles_per_hop,),
-                    in_specs=[
+                def _dispatch(fn):
+                    if fixed_mode == "hybrid":
+
+                        @pl.when(is_fixed_h)
+                        def _f():
+                            fn(True)
+
+                        @pl.when(jnp.logical_not(is_fixed_h))
+                        def _o():
+                            fn(False)
+
+                    else:
+                        fn(bool(fixed_mode))
+
+                def _make_body(_fm):
+                    def _kv_pipe_body(k_tile_ref, v_tile_ref):
+                        if _fm and use_pingpong:
+                            _run_pingpong_block(
+                                q_tile,
+                                k_tile_ref,
+                                v_tile_ref,
+                                o_sc,
+                                l_sc,
+                                m_fixed,
+                                bkv=bkv,
+                                score_scale=score_scale,
+                            )
+                        elif _fm:
+                            for k_idx in range(bkv // bkv_compute):
+                                sk = pl.ds(k_idx * bkv_compute, bkv_compute)
+                                _update_fixed_single(
+                                    q_tile,
+                                    k_tile_ref[sk, :],
+                                    v_tile_ref[sk, :],
+                                    o_sc,
+                                    l_sc,
+                                    m_fixed,
+                                    score_scale=score_scale,
+                                )
+                        else:
+                            for k_idx in range(bkv // bkv_compute):
+                                sk = pl.ds(k_idx * bkv_compute, bkv_compute)
+                                _update_online_single(
+                                    q_tile,
+                                    k_tile_ref[sk, :],
+                                    v_tile_ref[sk, :],
+                                    m_sc,
+                                    l_sc,
+                                    o_sc,
+                                    score_scale=score_scale,
+                                )
+
+                    return _kv_pipe_body
+
+                pipe_grid = (
+                    (uly_size, full_tiles)
+                    if zero_copy_kv
+                    else (kv_tiles_per_hop,)
+                )
+                pipe_in_specs = (
+                    [
+                        pl.BlockSpec(
+                            (None, None, bkv, head_dim_qk),
+                            lambda uk, t: (uk, h_idx, t, 0),
+                        ),
+                        pl.BlockSpec(
+                            (None, None, bkv, head_dim_v),
+                            lambda uk, t: (uk, h_idx, t, 0),
+                        ),
+                    ]
+                    if zero_copy_kv
+                    else [
                         pl.BlockSpec(
                             (None, None, bkv, head_dim_qk),
                             lambda t: (h_idx, t, 0, 0),
@@ -1409,44 +1650,122 @@ def persistent_ring_flash_attention_uly_split_v3(
                             (None, None, bkv, head_dim_v),
                             lambda t: (h_idx, t, 0, 0),
                         ),
-                    ],
-                    out_specs=(),
+                    ]
                 )
-                )(*((k_hbm, v_hbm) if dbg_local else (k_rem_hbm, v_rem_hbm)))
-            _dispatch(_hop)
 
-            if has_tail:
-                assert cp_kt_r is not None and cp_vt_r is not None
-                cp_kt_r.wait()
-                cp_vt_r.wait()
-                def _tail(_fm):
-                    if _fm:
-                        _run_tail_fixed(
-                            kt_vmem,
-                            vt_vmem,
-                            q_tile,
-                            o_sc,
-                            l_sc,
-                            m_fixed,
-                            tot_tail=tot_tail,
-                            pad_tail=pad_tail,
-                            bkv_compute=bkv_compute,
-                            score_scale=score_scale,
+                def _hop(_fm):
+                    (
+                        pltpu.emit_pipeline(
+                            _make_body(_fm),
+                            grid=pipe_grid,
+                            in_specs=pipe_in_specs,
+                            out_specs=(),
                         )
-                    else:
-                        _run_tail_online(
-                            kt_vmem,
-                            vt_vmem,
-                            q_tile,
-                            m_sc,
-                            l_sc,
-                            o_sc,
-                            tot_tail=tot_tail,
-                            pad_tail=pad_tail,
-                            bkv_compute=bkv_compute,
-                            score_scale=score_scale,
+                    )(k_hbm, v_hbm)
+
+                _dispatch(_hop)
+
+                if has_tail:
+                    assert cp_kt_l is not None and cp_vt_l is not None
+                    cp_kt_l.wait()
+                    cp_vt_l.wait()
+
+                    def _tail(_fm):
+                        if _fm:
+                            _run_tail_fixed(
+                                kt_vmem,
+                                vt_vmem,
+                                q_tile,
+                                o_sc,
+                                l_sc,
+                                m_fixed,
+                                tot_tail=tot_tail,
+                                pad_tail=pad_tail,
+                                bkv_compute=bkv_compute,
+                                score_scale=score_scale,
+                            )
+                        else:
+                            _run_tail_online(
+                                kt_vmem,
+                                vt_vmem,
+                                q_tile,
+                                m_sc,
+                                l_sc,
+                                o_sc,
+                                tot_tail=tot_tail,
+                                pad_tail=pad_tail,
+                                bkv_compute=bkv_compute,
+                                score_scale=score_scale,
+                            )
+
+                    _dispatch(_tail)
+
+                if not dbg_local:
+                    wait_remote_here()
+
+                if has_tail:
+                    assert kt_rem_hbm is not None and vt_rem_hbm is not None
+                    cp_kt_r = pltpu.make_async_copy(
+                        (kt_hbm if dbg_local else kt_rem_hbm).at[h_idx],
+                        kt_vmem,
+                        dma_sem.at[1],
+                    )
+                    cp_vt_r = pltpu.make_async_copy(
+                        (vt_hbm if dbg_local else vt_rem_hbm).at[h_idx],
+                        vt_vmem,
+                        dma_sem.at[1],
+                    )
+                    cp_kt_r.start()
+                    cp_vt_r.start()
+                else:
+                    cp_kt_r = cp_vt_r = None
+
+                def _hop1(_fm):
+                    (
+                        pltpu.emit_pipeline(
+                            _make_body(_fm),
+                            grid=pipe_grid,
+                            in_specs=pipe_in_specs,
+                            out_specs=(),
                         )
-                _dispatch(_tail)
+                    )(*((k_hbm, v_hbm) if dbg_local else (k_rem_hbm, v_rem_hbm)))
+
+                _dispatch(_hop1)
+
+                if has_tail:
+                    assert cp_kt_r is not None and cp_vt_r is not None
+                    cp_kt_r.wait()
+                    cp_vt_r.wait()
+
+                    def _tail1(_fm):
+                        if _fm:
+                            _run_tail_fixed(
+                                kt_vmem,
+                                vt_vmem,
+                                q_tile,
+                                o_sc,
+                                l_sc,
+                                m_fixed,
+                                tot_tail=tot_tail,
+                                pad_tail=pad_tail,
+                                bkv_compute=bkv_compute,
+                                score_scale=score_scale,
+                            )
+                        else:
+                            _run_tail_online(
+                                kt_vmem,
+                                vt_vmem,
+                                q_tile,
+                                m_sc,
+                                l_sc,
+                                o_sc,
+                                tot_tail=tot_tail,
+                                pad_tail=pad_tail,
+                                bkv_compute=bkv_compute,
+                                score_scale=score_scale,
+                            )
+
+                    _dispatch(_tail1)
 
             l_tot = l_sc[...]
             l_safe = jnp.maximum(l_tot, LSE_EPS)
@@ -1455,15 +1774,80 @@ def persistent_ring_flash_attention_uly_split_v3(
                 l_tot[0:1, :] > 0.0, o_sc[...] * inv_l[0:1, :], 0.0
             )
             slot = step_global % 2
-            out_vmem.at[slot][...] = o_norm.astype(out_hbm.dtype)
-            out_dst = out_hbm.at[
-                uq_idx * num_q_heads + h_idx, :, pl.ds(q_off, bq)
-            ]
-            cp_out = pltpu.make_async_copy(
-                out_vmem.at[slot], out_dst, out_sem.at[slot]
-            )
-            cp_out.start()
-            cp_out.wait()
+
+            def _dst_slice(h_v: Any, uq_v: Any, q_off_v: Any) -> Any:
+                h_out = (
+                    my_uly * num_q_heads + h_v
+                    if eff_rev_d2d
+                    else uq_v * num_q_heads + h_v
+                )
+                if eff_rev_d2d_t:
+                    return out_hbm.at[h_out, pl.ds(q_off_v, bq), :]
+                return out_hbm.at[h_out, :, pl.ds(q_off_v, bq)]
+
+            if db_q_out:
+
+                @pl.when(step_global >= 2)
+                def _wait_prev_out():
+                    pstep = step_global - 2
+                    ph = pstep // steps_per_head
+                    prem = pstep % steps_per_head
+                    puq = prem // q_tiles
+                    pqi = prem % q_tiles
+                    pq_off = pl.multiple_of(pqi * bq, bq)
+                    prev_dst = _dst_slice(ph, puq, pq_off)
+                    if eff_rev_d2d:
+                        assert out_r_send is not None and out_r_recv is not None
+
+                        @pl.when(puq == my_uly)
+                        def _wl():
+                            pltpu.make_async_copy(
+                                out_vmem.at[slot], prev_dst, out_sem.at[slot]
+                            ).wait()
+
+                        @pl.when(puq != my_uly)
+                        def _wr():
+                            pltpu.make_async_remote_copy(
+                                src_ref=out_vmem.at[slot],
+                                dst_ref=prev_dst,
+                                send_sem=out_r_send.at[slot],
+                                recv_sem=out_r_recv.at[0],
+                                device_id={uly_axis: uly_peer},
+                            ).wait_send()
+                    else:
+                        pltpu.make_async_copy(
+                            out_vmem.at[slot], prev_dst, out_sem.at[slot]
+                        ).wait()
+
+            out_vmem.at[slot][...] = (
+                o_norm.T if eff_rev_d2d_t else o_norm
+            ).astype(out_hbm.dtype)
+            out_dst = _dst_slice(h_idx, uq_idx, q_off)
+            if eff_rev_d2d:
+                assert out_r_send is not None and out_r_recv is not None
+
+                @pl.when(uq_idx == my_uly)
+                def _sl():
+                    pltpu.make_async_copy(
+                        out_vmem.at[slot], out_dst, out_sem.at[slot]
+                    ).start()
+
+                @pl.when(uq_idx != my_uly)
+                def _sr():
+                    pltpu.make_async_remote_copy(
+                        src_ref=out_vmem.at[slot],
+                        dst_ref=out_dst,
+                        send_sem=out_r_send.at[slot],
+                        recv_sem=out_r_recv.at[0],
+                        device_id={uly_axis: uly_peer},
+                    ).start()
+            else:
+                cp_out = pltpu.make_async_copy(
+                    out_vmem.at[slot], out_dst, out_sem.at[slot]
+                )
+                cp_out.start()
+                if not db_q_out:
+                    cp_out.wait()
 
         def _scoped_body(*vrefs):
             q_vmem, o_sc, l_sc = vrefs[0], vrefs[1], vrefs[2]
@@ -1476,14 +1860,42 @@ def persistent_ring_flash_attention_uly_split_v3(
                 vidx += 2
             else:
                 kt_vmem = vt_vmem = None
+            if cont_kv:
+                k_vmem, v_vmem, k_sem, v_sem = vrefs[vidx : vidx + 4]
+                vidx += 4
+            else:
+                k_vmem = v_vmem = k_sem = v_sem = None
             out_vmem = vrefs[vidx]
             dma_sem = vrefs[vidx + 1]
-            out_sem = vrefs[vidx + 2]
+            q_sem = vrefs[vidx + 2]
+            out_sem = vrefs[vidx + 3]
 
             steps_per_head = uly_size * q_tiles
             total_steps = num_q_heads * steps_per_head
 
-            def _step(step: Any, _: None) -> None:
+            if db_q_out and total_steps > 0:
+                pltpu.make_async_copy(
+                    q_hbm.at[0, pl.ds(0, bq), :], q_vmem.at[0], q_sem.at[0]
+                ).start()
+            if cont_kv and total_steps > 0:
+                assert (
+                    k_vmem is not None
+                    and v_vmem is not None
+                    and k_sem is not None
+                    and v_sem is not None
+                )
+                pltpu.make_async_copy(
+                    k_hbm.at[0, 0, pl.ds(0, bkv), :],
+                    k_vmem.at[0],
+                    k_sem.at[0],
+                ).start()
+                pltpu.make_async_copy(
+                    v_hbm.at[0, 0, pl.ds(0, bkv), :],
+                    v_vmem.at[0],
+                    v_sem.at[0],
+                ).start()
+
+            def _run_step(step: Any) -> None:
                 h_idx = step // steps_per_head
                 rem = step % steps_per_head
                 uq_idx = rem // q_tiles
@@ -1494,12 +1906,37 @@ def persistent_ring_flash_attention_uly_split_v3(
 
                         @pl.when(step == lo * steps_per_head)
                         def _w(_ci=ci):
-                            k_copies[_ci].wait_recv()
-                            v_copies[_ci].wait_recv()
-                            if has_tail and _ci == 0:
-                                assert cp_kt is not None and cp_vt is not None
-                                cp_kt.wait_recv()
-                                cp_vt.wait_recv()
+                            for cp in k_copies[_ci]:
+                                cp.wait_recv()
+                            for cp in v_copies[_ci]:
+                                cp.wait_recv()
+                            if has_tail:
+                                kt_copies[_ci].wait_recv()
+                                vt_copies[_ci].wait_recv()
+
+                def _wait_uk0() -> None:
+                    for ci, (lo, _hi) in enumerate(head_chunks):
+
+                        @pl.when(step == lo * steps_per_head)
+                        def _w0(_ci=ci):
+                            k_copies[_ci][0].wait_recv()
+                            v_copies[_ci][0].wait_recv()
+
+                def _wait_uk_gt0(uk_r: int) -> None:
+                    for ci, (lo, _hi) in enumerate(head_chunks):
+
+                        @pl.when(step == lo * steps_per_head)
+                        def _wu(_ci=ci):
+                            k_copies[_ci][uk_r].wait_recv()
+                            v_copies[_ci][uk_r].wait_recv()
+
+                def _wait_tail_remote() -> None:
+                    for ci, (lo, _hi) in enumerate(head_chunks):
+
+                        @pl.when(step == lo * steps_per_head)
+                        def _wt(_ci=ci):
+                            kt_copies[_ci].wait_recv()
+                            vt_copies[_ci].wait_recv()
 
                 _run_one_q_tile_db(
                     step,
@@ -1512,17 +1949,85 @@ def persistent_ring_flash_attention_uly_split_v3(
                     m_sc,
                     kt_vmem,
                     vt_vmem,
+                    k_vmem,
+                    v_vmem,
+                    k_sem,
+                    v_sem,
                     out_vmem,
                     dma_sem,
+                    q_sem,
                     out_sem,
+                    total_steps=total_steps,
+                    steps_per_head=steps_per_head,
                     wait_remote_here=_waits,
-                    chunk_idx=0,
+                    wait_remote_uk0=_wait_uk0,
+                    wait_remote_uk_gt0=_wait_uk_gt0,
+                    wait_remote_tail=_wait_tail_remote,
                 )
 
-            lax.fori_loop(0, total_steps, _step, None)
+            lax.fori_loop(0, total_steps, _make_persistent_step_fn(_run_step), None)
 
+            if db_q_out:
+                for tail_off in (1, 2):
+                    if total_steps >= tail_off:
+                        tstep = total_steps - tail_off
+                        th = tstep // steps_per_head
+                        trem = tstep % steps_per_head
+                        tuq = trem // q_tiles
+                        tqi = trem % q_tiles
+                        tq_off = pl.multiple_of(tqi * bq, bq)
+                        tslot = tstep % 2
+                        th_out = (
+                            my_uly * num_q_heads + th
+                            if eff_rev_d2d
+                            else tuq * num_q_heads + th
+                        )
+                        tdst = (
+                            out_hbm.at[th_out, pl.ds(tq_off, bq), :]
+                            if eff_rev_d2d_t
+                            else out_hbm.at[th_out, :, pl.ds(tq_off, bq)]
+                        )
+                        if eff_rev_d2d:
+                            assert out_r_send is not None and out_r_recv is not None
+
+                            @pl.when(tuq == my_uly)
+                            def _wt_l(_tslot=tslot, _tdst=tdst):
+                                pltpu.make_async_copy(
+                                    out_vmem.at[_tslot], _tdst, out_sem.at[_tslot]
+                                ).wait()
+
+                            @pl.when(tuq != my_uly)
+                            def _wt_r(_tslot=tslot, _tdst=tdst):
+                                pltpu.make_async_remote_copy(
+                                    src_ref=out_vmem.at[_tslot],
+                                    dst_ref=_tdst,
+                                    send_sem=out_r_send.at[_tslot],
+                                    recv_sem=out_r_recv.at[0],
+                                    device_id={uly_axis: uly_peer},
+                                ).wait_send()
+                        else:
+                            pltpu.make_async_copy(
+                                out_vmem.at[tslot], tdst, out_sem.at[tslot]
+                            ).wait()
+
+            if eff_rev_d2d:
+                assert out_r_send is not None and out_r_recv is not None
+                recv_half = out_hbm.at[
+                    pl.ds(uly_peer * num_q_heads, num_q_heads), :, :
+                ]
+                pltpu.make_async_remote_copy(
+                    src_ref=recv_half,
+                    dst_ref=recv_half,
+                    send_sem=out_r_send.at[0],
+                    recv_sem=out_r_recv.at[0],
+                    device_id={uly_axis: uly_peer},
+                ).wait_recv()
+
+        out_vmem_shape = (
+            (2, bq, head_dim_v) if eff_rev_d2d_t else (2, head_dim_v, bq)
+        )
         vmem_allocs: list[Any] = [
-            pltpu.VMEM((bq, head_dim_qk), jnp.bfloat16),
+            pltpu.VMEM((2 if db_q_out else 1, bq, head_dim_qk), jnp.bfloat16),
             pltpu.VMEM((head_dim_v, bq), jnp.float32),
             pltpu.VMEM((NUM_SUBLANES, bq), jnp.float32),
         ]
@@ -1535,10 +2040,20 @@ def persistent_ring_flash_attention_uly_split_v3(
                     pltpu.VMEM((pad_tail, head_dim_v), jnp.bfloat16),
                 ]
             )
+        if cont_kv:
+            vmem_allocs.extend(
+                [
+                    pltpu.VMEM((2, bkv, head_dim_qk), jnp.bfloat16),
+                    pltpu.VMEM((2, bkv, head_dim_v), jnp.bfloat16),
+                    pltpu.SemaphoreType.DMA((2,)),
+                    pltpu.SemaphoreType.DMA((2,)),
+                ]
+            )
         vmem_allocs.extend(
             [
-                pltpu.VMEM((2, head_dim_v, bq), out_hbm.dtype),
+                pltpu.VMEM(out_vmem_shape, out_hbm.dtype),
                 pltpu.SemaphoreType.DMA((2,)),
+                pltpu.SemaphoreType.DMA((2 if db_q_out else 1,)),
                 pltpu.SemaphoreType.DMA((2,)),
             ]
         )
@@ -1546,20 +2061,23 @@ def persistent_ring_flash_attention_uly_split_v3(
 
         # 4. Ensure outgoing remote reads complete before HBM scratch buffers are freed.
         for ci in range(n_chunks if not dbg_local else 0):
-            k_copies[ci].wait_send()
-            v_copies[ci].wait_send()
+            for cp in k_copies[ci]:
+                cp.wait_send()
+            for cp in v_copies[ci]:
+                cp.wait_send()
         if has_tail and not dbg_local:
-            assert cp_kt is not None and cp_vt is not None
-            cp_kt.wait_send()
-            cp_vt.wait_send()
-        _ring_barrier(ring_axis, peer, bsem.at[1])
+            for ci in range(n_chunks):
+                kt_copies[ci].wait_send()
+                vt_copies[ci].wait_send()
+        if not fast_barrier:
+            _ring_barrier(ring_axis, peer, bsem.at[1])
 
     in_specs = [
         pl.BlockSpec(memory_space=pltpu.HBM),
         pl.BlockSpec(memory_space=pltpu.HBM),
         pl.BlockSpec(memory_space=pltpu.HBM),
     ]
-    call_args: list[Any] = [mk, q3, k_main_h, v_main_h]
+    call_args: list[Any] = [mk, q3, k_in_arr, v_in_arr]
     if has_tail:
         in_specs.extend(
             [
@@ -1572,10 +2090,15 @@ def persistent_ring_flash_attention_uly_split_v3(
     # Remote-receive buffers are extra HBM outputs (Mosaic on the pod stack does
     # not support HBM scratch); the peer writes into them via remote DMA.
     hbm_spec = pl.BlockSpec(memory_space=pltpu.HBM)
+    out_main_shape = (
+        (total_q_heads, s_local, head_dim_v)
+        if eff_rev_d2d_t
+        else (total_q_heads, head_dim_v, s_local)
+    )
     out_shape_list: list[Any] = [
-        jax.ShapeDtypeStruct((total_q_heads, head_dim_v, s_local), q3.dtype),
-        jax.ShapeDtypeStruct(k_main_h.shape, k_main_h.dtype),
-        jax.ShapeDtypeStruct(v_main_h.shape, v_main_h.dtype),
+        jax.ShapeDtypeStruct(out_main_shape, q3.dtype),
+        jax.ShapeDtypeStruct(k_rem_shape, k_in_arr.dtype),
+        jax.ShapeDtypeStruct(v_rem_shape, v_in_arr.dtype),
     ]
     if has_tail:
         assert k_tail is not None and v_tail is not None
@@ -1588,22 +2111,30 @@ def persistent_ring_flash_attention_uly_split_v3(
     out_shape = tuple(out_shape_list)
     out_specs = tuple(hbm_spec for _ in out_shape_list)
 
+    n_kv_sems = n_chunks * uly_size if zero_copy_kv else n_chunks
     scratch_shapes: list[Any] = []
     scratch_shapes.extend(
         [
             pltpu.SemaphoreType.REGULAR((2,)),
-            pltpu.SemaphoreType.DMA((n_chunks,)),
-            pltpu.SemaphoreType.DMA((n_chunks,)),
-            pltpu.SemaphoreType.DMA((n_chunks,)),
-            pltpu.SemaphoreType.DMA((n_chunks,)),
+            pltpu.SemaphoreType.DMA((n_kv_sems,)),
+            pltpu.SemaphoreType.DMA((n_kv_sems,)),
+            pltpu.SemaphoreType.DMA((n_kv_sems,)),
+            pltpu.SemaphoreType.DMA((n_kv_sems,)),
         ]
     )
     if has_tail:
         scratch_shapes.extend(
             [
-                pltpu.SemaphoreType.DMA((1,)),
-                pltpu.SemaphoreType.DMA((1,)),
-                pltpu.SemaphoreType.DMA((1,)),
+                pltpu.SemaphoreType.DMA((n_chunks,)),
+                pltpu.SemaphoreType.DMA((n_chunks,)),
+                pltpu.SemaphoreType.DMA((n_chunks,)),
+                pltpu.SemaphoreType.DMA((n_chunks,)),
+            ]
+        )
+    if eff_rev_d2d:
+        scratch_shapes.extend(
+            [
+                pltpu.SemaphoreType.DMA((2,)),
                 pltpu.SemaphoreType.DMA((1,)),
             ]
         )
@@ -1611,10 +2142,12 @@ def persistent_ring_flash_attention_uly_split_v3(
     compiler_kwargs: dict[str, Any] = {
         "flags": {"XLA_TPU_FORCE_LP_LLO_SCHEDULER": True},
         "vmem_limit_bytes": _splash_vmem_limit_bytes(),
-        "collective_id": 0 if fixed_mode else 1,
+        "collective_id": 0 if fixed_mode is True else 1,
     }
     if eff_disable_bc and s_local % NUM_SUBLANES == 0:
         compiler_kwargs["disable_bounds_checks"] = True
+    if eff_skip_db:
+        compiler_kwargs["skip_device_barrier"] = True
 
     pallas_kwargs: dict[str, Any] = {
         "grid_spec": pltpu.PrefetchScalarGridSpec(
@@ -1662,6 +2195,7 @@ def ring_flash_attention_uly_split_v3(
     online_bq: int | None = None,
     online_bkv_compute: int | None = None,
     persistent: bool | None = None,
+    rev_d2d: bool | None = None,
     interpret: bool = False,
 ) -> jax.Array:
     """Drop-in Track A1+A2 replacement for ``ring_flash_attention_uly_split_bhsd``."""
@@ -1749,6 +2283,13 @@ def ring_flash_attention_uly_split_v3(
     v_bf16 = v.astype(jnp.bfloat16)
 
     if eff_persistent and ring_size == 2:
+        eff_rev_d2d = (
+            (attn_v3_rev_d2d_enabled() if rev_d2d is None else bool(rev_d2d))
+            and (uly_axis is not None)
+            and (uly_size == 2)
+            and _env_flag("VLLM_OMNI_TPU_ATTN_V3_DB_Q_OUT", True)
+        )
+        eff_rev_d2d_t = eff_rev_d2d and _env_flag("VLLM_OMNI_TPU_ATTN_V3_REV_D2D_T", False)
 
         def _pers_fixed(_: None) -> jax.Array:
             mk_u = jnp.stack([mk_arr[0], jnp.ones_like(mk_arr[0])])
@@ -1763,9 +2304,12 @@ def ring_flash_attention_uly_split_v3(
                 tail_lens=tail_lens,
                 score_scale=score_scale,
                 ring_axis=ring_axis,
+                uly_axis=uly_axis,
+                rev_d2d=eff_rev_d2d,
                 fixed_mode=True,
                 use_pingpong=(eff_fixed_variant == "pingpong_fixed"),
                 disable_bounds_checks=disable_bounds_checks,
+                skip_device_barrier=skip_device_barrier,
                 interpret=interpret,
             )
 
@@ -1789,6 +2333,7 @@ def ring_flash_attention_uly_split_v3(
                 fixed_mode=False,
                 bkv_compute_override=eff_online_bkv_compute,
                 disable_bounds_checks=disable_bounds_checks,
+                skip_device_barrier=skip_device_barrier,
                 interpret=interpret,
             )
 
@@ -1799,7 +2344,9 @@ def ring_flash_attention_uly_split_v3(
                 q_bf16, k_bf16, v_bf16, mk_arr, bsizes,
                 uly_size=uly_size, full_tiles=full_tiles, tail_lens=tail_lens,
                 score_scale=score_scale, ring_axis=ring_axis, fixed_mode="hybrid",
-                disable_bounds_checks=disable_bounds_checks, interpret=interpret,
+                disable_bounds_checks=disable_bounds_checks,
+                skip_device_barrier=skip_device_barrier,
+                interpret=interpret,
             )
         if os.environ.get("VLLM_OMNI_TPU_ATTN_V3_PERSISTENT_ONLINE", "0") == "1":
             return lax.cond(all_fixed_global, _pers_fixed, _pers_online, None)
@@ -1847,7 +2394,19 @@ def ring_flash_attention_uly_split_v3(
                 if not is_last:
                     k_cur, v_cur = k_next, v_next
             assert o_acc is not None
-            return o_acc.astype(q.dtype)
+            res = o_acc.astype(q.dtype)
+            if eff_rev_d2d and uly_axis is not None:
+                res_u = lax.all_to_all(
+                    res[0].reshape(uly_size, -1, res.shape[2], s_local),
+                    uly_axis,
+                    split_axis=0,
+                    concat_axis=0,
+                    tiled=True,
+                ).reshape(res.shape)
+                if eff_rev_d2d_t:
+                    return res_u.transpose(0, 1, 3, 2)
+                return res_u
+            return res
 
         return lax.cond(all_fixed_global, _pers_fixed, _direct_hybrid_lse_scan, None)
 

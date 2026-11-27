@@ -230,6 +230,21 @@ def _ring_ulysses_attention_body(
                     precomputed_stats[None] if precomputed_stats is not None else None
                 ),
             )[0]
+            if (
+                _attn_v3.attn_v3_rev_d2d_enabled()
+                and _attn_v3._env_flag(_attn_v3.ATTN_V3_PERSISTENT_ENV, False)
+                and _attn_v3._env_flag("VLLM_OMNI_TPU_ATTN_V3_DB_Q_OUT", True)
+                and uly_size == 2
+                and not os.environ.get("VLLM_OMNI_TPU_ATTN_V3_HYBRID", "0") == "1"
+                and not os.environ.get("VLLM_OMNI_TPU_ATTN_V3_PERSISTENT_ONLINE", "0") == "1"
+            ):
+                if _attn_v3.attn_v3_rev_d2d_t_enabled():
+                    return out_ring.transpose(1, 0, 2).reshape(s_local, inner)
+                return (
+                    out_ring.reshape(uly_size, heads // uly_size, head_dim, s_local)
+                    .transpose(3, 0, 1, 2)
+                    .reshape(s_local, inner)
+                )
         else:
             out_ring = ring_flash_attention_uly_split_bhsd(
                 q_u[None],
