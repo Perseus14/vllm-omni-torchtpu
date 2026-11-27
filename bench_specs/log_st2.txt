@@ -1,0 +1,9 @@
+==============================================================================
+MK MICROBENCH: wan22_attn_v3_fixed  status=MICROBENCHMARK_FAILED  (LIBTPU=--xla_tpu_use_dynamic_smem_negotiation=true --xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes=67108864 --xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes=67108864 --xla_tpu_dvfs_p_state=7 --xla_tpu_overlap_compute_collective_tc=true --xla_enable_async_collective_permute=true --xla_tpu_use_enhanced_launch_barrier=true)
+==============================================================================
+  shape=default [jax]  base=42.934 ms (min 42.811) -> cand=43.639 ms (min 43.146) | speedup=0.9838x (cons 0.9780x, p=1.0000)
+    40-step proj (1600 calls): +1.128 s E2E (+28.20 ms/step, +0.7051 ms/call) | compile base=14753ms cand=16327ms
+    parity: PASS  mae=1.583e-10  max_abs=1.526e-05  rel_l2=3.161e-05  cos=1.000000000  diff=105960/775946240
+==============================================================================
+command terminated with exit code 3
+[mk_microbench] fetched result -> /usr/local/google/home/jalwaniya/.gemini/jetski/scratch/wan22_v7x8_megakernel/worktrees/mk-attn/bench_specs/res_st2.json

@@ -1,0 +1,118 @@
+Traceback (most recent call last):
+  File "/workspace/wan22opt/mk_mb/20261127T202053Z-2312701/mk_microbench.py", line 1135, in <module>
+    sys.exit(main())
+             ^^^^^^
+  File "/workspace/wan22opt/mk_mb/20261127T202053Z-2312701/mk_microbench.py", line 1078, in main
+    _run_benchmark_shape(
+  File "/workspace/wan22opt/mk_mb/20261127T202053Z-2312701/mk_microbench.py", line 468, in _run_benchmark_shape
+    cand_out = cand_fn(*c_args, **c_kwargs)
+               ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/workspace/wan22opt/mk_mb/20261127T202053Z-2312701/spec_a1_fixed.py", line 201, in candidate
+    return _get_cand_fn()(q, k, v, stats)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+jax.errors.JaxRuntimeError: RESOURCE_EXHAUSTED: XLA:TPU compile permanent error. Ran out of memory in memory space vmem. Used 64.95M of 63.94M vmem. Exceeded vmem capacity by 1.01M.
+
+Program vmem requirement 64.95M:
+    scoped           64.95M
+
+  Largest program allocations in vmem:
+
+  1. Size: 50.04M
+     XLA label: register allocator spill slots in HLO :: vmap__.7
+     Allocation type: scoped
+     ==========================
+
+  2. Size: 4.62M
+     Operator: op_name="jit(_body)/shard_map/cond/branch_1_fun/vmap()/pallas_call"
+     Shape: u8[4849664]{0}
+     Unpadded size: 4.62M
+     Tag: input window allocation for operator input 6. The window shape is f32[1,128,4736], while the full shape is f32[40,128,18944]. The u8 shape/size shown above represents the raw byte size of this window in VMEM. This allocation has 2 buffering levels.
+     XLA label: vmap__.7 = custom-call(stack.3.mk_ref, bitcast.14.q_ref, bitcast.15.k_ref, bitcast.16.v_ref, ...(+4)), custom_call_target="tpu_custom_call", operand_layout_constraints={f32[2,20]{1,0}, bf16[40,18944,128]{2,1,0}, bf16[40,18944,128]{2,1,0}, bf16[40,18944,128]{2,1,0}, bf16[20,936,128]{2,1,0}, bf16[20,936,128]{2,1,0}, f32[40,128,18944]{2,1,0}, f32[40,8,18944]{2,1,0}}, frontend_attributes={kernel_metadata={}}
+     Allocation type: scoped
+     ==========================
+
+  3. Size: 2.31M
+     Operator: op_name="jit(_body)/shard_map/cond/branch_1_fun/vmap()/pallas_call"
+     Shape: u8[2424832]{0}
+     Unpadded size: 2.31M
+     Tag: input window allocation for operator input 1. The window shape is bf16[1,4736,128], while the full shape is bf16[40,18944,128]. The u8 shape/size shown above represents the raw byte size of this window in VMEM. This allocation has 2 buffering levels.
+     XLA label: vmap__.7 = custom-call(stack.3.mk_ref, bitcast.14.q_ref, bitcast.15.k_ref, bitcast.16.v_ref, ...(+4)), custom_call_target="tpu_custom_call", operand_layout_constraints={f32[2,20]{1,0}, bf16[40,18944,128]{2,1,0}, bf16[40,18944,128]{2,1,0}, bf16[40,18944,128]{2,1,0}, bf16[20,936,128]{2,1,0}, bf16[20,936,128]{2,1,0}, f32[40,128,18944]{2,1,0}, f32[40,8,18944]{2,1,0}}, frontend_attributes={kernel_metadata={}}
+     Allocation type: scoped
+     ==========================
+
+  4. Size: 2.31M
+     Operator: op_name="jit(_body)/shard_map/cond/branch_1_fun/vmap()/pallas_call"
+     Shape: u8[2424832]{0}
+     Unpadded size: 2.31M
+     Tag: output window allocation for operator output 1. The window shape is f32[128,4736], while the full shape is f32[128,4736]. The u8 shape/size shown above represents the raw byte size of this window in VMEM. This allocation is single buffered.
+     XLA label: vmap__.7 = custom-call(stack.3.mk_ref, bitcast.14.q_ref, bitcast.15.k_ref, bitcast.16.v_ref, ...(+4)), custom_call_target="tpu_custom_call", operand_layout_constraints={f32[2,20]{1,0}, bf16[40,18944,128]{2,1,0}, bf16[40,18944,128]{2,1,0}, bf16[40,18944,128]{2,1,0}, bf16[20,936,128]{2,1,0}, bf16[20,936,128]{2,1,0}, f32[40,128,18944]{2,1,0}, f32[40,8,18944]{2,1,0}}, frontend_attributes={kernel_metadata={}}
+     Allocation type: scoped
+     ==========================
+
+  5. Size: 2.31M
+     Operator: op_name="jit(_body)/shard_map/cond/branch_1_fun/vmap()/pallas_call"
+     Shape: u8[2424832]{0}
+     Unpadded size: 2.31M
+     Tag: output window allocation for operator output 2. The window shape is bf16[1,128,4736], while the full shape is bf16[40,128,18944]. The u8 shape/size shown above represents the raw byte size of this window in VMEM. This allocation has 2 buffering levels.
+     XLA label: vmap__.7 = custom-call(stack.3.mk_ref, bitcast.14.q_ref, bitcast.15.k_ref, bitcast.16.v_ref, ...(+4)), custom_call_target="tpu_custom_call", operand_layout_constraints={f32[2,20]{1,0}, bf16[40,18944,128]{2,1,0}, bf16[40,18944,128]{2,1,0}, bf16[40,18944,128]{2,1,0}, bf16[20,936,128]{2,1,0}, bf16[20,936,128]{2,1,0}, f32[40,128,18944]{2,1,0}, f32[40,8,18944]{2,1,0}}, frontend_attributes={kernel_metadata={}}
+     Allocation type: scoped
+     ==========================
+
+  6. Size: 1.00M
+     Operator: op_name="jit(_body)/shard_map/cond/branch_1_fun/vmap()/pallas_call"
+     Shape: u8[1048576]{0}
+     Unpadded size: 1.00M
+     Tag: input window allocation for operator input 2. The window shape is bf16[1,2048,128], while the full shape is bf16[40,18944,128]. The u8 shape/size shown above represents the raw byte size of this window in VMEM. This allocation has 2 buffering levels.
+     XLA label: vmap__.7 = custom-call(stack.3.mk_ref, bitcast.14.q_ref, bitcast.15.k_ref, bitcast.16.v_ref, ...(+4)), custom_call_target="tpu_custom_call", operand_layout_constraints={f32[2,20]{1,0}, bf16[40,18944,128]{2,1,0}, bf16[40,18944,128]{2,1,0}, bf16[40,18944,128]{2,1,0}, bf16[20,936,128]{2,1,0}, bf16[20,936,128]{2,1,0}, f32[40,128,18944]{2,1,0}, f32[40,8,18944]{2,1,0}}, frontend_attributes={kernel_metadata={}}
+     Allocation type: scoped
+     ==========================
+
+  7. Size: 1.00M
+     Operator: op_name="jit(_body)/shard_map/cond/branch_1_fun/vmap()/pallas_call"
+     Shape: u8[1048576]{0}
+     Unpadded size: 1.00M
+     Tag: input window allocation for operator input 3. The window shape is bf16[1,2048,128], while the full shape is bf16[40,18944,128]. The u8 shape/size shown above represents the raw byte size of this window in VMEM. This allocation has 2 buffering levels.
+     XLA label: vmap__.7 = custom-call(stack.3.mk_ref, bitcast.14.q_ref, bitcast.15.k_ref, bitcast.16.v_ref, ...(+4)), custom_call_target="tpu_custom_call", operand_layout_constraints={f32[2,20]{1,0}, bf16[40,18944,128]{2,1,0}, bf16[40,18944,128]{2,1,0}, bf16[40,18944,128]{2,1,0}, bf16[20,936,128]{2,1,0}, bf16[20,936,128]{2,1,0}, f32[40,128,18944]{2,1,0}, f32[40,8,18944]{2,1,0}}, frontend_attributes={kernel_metadata={}}
+     Allocation type: scoped
+     ==========================
+
+  8. Size: 468.0K
+     Operator: op_name="jit(_body)/shard_map/cond/branch_1_fun/vmap()/pallas_call"
+     Shape: u8[479232]{0}
+     Unpadded size: 468.0K
+     Tag: input window allocation for operator input 4. The window shape is bf16[1,936,128], while the full shape is bf16[20,936,128]. The u8 shape/size shown above represents the raw byte size of this window in VMEM. This allocation has 2 buffering levels.
+     XLA label: vmap__.7 = custom-call(stack.3.mk_ref, bitcast.14.q_ref, bitcast.15.k_ref, bitcast.16.v_ref, ...(+4)), custom_call_target="tpu_custom_call", operand_layout_constraints={f32[2,20]{1,0}, bf16[40,18944,128]{2,1,0}, bf16[40,18944,128]{2,1,0}, bf16[40,18944,128]{2,1,0}, bf16[20,936,128]{2,1,0}, bf16[20,936,128]{2,1,0}, f32[40,128,18944]{2,1,0}, f32[40,8,18944]{2,1,0}}, frontend_attributes={kernel_metadata={}}
+     Allocation type: scoped
+     ==========================
+
+  9. Size: 468.0K
+     Operator: op_name="jit(_body)/shard_map/cond/branch_1_fun/vmap()/pallas_call"
+     Shape: u8[479232]{0}
+     Unpadded size: 468.0K
+     Tag: input window allocation for operator input 5. The window shape is bf16[1,936,128], while the full shape is bf16[20,936,128]. The u8 shape/size shown above represents the raw byte size of this window in VMEM. This allocation has 2 buffering levels.
+     XLA label: vmap__.7 = custom-call(stack.3.mk_ref, bitcast.14.q_ref, bitcast.15.k_ref, bitcast.16.v_ref, ...(+4)), custom_call_target="tpu_custom_call", operand_layout_constraints={f32[2,20]{1,0}, bf16[40,18944,128]{2,1,0}, bf16[40,18944,128]{2,1,0}, bf16[40,18944,128]{2,1,0}, bf16[20,936,128]{2,1,0}, bf16[20,936,128]{2,1,0}, f32[40,128,18944]{2,1,0}, f32[40,8,18944]{2,1,0}}, frontend_attributes={kernel_metadata={}}
+     Allocation type: scoped
+     ==========================
+
+  10. Size: 296.0K
+     Operator: op_name="jit(_body)/shard_map/cond/branch_1_fun/vmap()/pallas_call"
+     Shape: u8[303104]{0}
+     Unpadded size: 296.0K
+     Tag: input window allocation for operator input 7. The window shape is f32[1,8,4736], while the full shape is f32[40,8,18944]. The u8 shape/size shown above represents the raw byte size of this window in VMEM. This allocation has 2 buffering levels.
+     XLA label: vmap__.7 = custom-call(stack.3.mk_ref, bitcast.14.q_ref, bitcast.15.k_ref, bitcast.16.v_ref, ...(+4)), custom_call_target="tpu_custom_call", operand_layout_constraints={f32[2,20]{1,0}, bf16[40,18944,128]{2,1,0}, bf16[40,18944,128]{2,1,0}, bf16[40,18944,128]{2,1,0}, bf16[20,936,128]{2,1,0}, bf16[20,936,128]{2,1,0}, f32[40,128,18944]{2,1,0}, f32[40,8,18944]{2,1,0}}, frontend_attributes={kernel_metadata={}}
+     Allocation type: scoped
+     ==========================
+
+  11. Size: 148.0K
+     Operator: op_name="jit(_body)/shard_map/cond/branch_1_fun/vmap()/pallas_call"
+     Shape: u8[151552]{0}
+     Unpadded size: 148.0K
+     Tag: output window allocation for operator output 0. The window shape is f32[8,4736], while the full shape is f32[8,4736]. The u8 shape/size shown above represents the raw byte size of this window in VMEM. This allocation is single buffered.
+     XLA label: vmap__.7 = custom-call(stack.3.mk_ref, bitcast.14.q_ref, bitcast.15.k_ref, bitcast.16.v_ref, ...(+4)), custom_call_target="tpu_custom_call", operand_layout_constraints={f32[2,20]{1,0}, bf16[40,18944,128]{2,1,0}, bf16[40,18944,128]{2,1,0}, bf16[40,18944,128]{2,1,0}, bf16[20,936,128]{2,1,0}, bf16[20,936,128]{2,1,0}, f32[40,128,18944]{2,1,0}, f32[40,8,18944]{2,1,0}}, frontend_attributes={kernel_metadata={}}
+     Allocation type: scoped
+     ==========================
+
+ [type.googleapis.com/tensorflow.tpu.CompilationResultProto='\x08\x08\x12\xe8HRan out of memory in memory space vmem. Used 64.95M of 63.94M vmem. Exceeded vmem capacity by 1.01M.\n\nProgram vmem requirem...[truncated]']
+--------------------
+For simplicity, JAX has removed its internal frames from the traceback of the following exception. Set JAX_TRACEBACK_FILTERING=off to include these.
+command terminated with exit code 1

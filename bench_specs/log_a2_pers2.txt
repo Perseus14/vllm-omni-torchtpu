@@ -1,0 +1,12 @@
+Successfully renamed PrivateUse1 backend to 'tpu'. Device: device(type='tpu')
+Registered Python module for 'tpu'.
+Device type: tpu, Device index: default
+Initializing TPU distributed runtime
+==============================================================================
+MK MICROBENCH: wan22_attn_v3_full_2hop  status=PASS  (LIBTPU=--xla_tpu_use_dynamic_smem_negotiation=true --xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes=67108864 --xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes=67108864 --xla_tpu_dvfs_p_state=7 --xla_tpu_overlap_compute_collective_tc=true --xla_enable_async_collective_permute=true --xla_tpu_use_enhanced_launch_barrier=true)
+==============================================================================
+  shape=default [jax]  base=46.908 ms (min 46.695) -> cand=45.908 ms (min 45.725) | speedup=1.0218x (cons 1.0172x, p=0.0156)
+    40-step proj (1600 calls): -1.600 s E2E (-39.99 ms/step, -0.9997 ms/call) | compile base=7842ms cand=52859ms
+    parity: PASS  mae=1.014e-10  max_abs=1.526e-05  rel_l2=2.888e-05  cos=1.000000000  diff=111204/775946240
+==============================================================================
+[mk_microbench] fetched result -> /usr/local/google/home/jalwaniya/.gemini/jetski/scratch/wan22_v7x8_megakernel/worktrees/mk-attn/bench_specs/res_a2_pers2.json

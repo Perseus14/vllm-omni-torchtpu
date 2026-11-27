@@ -206,23 +206,48 @@ def _ring_ulysses_attention_body(
         q_u = lax.all_to_all(qh, uly_axis, split_axis=0, concat_axis=0, tiled=True)
         k_u = lax.all_to_all(kh, uly_axis, split_axis=0, concat_axis=0, tiled=True)
         v_u = lax.all_to_all(vh, uly_axis, split_axis=0, concat_axis=0, tiled=True)
-        out_ring = ring_flash_attention_uly_split_bhsd(
-            q_u[None],
-            k_u[None],
-            v_u[None],
-            uly_size=uly_size,
-            ring_axis=ring_axis,
-            uly_axis=uly_axis,
-            scale=scale,
-            kv_seq_len=kv_seq_len,
-            qk_prescaled=qk_prescaled,
-            v_ok=precomputed_v_ok,
-            precomputed_stats=(
-                precomputed_stats[None] if precomputed_stats is not None else None
-            ),
-            fuse_final_norm=fuse_final_norm,
-            residual_fn=uly_split_residual_fn,
-        )[0]
+        from vllm_omni_torchtpu.kernels.megakernels import attn_v3 as _attn_v3
+
+        if (
+            _attn_v3.attn_v3_enabled()
+            and uly_split_residual_fn is residual_flash_attention_uly_split_bhsd
+            and lax.axis_size(ring_axis) == 2
+        ):
+            # Track A2 (MK-ATTN): persistent 2-hop ring megakernel w/ in-kernel
+            # remote K/V DMA (opt-in VLLM_OMNI_TPU_ATTN_V3=1).
+            out_ring = _attn_v3.ring_flash_attention_uly_split_v3(
+                q_u[None],
+                k_u[None],
+                v_u[None],
+                uly_size=uly_size,
+                ring_axis=ring_axis,
+                uly_axis=uly_axis,
+                scale=scale,
+                kv_seq_len=kv_seq_len,
+                qk_prescaled=qk_prescaled,
+                v_ok=precomputed_v_ok,
+                precomputed_stats=(
+                    precomputed_stats[None] if precomputed_stats is not None else None
+                ),
+            )[0]
+        else:
+            out_ring = ring_flash_attention_uly_split_bhsd(
+                q_u[None],
+                k_u[None],
+                v_u[None],
+                uly_size=uly_size,
+                ring_axis=ring_axis,
+                uly_axis=uly_axis,
+                scale=scale,
+                kv_seq_len=kv_seq_len,
+                qk_prescaled=qk_prescaled,
+                v_ok=precomputed_v_ok,
+                precomputed_stats=(
+                    precomputed_stats[None] if precomputed_stats is not None else None
+                ),
+                fuse_final_norm=fuse_final_norm,
+                residual_fn=uly_split_residual_fn,
+            )[0]
         out_u = lax.all_to_all(
             out_ring.reshape(uly_size, heads // uly_size, head_dim, s_local),
             uly_axis,
@@ -342,6 +367,7 @@ def _ring_ulysses_attention_op(
         f"_{heads}_{head_dim}_{'hm' if qk_head_major else 'sm'}"
         f"_{'ps' if qk_prescaled else 'ns'}_{kv_seq_len or 0}"
         f"{v_tag}{sa_tag}{fn_tag}{st_tag}"
+        f"{'_v3' if os.environ.get('VLLM_OMNI_TPU_ATTN_V3', '0') == '1' else ''}"
     )
 
     if has_precomputed_stats:

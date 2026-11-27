@@ -1,0 +1,88 @@
+{
+  "name": "wan22_attn_v3_full_2hop",
+  "spec": "/workspace/wan22opt/mk_mb/20261127T203425Z-2396810/spec_a2_2hop.py",
+  "status": "pass",
+  "libtpu_init_args": "--xla_tpu_use_dynamic_smem_negotiation=true --xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes=67108864 --xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes=67108864 --xla_tpu_dvfs_p_state=7 --xla_tpu_overlap_compute_collective_tc=true --xla_enable_async_collective_permute=true --xla_tpu_use_enhanced_launch_barrier=true",
+  "results": [
+    {
+      "shape": null,
+      "backend": "jax",
+      "status": "pass",
+      "numerics_ok": true,
+      "parity_gate_mode": "direct_base_vs_cand",
+      "parity": {
+        "passed": true,
+        "reason": "ok",
+        "mae": 1.7651989857380282e-10,
+        "max_abs_err": 3.0517578125e-05,
+        "rel_l2": 2.843966027747976e-05,
+        "cosine": 0.9999999995955929,
+        "diff_elems": 63512,
+        "total_elems": 775946240,
+        "thresholds": {
+          "max_mae": 0.0005,
+          "max_abs_err": 0.005,
+          "min_cosine": 0.99999
+        },
+        "leaves": [
+          {
+            "shape_match": true,
+            "shape": [
+              2,
+              2,
+              2,
+              18944,
+              5120
+            ],
+            "nan_count": 0,
+            "inf_count": 0,
+            "max_abs_err": 3.0517578125e-05,
+            "mae": 1.7651989857380282e-10,
+            "rel_l2": 2.843966027747976e-05,
+            "cosine": 0.9999999995955929,
+            "diff_elems": 63512,
+            "total_elems": 775946240,
+            "exact_match_frac": 0.9999181489686708,
+            "name": "out",
+            "passed": true
+          }
+        ]
+      },
+      "fp32_parity": null,
+      "timing": {
+        "pairs": 4,
+        "inner_steps": 1,
+        "base_compile_ms": 7878.91,
+        "cand_compile_ms": 53699.66,
+        "base_med_ms": 47.105233010370284,
+        "cand_med_ms": 45.815770979970694,
+        "base_min_ms": 46.597321052104235,
+        "cand_min_ms": 45.57805589865893,
+        "base_p10_ms": 46.729815436992794,
+        "cand_p90_ms": 45.84044421790168,
+        "base_cv_pct": 5.470947454460946,
+        "cand_cv_pct": 0.27284120500280973,
+        "speedup": 1.0281445013980732,
+        "conservative_speedup": 1.0194014528930722,
+        "delta_ms_per_call": -1.2894620303995907,
+        "num_blocks": 1600,
+        "projected_delta_ms_per_step": -51.57848121598363,
+        "projected_delta_s_40steps": -2.063139248639345,
+        "abba_pvalue": 0.0625,
+        "base_all_ms": [
+          47.1715,
+          52.0667,
+          47.039,
+          46.5973
+        ],
+        "cand_all_ms": [
+          45.8428,
+          45.5781,
+          45.835,
+          45.7965
+        ]
+      }
+    }
+  ],
+  "diagnostics": null
+}
