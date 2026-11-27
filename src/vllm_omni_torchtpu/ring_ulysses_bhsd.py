@@ -55,17 +55,22 @@ from torch_tpu._internal import pallas
 from vllm_torchtpu.logger import init_logger
 
 from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
+    can_use_uly_split_residual,
     residual_flash_attention_bhsd,
+    residual_flash_attention_uly_split_bhsd,
 )
 from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
     RING_V_MAX_BOUND,
+    ring_fixed_m_enabled,
     ring_flash_attention_bhsd,
+    ring_flash_attention_uly_split_bhsd,
 )
 
 logger = init_logger(__name__)
 
 RING_ULYSSES_BHSD_ENV = "VLLM_OMNI_TPU_RING_ULYSSES_BHSD"
 RING_OUTPUT_SLICE_A2A_ENV = "VLLM_OMNI_TPU_RING_OUTPUT_SLICE_A2A"
+RING_ULYSSES_NATIVE_SPLIT_ENV = "VLLM_OMNI_TPU_RING_ULYSSES_NATIVE_SPLIT"
 _PATCHED = "_tpu_ring_ulysses_bhsd_patched"
 
 
@@ -80,6 +85,15 @@ def ring_ulysses_bhsd_enabled() -> bool:
 
 def ring_output_slice_a2a_enabled() -> bool:
     return os.environ.get(RING_OUTPUT_SLICE_A2A_ENV, "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def ring_ulysses_native_split_enabled() -> bool:
+    return os.environ.get(RING_ULYSSES_NATIVE_SPLIT_ENV, "0").strip().lower() in (
         "1",
         "true",
         "yes",
@@ -104,8 +118,12 @@ def _ring_ulysses_attention_body(
     use_fixed_m: bool | None = None,
     output_slice_a2a: bool | None = None,
     precomputed_stats: jax.Array | None = None,
+    native_uly_split: bool | None = None,
     residual_fn: Callable[..., tuple[jax.Array, jax.Array, jax.Array]] = (
         residual_flash_attention_bhsd
+    ),
+    uly_split_residual_fn: Callable[..., tuple[jax.Array, jax.Array, jax.Array]] = (
+        residual_flash_attention_uly_split_bhsd
     ),
 ) -> jax.Array:
     """One device's fused Ulysses + Ring self-attention inside ``shard_map``.
@@ -161,6 +179,50 @@ def _ring_ulysses_attention_body(
         v_max_local = jnp.max(jnp.abs(v_for_check)).astype(jnp.float32)
         v_max_global = lax.pmax(v_max_local, axis_name=(ring_axis, uly_axis))
         precomputed_v_ok = v_max_global <= RING_V_MAX_BOUND
+
+    eff_fixed_m = ring_fixed_m_enabled() if use_fixed_m is None else bool(use_fixed_m)
+    eff_native_split = (
+        ring_ulysses_native_split_enabled()
+        if native_uly_split is None
+        else bool(native_uly_split)
+    )
+    use_native_split = (
+        eff_native_split
+        and eff_fixed_m
+        and uly_size > 1
+        and (
+            uly_split_residual_fn is not residual_flash_attention_uly_split_bhsd
+            or can_use_uly_split_residual(s_local, kv_seq_len, uly_size, head_dim)
+        )
+    )
+
+    if use_native_split:
+        # Exchange along major axis 0 without transposing (U, H/U, S_local, D) ->
+        # (H/U, U, S_local, D), eliminating SC.5/4/3 on Q/K/V and emitting
+        # (U*H/U, D, S_local) directly for reverse all_to_all (zero stack/pad).
+        q_u = lax.all_to_all(qh, uly_axis, split_axis=0, concat_axis=0, tiled=True)
+        k_u = lax.all_to_all(kh, uly_axis, split_axis=0, concat_axis=0, tiled=True)
+        v_u = lax.all_to_all(vh, uly_axis, split_axis=0, concat_axis=0, tiled=True)
+        out_ring = ring_flash_attention_uly_split_bhsd(
+            q_u[None],
+            k_u[None],
+            v_u[None],
+            uly_size=uly_size,
+            ring_axis=ring_axis,
+            scale=scale,
+            kv_seq_len=kv_seq_len,
+            qk_prescaled=qk_prescaled,
+            v_ok=precomputed_v_ok,
+            residual_fn=uly_split_residual_fn,
+        )[0]
+        out_u = lax.all_to_all(
+            out_ring.reshape(uly_size, heads // uly_size, head_dim, s_local),
+            uly_axis,
+            split_axis=0,
+            concat_axis=0,
+            tiled=True,
+        )
+        return out_u.transpose(3, 0, 1, 2).reshape(s_local, inner)
 
     if uly_size > 1:
 
@@ -231,9 +293,16 @@ def _ring_ulysses_attention_op(
     v_head_major: bool = False,
     output_slice_a2a: bool = False,
     has_precomputed_stats: bool = False,
+    native_uly_split: bool = False,
 ) -> Any:
     """Builds the fused 2D (outer, ring, uly) Ulysses + Ring torch custom op."""
-    if output_slice_a2a:
+    if native_uly_split:
+        logger.info(
+            "Enabled %s for wan_ring_ulysses_bhsd (uly=%d).",
+            RING_ULYSSES_NATIVE_SPLIT_ENV,
+            uly_size,
+        )
+    elif output_slice_a2a:
         logger.info(
             "Enabled %s for wan_ring_ulysses_bhsd (uly=%d).",
             RING_OUTPUT_SLICE_A2A_ENV,
@@ -248,7 +317,7 @@ def _ring_ulysses_attention_op(
     spec_v = spec_qk if v_head_major else spec_2d
 
     v_tag = "_vhm" if v_head_major else ""
-    sa_tag = "_sa" if output_slice_a2a else ""
+    sa_tag = "_us" if native_uly_split else ("_sa" if output_slice_a2a else "")
     st_tag = "_st" if has_precomputed_stats else ""
     op_name = (
         f"pallas::wan_ring_ulysses_bhsd_{outer_size}_{ring_size}_{uly_size}"
@@ -337,6 +406,7 @@ def _ring_ulysses_attention_op(
             qk_prescaled=qk_prescaled,
             kv_seq_len=kv_seq_len,
             output_slice_a2a=output_slice_a2a,
+            native_uly_split=native_uly_split,
         )
         return out[None, None, None]
 
@@ -572,6 +642,12 @@ def ring_ulysses_flash_attention(
     kv_seq_len = _ring_padded_kv_seq_len(
         s_local, ring_size=ring_size, uly_size=uly_size
     )
+    native_uly_split = (
+        ring_ulysses_native_split_enabled()
+        and ring_fixed_m_enabled()
+        and uly_size > 1
+        and can_use_uly_split_residual(s_local, kv_seq_len, uly_size, head_dim)
+    )
     output_slice_a2a = (
         ring_output_slice_a2a_enabled() and uly_size > 1 and s_local % 128 == 0
     )
@@ -587,6 +663,7 @@ def ring_ulysses_flash_attention(
         v_head_major=v_head_major,
         output_slice_a2a=output_slice_a2a,
         has_precomputed_stats=precomputed_stats is not None,
+        native_uly_split=native_uly_split,
     )
     qk_shape = (
         (1, 1, 1, heads, s_local, head_dim)

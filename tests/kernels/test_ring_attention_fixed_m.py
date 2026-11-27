@@ -29,13 +29,18 @@ from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
     FIXED_M_RECENTER,
     LOG2_E,
     LSE_EPS,
+    BlockSizes,
+    _splash_attention_uly_split_forward,
+    partial_to_lse,
 )
 from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
     RING_FIXED_M_ENV,
     ring_fixed_m_operands,
     ring_fixed_m_operands_from_stats,
+    ring_fixed_m_operands_uly_split,
     ring_flash_attention_bhsd,
     ring_flash_attention_bshd,
+    ring_flash_attention_uly_split_bhsd,
 )
 
 
@@ -868,3 +873,333 @@ def test_ring_fixed_m_operands_from_stats_large_v_fails_closed() -> None:
     assert np.all(~ok_np[:, 1])
     assert np.all(mk_np[:, 1, 1, 1] == 0.0)
     assert np.all(mk_np[:, 1, 1, [0, 2, 3]] == 1.0)
+
+
+def _cpu_uly_split_residual_fn(
+    query: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    *,
+    uly_size: int,
+    mk: jax.Array,
+    scale: float | None = None,
+    kv_seq_len: int | None = None,
+    uniform_fixed_m: bool = True,
+    qk_prescaled: bool | None = None,
+    **_unused: object,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Exact CPU model of residual_flash_attention_uly_split_bhsd."""
+    b, uh_q, s_local, d_qk = query.shape
+    _, uh_kv, _, d_v = value.shape
+    h_q = uh_q // uly_size
+    h_kv = uh_kv // uly_size
+    q_bhsd = query.reshape(b, uly_size, h_q, s_local, d_qk).transpose(0, 2, 1, 3, 4)
+    q_bhsd = q_bhsd.reshape(b, h_q, uly_size * s_local, d_qk)
+    k_bhsd = key.reshape(b, uly_size, h_kv, s_local, d_qk).transpose(0, 2, 1, 3, 4)
+    k_bhsd = k_bhsd.reshape(b, h_kv, uly_size * s_local, d_qk)
+    v_bhsd = value.reshape(b, uly_size, h_kv, s_local, d_v).transpose(0, 2, 1, 3, 4)
+    v_bhsd = v_bhsd.reshape(b, h_kv, uly_size * s_local, d_v)
+    o_un, m_un, l_un = _cpu_residual_fn(
+        q_bhsd,
+        k_bhsd,
+        v_bhsd,
+        scale=scale,
+        kv_seq_len=kv_seq_len,
+        use_fixed_m=True,
+        uniform_fixed_m=uniform_fixed_m,
+        mk=mk,
+        qk_prescaled=qk_prescaled,
+    )
+    # (B, H_q, U * S_local, D|1) -> (B, U * H_q, D|1, S_local)
+    o_out = (
+        o_un.reshape(b, h_q, uly_size, s_local, d_v)
+        .transpose(0, 2, 1, 4, 3)
+        .reshape(b, uh_q, d_v, s_local)
+    )
+    m_out = (
+        m_un.reshape(b, h_q, uly_size, s_local, 1)
+        .transpose(0, 2, 1, 4, 3)
+        .reshape(b, uh_q, 1, s_local)
+    )
+    l_out = (
+        l_un.reshape(b, h_q, uly_size, s_local, 1)
+        .transpose(0, 2, 1, 4, 3)
+        .reshape(b, uh_q, 1, s_local)
+    )
+    return o_out, m_out, l_out
+
+
+@pytest.mark.parametrize("one_pass", [False, True])
+@pytest.mark.parametrize("padded", [False, True])
+@pytest.mark.parametrize("num_kv_heads", [4, 2])
+def test_ring_fixed_m_operands_uly_split_exact_parity(
+    one_pass: bool, padded: bool, num_kv_heads: int
+) -> None:
+    """Native uly-split fixed-m stats match BHSD fixed-m stats (incl. NaN pads)."""
+    seed = 700 + int(one_pass) * 10 + int(padded) * 3 + num_kv_heads
+    rng = np.random.default_rng(seed)
+    ring_size, uly_size = 2, 2
+    b, h_q, s_local, d = 1, 4, 16, 32
+    s_per_ring = uly_size * s_local  # 32
+    kv_seq_len = 24 if padded else None
+    scale = 1.0 / math.sqrt(d)
+    score_scale = scale * LOG2_E
+
+    q = rng.normal(0.0, 0.7, (b, h_q, ring_size, s_per_ring, d)).astype(np.float32)
+    k = rng.normal(0.0, 0.7, (b, num_kv_heads, ring_size, s_per_ring, d)).astype(
+        np.float32
+    )
+    v = rng.normal(0.0, 0.5, (b, num_kv_heads, ring_size, s_per_ring, d)).astype(
+        np.float32
+    )
+    if padded:
+        assert kv_seq_len is not None
+        q[:, :, :, kv_seq_len:, :] = np.nan
+        k[:, :, :, kv_seq_len:, :] = np.nan
+        v[:, :, :, kv_seq_len:, :] = np.nan
+
+    q_bhsd = q.reshape(b, h_q, ring_size * s_per_ring, d)
+    k_bhsd = k.reshape(b, num_kv_heads, ring_size * s_per_ring, d)
+    v_bhsd = v.reshape(b, num_kv_heads, ring_size * s_per_ring, d)
+
+    def _to_uly_split(x: np.ndarray, h: int) -> np.ndarray:
+        return (
+            x.reshape(b, h, ring_size, uly_size, s_local, d)
+            .transpose(0, 3, 1, 2, 4, 5)
+            .reshape(b, uly_size * h, ring_size * s_local, d)
+        )
+
+    q_us = _to_uly_split(q, h_q)
+    k_us = _to_uly_split(k, num_kv_heads)
+    v_us = _to_uly_split(v, num_kv_heads)
+
+    mesh = _make_mesh(ring_size)
+    spec = PartitionSpec(None, None, "ring", None)
+
+    @functools.partial(
+        jax.shard_map,
+        mesh=mesh,
+        in_specs=(spec, spec, spec, spec, spec, spec),
+        out_specs=(
+            PartitionSpec("ring", None),
+            PartitionSpec("ring"),
+            PartitionSpec("ring", None),
+            PartitionSpec("ring"),
+        ),
+        check_vma=False,
+    )
+    def _compare(qb, kb, vb, qu, ku, vu):
+        mk_b, ok_b = ring_fixed_m_operands(
+            qb,
+            kb,
+            vb,
+            score_scale=score_scale,
+            ring_axis="ring",
+            kv_seq_len=kv_seq_len,
+            one_pass=one_pass,
+        )
+        mk_u, ok_u = ring_fixed_m_operands_uly_split(
+            qu,
+            ku,
+            vu,
+            uly_size=uly_size,
+            score_scale=score_scale,
+            ring_axis="ring",
+            kv_seq_len=kv_seq_len,
+            one_pass=one_pass,
+        )
+        return mk_b[None], ok_b[None], mk_u[None], ok_u[None]
+
+    mk_b, ok_b, mk_u, ok_u = jax.jit(_compare)(
+        jnp.asarray(q_bhsd),
+        jnp.asarray(k_bhsd),
+        jnp.asarray(v_bhsd),
+        jnp.asarray(q_us),
+        jnp.asarray(k_us),
+        jnp.asarray(v_us),
+    )
+    assert np.all(np.isfinite(np.asarray(mk_u)))
+    assert np.array_equal(np.asarray(ok_u), np.asarray(ok_b))
+    np.testing.assert_allclose(np.asarray(mk_u), np.asarray(mk_b), rtol=0.0, atol=0.0)
+
+
+@pytest.mark.parametrize("uniform_fixed_m", [True, False])
+@pytest.mark.parametrize("tail_mode", ["none", "aligned", "unaligned"])
+def test_splash_attention_uly_split_forward_pallas_interpret(
+    uniform_fixed_m: bool, tail_mode: str
+) -> None:
+    """Pallas interpret=True verifies 5D native uly-split kernel (fixed & hybrid)."""
+    mode_off = {"none": 0, "aligned": 1, "unaligned": 2}[tail_mode]
+    rng = np.random.default_rng(901 + int(uniform_fixed_m) * 17 + mode_off)
+    uly_size, num_q_heads, num_kv_heads, head_dim = 2, 2, 2, 16
+    bq, bkv, bkv_compute = 8, 16, 8
+    if tail_mode == "none":
+        s_local, full_tiles, tail_lens = 32, 2, (0, 0)
+    elif tail_mode == "aligned":
+        s_local, full_tiles, tail_lens = 40, 2, (8, 8)
+    else:
+        # u=0 has 8 tail rows, u=1 has 4 valid + 4 NaN pad rows -> tot_tail=12.
+        s_local, full_tiles, tail_lens = 40, 2, (8, 4)
+    s_main = full_tiles * bkv
+    kv_valid = uly_size * s_main + sum(tail_lens)
+    scale = 1.0 / math.sqrt(head_dim)
+    score_scale = scale * LOG2_E
+
+    q_u = rng.normal(0.0, 0.5, (uly_size, num_q_heads, s_local, head_dim)).astype(
+        np.float32
+    )
+    k_u = rng.normal(0.0, 0.5, (uly_size, num_kv_heads, s_local, head_dim)).astype(
+        np.float32
+    )
+    v_u = rng.normal(0.0, 0.5, (uly_size, num_kv_heads, s_local, head_dim)).astype(
+        np.float32
+    )
+    if not uniform_fixed_m:
+        # Head 1 is an extreme outlier handled by online softmax; head 0 stays fixed-m.
+        q_u[:, 1] *= 15.0
+        k_u[:, 1] *= 10.0
+
+    # Quantize to BF16 before reference so reference matches kernel inputs.
+    q_bf = np.asarray(jnp.asarray(q_u, dtype=jnp.bfloat16), dtype=np.float32)
+    k_bf = np.asarray(jnp.asarray(k_u, dtype=jnp.bfloat16), dtype=np.float32)
+    v_bf = np.asarray(jnp.asarray(v_u, dtype=jnp.bfloat16), dtype=np.float32)
+
+    q_ref_in = q_bf.transpose(1, 0, 2, 3).reshape(
+        1, num_q_heads, uly_size * s_local, head_dim
+    )
+    # Build exact reference over ONLY valid KV tokens (excluding padded tail).
+    k_valid_parts = [k_bf[u, :, : s_main + tl, :] for u, tl in enumerate(tail_lens)]
+    v_valid_parts = [v_bf[u, :, : s_main + tl, :] for u, tl in enumerate(tail_lens)]
+    k_ref_valid = np.concatenate(k_valid_parts, axis=1)[None]
+    v_ref_valid = np.concatenate(v_valid_parts, axis=1)[None]
+    assert k_ref_valid.shape[2] == kv_valid
+    ref_bhsd = _reference_attention_bhsd(
+        q_ref_in, k_ref_valid, v_ref_valid, scale=scale
+    )
+
+    # Poison padded tail rows with NaN to verify main & tail DMA exclude them.
+    q_in = q_bf.copy()
+    k_in = k_bf.copy()
+    v_in = v_bf.copy()
+    for u, tl in enumerate(tail_lens):
+        if s_main + tl < s_local:
+            k_in[u, :, s_main + tl :, :] = np.nan
+            v_in[u, :, s_main + tl :, :] = np.nan
+
+    q_3d = jnp.asarray(
+        q_in.reshape(uly_size * num_q_heads, s_local, head_dim), dtype=jnp.bfloat16
+    )
+    k_3d = jnp.asarray(
+        k_in.reshape(uly_size * num_kv_heads, s_local, head_dim), dtype=jnp.bfloat16
+    )
+    v_3d = jnp.asarray(
+        v_in.reshape(uly_size * num_kv_heads, s_local, head_dim), dtype=jnp.bfloat16
+    )
+
+    if uniform_fixed_m:
+        mk = jnp.array([[20.0, 20.0], [1.0, 1.0]], dtype=jnp.float32)
+    else:
+        mk = jnp.array([[20.0, 500.0], [1.0, 0.0]], dtype=jnp.float32)
+
+    o_raw, m_raw, l_raw = _splash_attention_uly_split_forward(
+        q_3d,
+        k_3d,
+        v_3d,
+        mk,
+        BlockSizes(bq, bkv, bkv_compute),
+        uly_size=uly_size,
+        full_tiles=full_tiles,
+        tail_lens=tail_lens,
+        score_scale=score_scale,
+        uniform_fixed_m=uniform_fixed_m,
+        disable_bounds_checks=False,
+        skip_device_barrier=False,
+        interpret=True,
+    )
+    o_norm, _ = partial_to_lse(o_raw, m_raw[:, 0:1, :], l_raw[:, 0:1, :])
+    got_bhsd = (
+        np.asarray(o_norm, dtype=np.float32)
+        .reshape(uly_size, num_q_heads, head_dim, s_local)
+        .transpose(1, 0, 3, 2)
+        .reshape(1, num_q_heads, uly_size * s_local, head_dim)
+    )
+    assert np.all(np.isfinite(got_bhsd))
+    np.testing.assert_allclose(got_bhsd, ref_bhsd, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("ring_size", [1, 2])
+@pytest.mark.parametrize("mode", ["clean", "outlier", "large_v"])
+def test_ring_flash_attention_uly_split_bhsd_exact_parity(
+    ring_size: int, mode: str
+) -> None:
+    """ring_flash_attention_uly_split_bhsd matches float64 ref across all paths."""
+    rng = np.random.default_rng(
+        1100 + ring_size * 10 + {"clean": 0, "outlier": 1, "large_v": 2}[mode]
+    )
+    uly_size = 2
+    b, h, s_local, d = 1, 4, 16, 32
+    s_per_ring = uly_size * s_local  # 32
+    shard_real = 24
+    scale = 1.0 / math.sqrt(d)
+
+    q_real = rng.normal(0.0, 0.5, (b, h, ring_size * shard_real, d)).astype(np.float32)
+    k_real = rng.normal(0.0, 0.5, (b, h, ring_size * shard_real, d)).astype(np.float32)
+    v_real = rng.normal(0.0, 0.5, (b, h, ring_size * shard_real, d)).astype(np.float32)
+    if mode == "outlier":
+        q_real[:, 2, -shard_real:, :] *= 35.0
+        k_real[:, 2, -shard_real:, :] *= 20.0
+    elif mode == "large_v":
+        v_real[0, 0, shard_real - 1, 0] = 350.0
+    ref = _reference_attention_bhsd(q_real, k_real, v_real, scale=scale)
+
+    def _pad_and_split(x: np.ndarray) -> np.ndarray:
+        shards = np.split(x, ring_size, axis=2)
+        pad_blk = np.full((b, h, s_per_ring - shard_real, d), np.nan, dtype=np.float32)
+        padded = np.stack(
+            [np.concatenate([s, pad_blk], axis=2) for s in shards], axis=2
+        )  # (B, H, R, U*S_local, D)
+        return (
+            padded.reshape(b, h, ring_size, uly_size, s_local, d)
+            .transpose(0, 3, 1, 2, 4, 5)
+            .reshape(b, uly_size * h, ring_size * s_local, d)
+        )
+
+    q_us = _pad_and_split(q_real)
+    k_us = _pad_and_split(k_real)
+    v_us = _pad_and_split(v_real)
+    mesh = _make_mesh(ring_size)
+    spec = PartitionSpec(None, None, "ring", None)
+
+    @functools.partial(
+        jax.shard_map,
+        mesh=mesh,
+        in_specs=(spec, spec, spec),
+        out_specs=PartitionSpec(None, None, None, "ring"),
+        check_vma=False,
+    )
+    def _fn(qs, ks, vs):
+        return ring_flash_attention_uly_split_bhsd(
+            qs,
+            ks,
+            vs,
+            uly_size=uly_size,
+            ring_axis="ring",
+            scale=scale,
+            kv_seq_len=shard_real,
+            residual_fn=_cpu_uly_split_residual_fn,
+        )
+
+    got_raw = np.asarray(
+        jax.jit(_fn)(jnp.asarray(q_us), jnp.asarray(k_us), jnp.asarray(v_us)),
+        dtype=np.float32,
+    )
+    # (B, U*H, D, R*S_local) -> (B, H, R, U*S_local, D) -> slice :shard_real
+    got_full = (
+        got_raw.reshape(b, uly_size, h, d, ring_size, s_local)
+        .transpose(0, 2, 4, 1, 5, 3)
+        .reshape(b, h, ring_size, s_per_ring, d)
+    )
+    got_real = got_full[:, :, :, :shard_real, :].reshape(
+        b, h, ring_size * shard_real, d
+    )
+    np.testing.assert_allclose(got_real, ref, rtol=1e-4, atol=1e-4)

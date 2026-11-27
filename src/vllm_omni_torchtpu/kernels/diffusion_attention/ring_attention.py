@@ -53,6 +53,7 @@ from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
     merge_partials,
     partial_to_lse,
     residual_flash_attention_bhsd,
+    residual_flash_attention_uly_split_bhsd,
 )
 from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
     ring_flash_attention_bhsd as _online_ring_flash_attention_bhsd,
@@ -60,6 +61,10 @@ from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
 
 RING_FIXED_M_ENV = "VLLM_OMNI_TPU_RING_FIXED_M"
 RING_FIXED_M_1PASS_ENV = "VLLM_OMNI_TPU_RING_FIXED_M_1PASS"
+
+
+def ring_fixed_m_enabled() -> bool:
+    return _env_flag(RING_FIXED_M_ENV)
 
 
 def _seq_slices(x: jax.Array, split_u: int) -> tuple[jax.Array, ...]:
@@ -643,6 +648,247 @@ def ring_flash_attention_bhsd(
 
     out_parts = lax.cond(all_fixed_global, _accumulate_scan, _lse_scan, None)
     return out_parts[0] if output_uly_split <= 1 else jnp.stack(out_parts, axis=0)
+
+
+def ring_fixed_m_operands_uly_split(
+    query: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    *,
+    uly_size: int,
+    score_scale: float,
+    ring_axis: str,
+    gate: float = FIXED_M_SAFE_BOUND,
+    v_max_bound: float = RING_V_MAX_BOUND,
+    v_ok: jax.Array | None = None,
+    kv_seq_len: int | None = None,
+    one_pass: bool | None = None,
+) -> tuple[jax.Array, jax.Array]:
+    """Ring-global fixed-m metadata directly over ``(B, U * H_u, S_local, D)``."""
+    eff_one_pass = (
+        _env_flag(RING_FIXED_M_1PASS_ENV) if one_pass is None else bool(one_pass)
+    )
+    b, uh_q, s_local, d_qk = query.shape
+    _, uh_kv, _, d_v = value.shape
+    h_q = uh_q // uly_size
+    h_kv = uh_kv // uly_size
+    s_total = uly_size * s_local
+    eff_kv = s_total if kv_seq_len is None else kv_seq_len
+
+    q5 = query.reshape(b, uly_size, h_q, s_local, d_qk)
+    k5 = key.reshape(b, uly_size, h_kv, s_local, d_qk)
+    v5 = value.reshape(b, uly_size, h_kv, s_local, d_v)
+
+    valid_mask: jax.Array | None = None
+    if eff_kv < s_total:
+        if eff_kv <= 0:
+            raise ValueError(f"kv_seq_len must be positive, got {eff_kv}")
+        pos = (
+            jnp.arange(uly_size, dtype=jnp.int32)[:, None] * s_local
+            + jnp.arange(s_local, dtype=jnp.int32)[None, :]
+        )
+        valid_mask = (pos < eff_kv)[None, :, None, :]  # (1, U, 1, S_local)
+
+    q_sq = (q5.astype(jnp.float32) ** 2).sum(axis=-1)
+    if valid_mask is not None:
+        q_sq = jnp.where(valid_mask, q_sq, 0.0)
+    qn_max = jnp.sqrt(q_sq.max(axis=(0, 1, 3)))
+    if score_scale != 1.0:
+        qn_max = qn_max * abs(score_scale)
+
+    k32 = k5.astype(jnp.float32)
+    if valid_mask is not None:
+        k_masked = jnp.where(valid_mask[..., None], k32, 0.0)
+        k_mean_local = k_masked.sum(axis=(1, 3), keepdims=True) / float(eff_kv)
+    else:
+        k_masked = k32
+        k_mean_local = k32.mean(axis=(1, 3), keepdims=True)
+    k_mean_global = lax.pmean(k_mean_local, axis_name=ring_axis)
+    kn_mean_norm = jnp.sqrt((k_mean_global**2).sum(axis=-1)).max(axis=(0, 1, 3))
+
+    if eff_one_pass:
+        k_sq = (k_masked * k_masked).sum(axis=-1)
+        kn_max = jnp.sqrt(lax.pmax(k_sq.max(axis=(0, 1, 3)), axis_name=ring_axis))
+        rep = qn_max.shape[0] // kn_max.shape[0]
+        if rep > 1:
+            kn_max = jnp.repeat(kn_max, rep)
+            kn_mean_norm = jnp.repeat(kn_mean_norm, rep)
+        m_bound = qn_max * kn_max
+        gate_bound = qn_max * (kn_max + kn_mean_norm)
+    else:
+        k_cent = k32 - k_mean_global
+        if valid_mask is not None:
+            k_cent = jnp.where(valid_mask[..., None], k_cent, 0.0)
+        k_cent_sq = (k_cent * k_cent).sum(axis=-1)
+        kn_cent_max = jnp.sqrt(
+            lax.pmax(k_cent_sq.max(axis=(0, 1, 3)), axis_name=ring_axis)
+        )
+        rep = qn_max.shape[0] // kn_cent_max.shape[0]
+        if rep > 1:
+            kn_cent_max = jnp.repeat(kn_cent_max, rep)
+            kn_mean_norm = jnp.repeat(kn_mean_norm, rep)
+        m_bound = qn_max * (kn_cent_max + kn_mean_norm)
+        gate_bound = qn_max * (kn_cent_max + 2.0 * kn_mean_norm)
+
+    if v_ok is None:
+        v_abs = jnp.abs(v5)
+        if valid_mask is not None:
+            v_abs = jnp.where(
+                valid_mask[..., None], v_abs, jnp.asarray(0, dtype=v_abs.dtype)
+            )
+        v_max_local = jnp.max(v_abs).astype(jnp.float32)
+        v_max_global = lax.pmax(v_max_local, axis_name=ring_axis)
+        v_ok = v_max_global <= v_max_bound
+
+    head_ok = (gate_bound <= gate) & v_ok
+    mk_arr = jnp.stack([jnp.ceil(m_bound), head_ok.astype(jnp.float32)])
+    all_fixed_local = jnp.all(head_ok).astype(jnp.int32)
+    all_fixed_global = lax.pmin(all_fixed_local, axis_name=ring_axis) > 0
+    return mk_arr, all_fixed_global
+
+
+def ring_flash_attention_uly_split_bhsd(
+    q: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+    *,
+    uly_size: int,
+    ring_axis: str = "ring",
+    scale: float | None = None,
+    kv_seq_len: int | None = None,
+    qk_prescaled: bool | None = None,
+    disable_bounds_checks: bool | None = None,
+    skip_device_barrier: bool | None = None,
+    zero_q_pad: bool | None = None,
+    block_q_override: int | None = None,
+    gate: float = FIXED_M_SAFE_BOUND,
+    v_max_bound: float = RING_V_MAX_BOUND,
+    v_ok: jax.Array | None = None,
+    interpret: bool = False,
+    residual_fn: Callable[..., tuple[jax.Array, jax.Array, jax.Array]] = (
+        residual_flash_attention_uly_split_bhsd
+    ),
+) -> jax.Array:
+    """Ring attention directly over native Ulysses-split ``(B, U*H_u, S_local, D)``.
+
+    Returns ``(B, U * H_u, D, S_local)`` in ``q.dtype`` (``S_local`` minor) so
+    the caller can run ``lax.all_to_all(..., split_axis=0, concat_axis=0)`` with
+    zero SparseCore layout transposes and zero output slicing/stacking.
+    """
+    ring_size = lax.axis_size(ring_axis)
+    head_dim = q.shape[-1]
+    use_prescale = (
+        _env_flag(ATTN_PRESCALE_ENV) if qk_prescaled is None else bool(qk_prescaled)
+    )
+    if use_prescale:
+        score_scale = 1.0
+    else:
+        scale_factor = 1.0 / math.sqrt(head_dim) if scale is None else scale
+        score_scale = scale_factor * LOG2_E
+
+    mk_arr, all_fixed_global = ring_fixed_m_operands_uly_split(
+        q,
+        k,
+        v,
+        uly_size=uly_size,
+        score_scale=score_scale,
+        ring_axis=ring_axis,
+        gate=gate,
+        v_max_bound=v_max_bound,
+        v_ok=v_ok,
+        kv_seq_len=kv_seq_len,
+    )
+
+    def _call_residual(
+        q_in: jax.Array,
+        k_in: jax.Array,
+        v_in: jax.Array,
+        *,
+        uniform: bool,
+        mk_in: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        return residual_fn(
+            q_in,
+            k_in,
+            v_in,
+            uly_size=uly_size,
+            mk=mk_in,
+            scale=scale,
+            kv_seq_len=kv_seq_len,
+            uniform_fixed_m=uniform,
+            qk_prescaled=use_prescale,
+            disable_bounds_checks=disable_bounds_checks,
+            skip_device_barrier=skip_device_barrier,
+            zero_q_pad=zero_q_pad,
+            block_q_override=block_q_override,
+            interpret=interpret,
+        )
+
+    if ring_size == 1:
+
+        def _single_uniform(_: None) -> jax.Array:
+            mk_u = jnp.stack([mk_arr[0], jnp.ones_like(mk_arr[0])])
+            o_un, _, l_un = _call_residual(q, k, v, uniform=True, mk_in=mk_u)
+            l_safe = jnp.maximum(l_un, LSE_EPS)
+            return jnp.where(l_un > 0.0, o_un / l_safe, 0.0).astype(q.dtype)
+
+        def _single_hybrid(_: None) -> jax.Array:
+            o_un, m_un, l_un = _call_residual(q, k, v, uniform=False, mk_in=mk_arr)
+            o_norm, _ = partial_to_lse(o_un, m_un, l_un)
+            return o_norm.astype(q.dtype)
+
+        return lax.cond(all_fixed_global, _single_uniform, _single_hybrid, None)
+
+    perm = [(i, (i + 1) % ring_size) for i in range(ring_size)]
+
+    def _accumulate_scan(_: None) -> jax.Array:
+        mk_uniform = jnp.stack([mk_arr[0], jnp.ones_like(mk_arr[0])])
+        k_cur, v_cur = k, v
+        o_sum: jax.Array | None = None
+        l_sum: jax.Array | None = None
+        for hop in range(ring_size):
+            is_last = hop == ring_size - 1
+            if not is_last:
+                k_next = lax.ppermute(k_cur, axis_name=ring_axis, perm=perm)
+                v_next = lax.ppermute(v_cur, axis_name=ring_axis, perm=perm)
+            o_curr, _, l_curr = _call_residual(
+                q, k_cur, v_cur, uniform=True, mk_in=mk_uniform
+            )
+            if o_sum is None or l_sum is None:
+                o_sum = o_curr
+                l_sum = l_curr
+            else:
+                o_sum = o_sum + o_curr
+                l_sum = l_sum + l_curr
+            if not is_last:
+                k_cur, v_cur = k_next, v_next
+        assert o_sum is not None and l_sum is not None
+        l_safe = jnp.maximum(l_sum, LSE_EPS)
+        return jnp.where(l_sum > 0.0, o_sum / l_safe, 0.0).astype(q.dtype)
+
+    def _lse_scan(_: None) -> jax.Array:
+        k_cur, v_cur = k, v
+        o_acc: jax.Array | None = None
+        lse_acc: jax.Array | None = None
+        for hop in range(ring_size):
+            is_last = hop == ring_size - 1
+            if not is_last:
+                k_next = lax.ppermute(k_cur, axis_name=ring_axis, perm=perm)
+                v_next = lax.ppermute(v_cur, axis_name=ring_axis, perm=perm)
+            o_curr, m_curr, l_curr = _call_residual(
+                q, k_cur, v_cur, uniform=False, mk_in=mk_arr
+            )
+            o_part, lse_part = partial_to_lse(o_curr, m_curr, l_curr)
+            if o_acc is None or lse_acc is None:
+                o_acc, lse_acc = o_part, lse_part
+            else:
+                o_acc, lse_acc = merge_partials(o_acc, lse_acc, o_part, lse_part)
+            if not is_last:
+                k_cur, v_cur = k_next, v_next
+        assert o_acc is not None
+        return o_acc.astype(q.dtype)
+
+    return lax.cond(all_fixed_global, _accumulate_scan, _lse_scan, None)
 
 
 def ring_flash_attention_bshd(
