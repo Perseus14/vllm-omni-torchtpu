@@ -896,3 +896,55 @@ def test_wan_vae_replicated_encode_restores_tiling_and_respects_single_rank(
     with pytest.raises(RuntimeError, match="boom"):
         vae.encode(x)
     assert vae.use_tiling is True
+
+
+def test_wan_dist_vae_conv_out_lane_padding_opt_in_and_parity(
+    wan_vae_modules, monkeypatch
+):
+    from diffusers.models.autoencoders.autoencoder_kl_wan import WanCausalConv3d
+
+    wan_spatial_shard = wan_vae_modules.wan_spatial_shard
+    conv_cls = wan_spatial_shard.WanDistCausalConv3d
+    orig_cf = conv_cls._conv_forward
+    if getattr(orig_cf, patches._DIST_CONV_OUT_LANE_PADDING_PATCHED, False):
+        orig_cf = torch.nn.Conv3d._conv_forward
+    monkeypatch.setattr(conv_cls, "_conv_forward", orig_cf)
+    monkeypatch.delattr(conv_cls, "_tpu_padded_weight_src", raising=False)
+
+    # Default off: leaves WanDistCausalConv3d untouched.
+    monkeypatch.delenv("VLLM_OMNI_WAN_VAE_DIST_CONV_OUT_LANE_PAD", raising=False)
+    patches._patch_wan_dist_vae_conv_out_lane_padding()
+    assert conv_cls._conv_forward is orig_cf
+
+    monkeypatch.setenv("VLLM_OMNI_WAN_VAE_DIST_CONV_OUT_LANE_PAD", "1")
+    monkeypatch.setattr(wan_spatial_shard, "_rank_world", lambda _g: (0, 1))
+    torch.manual_seed(0)
+    src_3 = WanCausalConv3d(96, 3, kernel_size=3, padding=1)
+    dist_3 = conv_cls(src_3, group=object(), split_dim="width")
+    src_12 = WanCausalConv3d(96, 12, kernel_size=3, padding=1)
+    dist_12 = conv_cls(src_12, group=object(), split_dim="width")
+    x = torch.randn(1, 96, 2, 8, 8)
+    with torch.no_grad():
+        ref_3 = dist_3(x)
+        ref_12 = dist_12(x)
+
+    patches._patch_wan_dist_vae_conv_out_lane_padding()
+    patched = conv_cls._conv_forward
+    assert getattr(patched, patches._DIST_CONV_OUT_LANE_PADDING_PATCHED, False)
+    # Idempotent
+    patches._patch_wan_dist_vae_conv_out_lane_padding()
+    assert conv_cls._conv_forward is patched
+
+    with torch.no_grad():
+        out_3 = dist_3(x)
+        first_w = dist_3._tpu_padded_weight
+        assert first_w.shape[0] == 128
+        out_3_again = dist_3(x)
+        assert dist_3._tpu_padded_weight is first_w
+        out_12 = dist_12(x)
+
+    scale = ref_3.abs().max().item()
+    torch.testing.assert_close(out_3, ref_3, rtol=1e-5, atol=1e-5 * scale)
+    torch.testing.assert_close(out_3_again, out_3, rtol=0, atol=0)
+    torch.testing.assert_close(out_12, ref_12, rtol=0, atol=0)
+    assert "_tpu_padded_weight" not in vars(dist_12)

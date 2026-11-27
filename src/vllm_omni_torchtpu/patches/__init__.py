@@ -108,6 +108,7 @@ def apply_omni_model_specific_patches() -> None:
     _patch_distributed_vae_host_metadata_collectives()
     _patch_wan_vae_replicated_encode()
     _patch_ring_attention()
+    _patch_wan_dist_vae_conv_out_lane_padding()
 
 
 def _patch_diffusion_ipc_cpu_pack() -> None:
@@ -1086,3 +1087,65 @@ def _patch_ring_attention() -> None:
         RingParallelAttention.run_attention = _tpu_run_attention
 
     logger.info("Applied TPU patch: Pallas ring diffusion attention.")
+
+
+_DIST_CONV_OUT_LANE_PADDING_PATCHED = "_tpu_dist_conv_out_lane_padding_patched"
+
+
+def _patch_wan_dist_vae_conv_out_lane_padding() -> None:
+    """Lane-dense 128-ch conv_out padding for spatial-shard WanDistCausalConv3d.
+
+    Opt-in via VLLM_OMNI_WAN_VAE_DIST_CONV_OUT_LANE_PAD=1 (off by default).
+    Extends _patch_wan_vae_conv_out_lane_padding to wan_spatial_shard's
+    WanDistCausalConv3d, which wraps WanCausalConv3d and otherwise bypasses
+    128-lane output padding under spatial_shard_{height,width} decode.
+    """
+    if not env_bool("VLLM_OMNI_WAN_VAE_DIST_CONV_OUT_LANE_PAD", False)():
+        return
+    try:
+        from vllm_omni.diffusion.distributed.autoencoders import wan_spatial_shard
+    except ImportError:
+        return
+
+    conv_cls = getattr(wan_spatial_shard, "WanDistCausalConv3d", None)
+    if conv_cls is None:
+        logger.warning(
+            "Skipping TPU patch: wan_spatial_shard has no WanDistCausalConv3d."
+        )
+        return
+
+    orig_conv_forward = conv_cls._conv_forward
+    if getattr(orig_conv_forward, _DIST_CONV_OUT_LANE_PADDING_PATCHED, False):
+        return
+
+    def _lane_dense_dist_conv_forward(
+        self: Any,
+        input: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None,
+    ) -> torch.Tensor:
+        if self.out_channels != 3:
+            return orig_conv_forward(self, input, weight, bias)
+        weight_src = (weight.data_ptr(), weight.dtype)
+        if self._tpu_padded_weight_src != weight_src:
+            pad_rows = _TPU_LANE_WIDTH - weight.shape[0]
+            self._tpu_padded_weight = torch.cat(
+                [weight, weight.new_zeros((pad_rows, *weight.shape[1:]))], dim=0
+            )
+            self._tpu_padded_bias = (
+                None
+                if bias is None
+                else torch.cat([bias, bias.new_zeros(pad_rows)], dim=0)
+            )
+            self._tpu_padded_weight_src = weight_src
+        out = orig_conv_forward(
+            self, input, self._tpu_padded_weight, self._tpu_padded_bias
+        )
+        return out[:, : self.out_channels]
+
+    setattr(_lane_dense_dist_conv_forward, _DIST_CONV_OUT_LANE_PADDING_PATCHED, True)
+    conv_cls._tpu_padded_weight_src = None
+    conv_cls._conv_forward = _lane_dense_dist_conv_forward
+    logger.info(
+        "Applied TPU patch: lane-dense output padding for WanDistCausalConv3d conv_out."
+    )
