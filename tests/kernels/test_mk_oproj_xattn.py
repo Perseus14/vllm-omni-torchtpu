@@ -86,8 +86,6 @@ def test_to_out_res2_interpret_parity(weights_kn: bool) -> None:
         b,
         x_res,
         bm=128,
-        bn=256,
-        bk=256,
         weights_kn=weights_kn,
         interpret=True,
     )
