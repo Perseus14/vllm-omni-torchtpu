@@ -1729,7 +1729,7 @@ def ring_flash_attention_uly_split_v3(
         else bool(persistent)
     )
     eff_fixed_variant = (
-        os.environ.get(ATTN_V3_FIXED_VARIANT_ENV, "pingpong_fixed")
+        os.environ.get(ATTN_V3_FIXED_VARIANT_ENV, "fixed_single")
         if fixed_variant is None
         else fixed_variant
     )
@@ -1804,37 +1804,52 @@ def ring_flash_attention_uly_split_v3(
         if os.environ.get("VLLM_OMNI_TPU_ATTN_V3_PERSISTENT_ONLINE", "0") == "1":
             return lax.cond(all_fixed_global, _pers_fixed, _pers_online, None)
 
-        def _baseline_hybrid(_: None) -> jax.Array:
-            # Outlier blocks (~15%) keep the exact baseline hybrid per-head
-            # fixed/online `_lse_scan` path (the persistent pure-online variant
-            # measured 0.76x on this branch).
-            from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
-                ring_flash_attention_uly_split_bhsd,
+        def _direct_hybrid_lse_scan(_: None) -> jax.Array:
+            # Outlier blocks (~15%) invoke the hybrid per-head fixed/online
+            # `_lse_scan` directly (avoiding a nested `lax.cond` and duplicate
+            # `vmap` kernels / stats reductions inside `branch_0`).
+            from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
+                merge_partials,
+                partial_to_lse,
+                residual_flash_attention_uly_split_bhsd,
             )
 
-            return ring_flash_attention_uly_split_bhsd(
-                q,
-                k,
-                v,
-                uly_size=uly_size,
-                ring_axis=ring_axis,
-                uly_axis=uly_axis,
-                scale=scale,
-                kv_seq_len=kv_seq_len,
-                qk_prescaled=qk_prescaled,
-                disable_bounds_checks=disable_bounds_checks,
-                skip_device_barrier=skip_device_barrier,
-                zero_q_pad=zero_q_pad,
-                block_q_override=block_q_override,
-                gate=gate,
-                v_max_bound=v_max_bound,
-                v_ok=v_ok,
-                precomputed_stats=precomputed_stats,
-                fuse_final_norm=True,
-                interpret=interpret,
-            ).astype(q.dtype)
+            perm = [(i, (i + 1) % ring_size) for i in range(ring_size)]
+            k_cur, v_cur = k_bf16, v_bf16
+            o_acc: jax.Array | None = None
+            lse_acc: jax.Array | None = None
+            for hop in range(ring_size):
+                is_last = hop == ring_size - 1
+                if not is_last:
+                    k_next = lax.ppermute(k_cur, axis_name=ring_axis, perm=perm)
+                    v_next = lax.ppermute(v_cur, axis_name=ring_axis, perm=perm)
+                o_curr, m_curr, l_curr = residual_flash_attention_uly_split_bhsd(
+                    q_bf16,
+                    k_cur,
+                    v_cur,
+                    uly_size=uly_size,
+                    mk=mk_arr,
+                    scale=scale,
+                    kv_seq_len=kv_seq_len,
+                    uniform_fixed_m=False,
+                    qk_prescaled=use_prescale,
+                    disable_bounds_checks=disable_bounds_checks,
+                    skip_device_barrier=skip_device_barrier,
+                    zero_q_pad=zero_q_pad,
+                    block_q_override=block_q_override,
+                    interpret=interpret,
+                )
+                o_part, lse_part = partial_to_lse(o_curr, m_curr, l_curr)
+                if o_acc is None or lse_acc is None:
+                    o_acc, lse_acc = o_part, lse_part
+                else:
+                    o_acc, lse_acc = merge_partials(o_acc, lse_acc, o_part, lse_part)
+                if not is_last:
+                    k_cur, v_cur = k_next, v_next
+            assert o_acc is not None
+            return o_acc.astype(q.dtype)
 
-        return lax.cond(all_fixed_global, _pers_fixed, _baseline_hybrid, None)
+        return lax.cond(all_fixed_global, _pers_fixed, _direct_hybrid_lse_scan, None)
 
     perm = [(i, (i + 1) % ring_size) for i in range(ring_size)]
 
