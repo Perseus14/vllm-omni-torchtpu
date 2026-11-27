@@ -155,6 +155,16 @@ def apply_omni_model_specific_patches() -> None:
     _patch_wan_cross_attn_norm_opt()
     _patch_wan_norm3_dminor_fence()
     _patch_wan_fused_norm_adaln()
+    # Track E opt-in hooks (all default OFF when env vars are unset):
+    from vllm_omni_torchtpu.kernels.megakernels.block_persistent import (
+        patch_wan_scan_blocks,
+    )
+    from vllm_omni_torchtpu.patches.wan_batch_text_encode import (
+        patch_wan_batch_text_encode,
+    )
+
+    patch_wan_batch_text_encode()
+    patch_wan_scan_blocks()
     _patch_wan_dit_compiler_options()
 
 

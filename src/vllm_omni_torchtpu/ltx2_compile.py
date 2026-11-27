@@ -853,6 +853,11 @@ def _apply_tpu_diffusion_compile(pipeline: Any, od_config: Any) -> None:
             _install_shared_block_compile(pipeline.transformer)
         return
 
+    from vllm_omni_torchtpu import wan_compile
+
+    if wan_compile.maybe_apply_wan_compile(pipeline):
+        return
+
     transformer_attrs = getattr(pipeline, "_dit_modules", None) or (
         "transformer",
         "transformer_2",

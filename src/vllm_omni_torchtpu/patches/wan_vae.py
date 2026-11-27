@@ -38,6 +38,7 @@ All patches are opt-in via environment variables (off by default):
   runtime ``X64SplitLow`` scalar casts and intermediate HBM roundtrips).
 """
 
+import os
 import struct
 from functools import cache as _cache
 from typing import Any
@@ -387,6 +388,36 @@ def _fold_upsample2x_conv3x3_subkernels(
     )
 
 
+def _subpixel_pack_mode() -> str:
+    raw = os.environ.get("VLLM_OMNI_WAN_VAE_SUBPIXEL_PACK", "0").strip().lower()
+    if raw in ("2", "conv3x3", "packed"):
+        return "conv3x3"
+    if raw in ("1", "shuffle", "pixel_shuffle"):
+        return "shuffle"
+    return "off"
+
+
+def _build_packed_conv3x3_subpixel_weights(
+    w00: torch.Tensor,
+    w01: torch.Tensor,
+    w10: torch.Tensor,
+    w11: torch.Tensor,
+    bias: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Pack four 2x2 sub-pixel kernels into one ``(4*C_out, C_in, 3, 3)`` conv."""
+    c_out, c_in, _, _ = w00.shape
+    w_packed = w00.new_zeros((c_out, 4, c_in, 3, 3))
+    w_packed[:, 0, :, 0:2, 0:2] = w00
+    w_packed[:, 1, :, 0:2, 1:3] = w01
+    w_packed[:, 2, :, 1:3, 0:2] = w10
+    w_packed[:, 3, :, 1:3, 1:3] = w11
+    w_packed = w_packed.reshape(c_out * 4, c_in, 3, 3).contiguous()
+    if bias is None:
+        return w_packed, None
+    b_packed = bias[:, None].expand(c_out, 4).reshape(c_out * 4).contiguous()
+    return w_packed, b_packed
+
+
 class _SubPixelDistUpsampleConv2d(nn.Module):
     """Algebraically fused 2x2 nearest(-exact) upsample + 3x3 WanDistConv2d."""
 
@@ -397,15 +428,27 @@ class _SubPixelDistUpsampleConv2d(nn.Module):
         self.split_tensor_dim = conv2d.split_tensor_dim
         self.c_out = conv2d.out_channels
         self.c_in = conv2d.in_channels
+        self.pack_mode = _subpixel_pack_mode()
         w00, w01, w10, w11 = _fold_upsample2x_conv3x3_subkernels(conv2d.weight.detach())
-        self.register_buffer("w00", w00)
-        self.register_buffer("w01", w01)
-        self.register_buffer("w10", w10)
-        self.register_buffer("w11", w11)
-        if conv2d.bias is not None:
-            self.register_buffer("bias_orig", conv2d.bias.detach().contiguous())
+        bias = conv2d.bias.detach().contiguous() if conv2d.bias is not None else None
+        if self.pack_mode == "conv3x3":
+            w_packed, b_packed = _build_packed_conv3x3_subpixel_weights(
+                w00, w01, w10, w11, bias
+            )
+            self.register_buffer("w_packed", w_packed)
+            if b_packed is not None:
+                self.register_buffer("bias_packed", b_packed)
+            else:
+                self.bias_packed = None
         else:
-            self.bias_orig = None
+            self.register_buffer("w00", w00)
+            self.register_buffer("w01", w01)
+            self.register_buffer("w10", w10)
+            self.register_buffer("w11", w11)
+            if bias is not None:
+                self.register_buffer("bias_orig", bias)
+            else:
+                self.bias_orig = None
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         from vllm_omni.diffusion.distributed.autoencoders import wan_spatial_shard
@@ -430,10 +473,22 @@ class _SubPixelDistUpsampleConv2d(nn.Module):
             x_halo = F.pad(x, (0, 0, 1, 1))
 
         xp = F.pad(x_halo, (0, 0, 1, 1) if self.split_dim == "width" else (1, 1, 0, 0))
+        if self.pack_mode == "conv3x3":
+            packed = F.conv2d(xp, self.w_packed, self.bias_packed)
+            out = F.pixel_shuffle(packed, 2)
+            return wan_spatial_shard._zero_invalid_extent(out, split_dim=self.split_dim)
+
         y00 = F.conv2d(xp[:, :, :-1, :-1], self.w00, self.bias_orig)
         y01 = F.conv2d(xp[:, :, :-1, 1:], self.w01, self.bias_orig)
         y10 = F.conv2d(xp[:, :, 1:, :-1], self.w10, self.bias_orig)
         y11 = F.conv2d(xp[:, :, 1:, 1:], self.w11, self.bias_orig)
+
+        if self.pack_mode == "shuffle":
+            stacked = torch.stack([y00, y01, y10, y11], dim=2).reshape(
+                n, self.c_out * 4, h, w
+            )
+            out = F.pixel_shuffle(stacked, 2)
+            return wan_spatial_shard._zero_invalid_extent(out, split_dim=self.split_dim)
 
         top = torch.stack([y00, y01], dim=-1).reshape(n, self.c_out, h, w * 2)
         bot = torch.stack([y10, y11], dim=-1).reshape(n, self.c_out, h, w * 2)
