@@ -166,3 +166,29 @@ def _patch_ulysses_inference_all_to_all_4d() -> None:
     comm.all_to_all_4D = _fast_all_to_all_4d
     comm.SeqAllToAll4D.apply = staticmethod(_fast_seq_all_to_all_4d_apply)
     logger.info("Applied TPU patch: inference Ulysses all_to_all_4D without autograd.")
+
+
+def can_use_ulysses_bhsd(
+    attn: Any, hidden_states: torch.Tensor, attn_metadata: Any = None
+) -> bool:
+    """See ``vllm_omni_torchtpu.ulysses_bhsd.can_use_ulysses_bhsd``."""
+    from vllm_omni_torchtpu import ulysses_bhsd
+
+    return ulysses_bhsd.can_use_ulysses_bhsd(attn, hidden_states, attn_metadata)
+
+
+def ulysses_flash_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    qkv: torch.Tensor,
+    attn: Any,
+    attn_metadata: Any = None,
+    *,
+    qk_prescaled: bool = False,
+) -> torch.Tensor:
+    """See ``vllm_omni_torchtpu.ulysses_bhsd.ulysses_flash_attention``."""
+    from vllm_omni_torchtpu import ulysses_bhsd
+
+    return ulysses_bhsd.ulysses_flash_attention(
+        query, key, qkv, attn, attn_metadata, qk_prescaled=qk_prescaled
+    )

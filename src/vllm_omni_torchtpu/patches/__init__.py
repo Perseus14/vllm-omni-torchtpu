@@ -111,6 +111,15 @@ def apply_omni_model_specific_patches() -> None:
     _patch_wan_dist_vae_conv_out_lane_padding()
     _patch_wan_vae_fast_upsample()
     _patch_wan_vae_functional_assemble()
+    # Opt-in (VLLM_OMNI_TPU_RING_ULYSSES_BHSD / ULYSSES_BHSD / WAN_LANE_PAD);
+    # all no-ops when unset. After _patch_wan_fused_qk_norm_rope.
+    from vllm_omni_torchtpu.ring_ulysses_bhsd import patch_wan_ring_ulysses_bhsd
+    from vllm_omni_torchtpu.ulysses_bhsd import patch_wan_ulysses_bhsd
+    from vllm_omni_torchtpu.wan_lane_pad import patch_wan_lane_pad
+
+    patch_wan_ring_ulysses_bhsd()
+    patch_wan_ulysses_bhsd()
+    patch_wan_lane_pad()
 
 
 def _patch_diffusion_ipc_cpu_pack() -> None:

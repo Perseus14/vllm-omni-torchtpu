@@ -1,0 +1,347 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""8-device CPU exactness & StableHLO tests for fused 2D Ulysses + Ring op."""
+
+from __future__ import annotations
+
+import functools
+import math
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+from jax.sharding import Mesh, PartitionSpec
+
+from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
+    FIXED_M_RECENTER,
+    LOG2_E,
+)
+from vllm_omni_torchtpu.ring_ulysses_bhsd import _ring_ulysses_attention_body
+
+
+def _reference_attention_bshd(
+    q: np.ndarray,
+    k: np.ndarray,
+    v: np.ndarray,
+    *,
+    scale: float,
+) -> np.ndarray:
+    """Exact float64 reference attention over full unsharded (B, S, H, D)."""
+    q64 = q.astype(np.float64)
+    k64 = k.astype(np.float64)
+    v64 = v.astype(np.float64)
+    scores = np.einsum("bqhd,bkhd->bhqk", q64, k64) * scale
+    scores = scores - scores.max(axis=-1, keepdims=True)
+    w = np.exp(scores)
+    w = w / np.maximum(w.sum(axis=-1, keepdims=True), 1e-30)
+    return np.einsum("bhqk,bkhd->bqhd", w, v64).astype(np.float32)
+
+
+def _cpu_residual_fn(
+    query: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    *,
+    scale: float | None = None,
+    q_seq_len: int | None = None,
+    kv_seq_len: int | None = None,
+    use_fixed_m: bool = False,
+    uniform_fixed_m: bool | None = None,
+    mk: jax.Array | None = None,
+    qk_prescaled: bool | None = None,
+    **_unused: object,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    del q_seq_len
+    q32 = query.astype(jnp.float32)
+    k32 = key.astype(jnp.float32)
+    v32 = value.astype(jnp.float32)
+    if qk_prescaled:
+        score_scale = 1.0
+    else:
+        scale_factor = 1.0 / math.sqrt(q32.shape[-1]) if scale is None else scale
+        score_scale = scale_factor * LOG2_E
+    scores = jnp.einsum("bhqd,bhkd->bhqk", q32, k32) * score_scale
+    if kv_seq_len is not None and kv_seq_len < k32.shape[2]:
+        k_idx = jnp.arange(k32.shape[2])[None, None, None, :]
+        scores = jnp.where(k_idx < kv_seq_len, scores, -1e30)
+        v32 = jnp.where(k_idx.transpose(0, 1, 3, 2) < kv_seq_len, v32, 0.0)
+    m_online = jnp.max(scores, axis=-1, keepdims=True)
+    if use_fixed_m and mk is not None:
+        m_fixed = (mk[0] - FIXED_M_RECENTER)[None, :, None, None]
+        if uniform_fixed_m:
+            m = jnp.broadcast_to(m_fixed, m_online.shape)
+        else:
+            is_fixed = (mk[1] > 0.5)[None, :, None, None]
+            m = jnp.where(is_fixed, m_fixed, m_online)
+    else:
+        m = m_online
+    p = jnp.exp2(scores - m)
+    l = jnp.sum(p, axis=-1, keepdims=True)
+    o_un = jnp.einsum("bhqk,bhkd->bhqd", p, v32)
+    return o_un, m, l
+
+
+def _make_mesh_3d(outer: int, ring: int, uly: int) -> Mesh:
+    need = outer * ring * uly
+    devs = jax.devices()
+    if len(devs) < need:
+        pytest.skip(f"Need {need} JAX devices, found {len(devs)}")
+    return Mesh(
+        np.array(devs[:need]).reshape(outer, ring, uly), ("batch", "ring", "uly")
+    )
+
+
+@pytest.mark.parametrize("qk_head_major", [True, False])
+@pytest.mark.parametrize("qk_prescaled", [False, True])
+def test_fused_2d_ring_ulysses_exact_parity(
+    qk_head_major: bool, qk_prescaled: bool
+) -> None:
+    """8-device (2, 2, 2) fused Ulysses-2 + Ring matches exact float64 attention."""
+    rng = np.random.default_rng(100 + int(qk_head_major) * 10 + int(qk_prescaled))
+    outer, ring, uly = 2, 2, 2
+    s_local, heads, head_dim = 16, 8, 32
+    s_total = ring * uly * s_local
+    scale = 1.0 / math.sqrt(head_dim)
+
+    q_full = rng.normal(0.0, 0.5, (outer, s_total, heads, head_dim)).astype(np.float32)
+    k_full = rng.normal(0.0, 0.5, (outer, s_total, heads, head_dim)).astype(np.float32)
+    v_full = rng.normal(0.0, 0.5, (outer, s_total, heads, head_dim)).astype(np.float32)
+    ref = _reference_attention_bshd(q_full, k_full, v_full, scale=scale)
+
+    q_in_full = q_full * (scale * LOG2_E) if qk_prescaled else q_full
+
+    # Shard sequence across (ring, uly): (outer, ring, uly, s_local, heads, head_dim).
+    def _shard_seq(x: np.ndarray) -> np.ndarray:
+        return x.reshape(outer, ring, uly, s_local, heads, head_dim)
+
+    q_sh = _shard_seq(q_in_full)
+    k_sh = _shard_seq(k_full)
+    v_sh = _shard_seq(v_full)
+    if qk_head_major:
+        q_sh = q_sh.transpose(0, 1, 2, 4, 3, 5)
+        k_sh = k_sh.transpose(0, 1, 2, 4, 3, 5)
+
+    # Pack dummy q/k + real v into qkv last third: (outer, ring, uly, s_local, 3*H*D).
+    zeros = np.zeros((outer, ring, uly, s_local, heads * head_dim), dtype=np.float32)
+    v_flat = v_sh.reshape(outer, ring, uly, s_local, heads * head_dim)
+    qkv_sh = np.concatenate([zeros, zeros, v_flat], axis=-1)
+
+    mesh = _make_mesh_3d(outer, ring, uly)
+    spec_qk = PartitionSpec("batch", "ring", "uly", None, None, None)
+    spec_2d = PartitionSpec("batch", "ring", "uly", None, None)
+
+    @functools.partial(
+        jax.shard_map,
+        mesh=mesh,
+        in_specs=(spec_qk, spec_qk, spec_2d),
+        out_specs=spec_2d,
+        check_vma=False,
+    )
+    def _fn(q_s, k_s, qkv_s):
+        out = _ring_ulysses_attention_body(
+            q_s[0, 0, 0],
+            k_s[0, 0, 0],
+            qkv_s[0, 0, 0],
+            heads=heads,
+            head_dim=head_dim,
+            scale=scale,
+            qk_head_major=qk_head_major,
+            qk_prescaled=qk_prescaled,
+            use_fixed_m=True,
+            residual_fn=_cpu_residual_fn,
+        )
+        return out[None, None, None]
+
+    got = np.asarray(
+        jax.jit(_fn)(jnp.asarray(q_sh), jnp.asarray(k_sh), jnp.asarray(qkv_sh)),
+        dtype=np.float32,
+    ).reshape(outer, s_total, heads, head_dim)
+    np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-4)
+
+
+def test_fused_2d_ring_ulysses_outlier_head_and_large_v_fallback() -> None:
+    """Outlier head & |V|>256 both fall back cleanly to hybrid/online LSE merge."""
+    rng = np.random.default_rng(555)
+    outer, ring, uly = 2, 2, 2
+    s_local, heads, head_dim = 16, 8, 32
+    s_total = ring * uly * s_local
+    scale = 1.0 / math.sqrt(head_dim)
+
+    q_full = rng.normal(0.0, 0.5, (outer, s_total, heads, head_dim)).astype(np.float32)
+    k_full = rng.normal(0.0, 0.5, (outer, s_total, heads, head_dim)).astype(np.float32)
+    v_full = rng.normal(0.0, 0.5, (outer, s_total, heads, head_dim)).astype(np.float32)
+    # Outlier head 5 on ring rank 1 + huge |V| on one token -> fails both gates.
+    q_full[:, s_total // 2 :, 5, :] *= 35.0
+    k_full[:, s_total // 2 :, 5, :] *= 20.0
+    v_full[0, -1, 0, 0] = 400.0
+
+    ref = _reference_attention_bshd(q_full, k_full, v_full, scale=scale)
+    q_sh = q_full.reshape(outer, ring, uly, s_local, heads, head_dim).transpose(
+        0, 1, 2, 4, 3, 5
+    )
+    k_sh = k_full.reshape(outer, ring, uly, s_local, heads, head_dim).transpose(
+        0, 1, 2, 4, 3, 5
+    )
+    zeros = np.zeros((outer, ring, uly, s_local, heads * head_dim), dtype=np.float32)
+    v_flat = v_full.reshape(outer, ring, uly, s_local, heads * head_dim)
+    qkv_sh = np.concatenate([zeros, zeros, v_flat], axis=-1)
+
+    mesh = _make_mesh_3d(outer, ring, uly)
+    spec_qk = PartitionSpec("batch", "ring", "uly", None, None, None)
+    spec_2d = PartitionSpec("batch", "ring", "uly", None, None)
+
+    @functools.partial(
+        jax.shard_map,
+        mesh=mesh,
+        in_specs=(spec_qk, spec_qk, spec_2d),
+        out_specs=spec_2d,
+        check_vma=False,
+    )
+    def _fn(q_s, k_s, qkv_s):
+        out = _ring_ulysses_attention_body(
+            q_s[0, 0, 0],
+            k_s[0, 0, 0],
+            qkv_s[0, 0, 0],
+            heads=heads,
+            head_dim=head_dim,
+            scale=scale,
+            qk_head_major=True,
+            use_fixed_m=True,
+            residual_fn=_cpu_residual_fn,
+        )
+        return out[None, None, None]
+
+    got = np.asarray(
+        jax.jit(_fn)(jnp.asarray(q_sh), jnp.asarray(k_sh), jnp.asarray(qkv_sh)),
+        dtype=np.float32,
+    ).reshape(outer, s_total, heads, head_dim)
+    np.testing.assert_allclose(got, ref, rtol=1e-4, atol=1e-4)
+
+
+def test_fused_2d_ring_ulysses_symmetric_per_ring_shard_padding() -> None:
+    """Symmetric per-ring-shard F5b padding masks pad keys & excludes pad rows."""
+    rng = np.random.default_rng(888)
+    outer, ring, uly = 2, 2, 2
+    shard_real, pad_per_ring, heads, head_dim = 24, 8, 8, 32
+    shard_buf = shard_real + pad_per_ring  # 32 -> 16 per uly rank
+    s_local = shard_buf // uly
+    scale = 1.0 / math.sqrt(head_dim)
+
+    q_real = rng.normal(0.0, 0.5, (outer, ring * shard_real, heads, head_dim)).astype(
+        np.float32
+    )
+    k_real = rng.normal(0.0, 0.5, (outer, ring * shard_real, heads, head_dim)).astype(
+        np.float32
+    )
+    v_real = rng.normal(0.0, 0.5, (outer, ring * shard_real, heads, head_dim)).astype(
+        np.float32
+    )
+    ref = _reference_attention_bshd(q_real, k_real, v_real, scale=scale)
+
+    def _pad_and_shard(x: np.ndarray, sentinel: float) -> np.ndarray:
+        shards = np.split(x, ring, axis=1)
+        pad_blk = np.full(
+            (outer, pad_per_ring, heads, head_dim), sentinel, dtype=np.float32
+        )
+        padded = np.stack(
+            [np.concatenate([s, pad_blk], axis=1) for s in shards], axis=1
+        )
+        return padded.reshape(outer, ring, uly, s_local, heads, head_dim)
+
+    q_sh = _pad_and_shard(q_real, 1e3).transpose(0, 1, 2, 4, 3, 5)
+    k_sh = _pad_and_shard(k_real, 1e3).transpose(0, 1, 2, 4, 3, 5)
+    v_sh = _pad_and_shard(v_real, 1e3)
+    zeros = np.zeros((outer, ring, uly, s_local, heads * head_dim), dtype=np.float32)
+    qkv_sh = np.concatenate(
+        [zeros, zeros, v_sh.reshape(outer, ring, uly, s_local, heads * head_dim)],
+        axis=-1,
+    )
+
+    mesh = _make_mesh_3d(outer, ring, uly)
+    spec_qk = PartitionSpec("batch", "ring", "uly", None, None, None)
+    spec_2d = PartitionSpec("batch", "ring", "uly", None, None)
+
+    @functools.partial(
+        jax.shard_map,
+        mesh=mesh,
+        in_specs=(spec_qk, spec_qk, spec_2d),
+        out_specs=spec_2d,
+        check_vma=False,
+    )
+    def _fn(q_s, k_s, qkv_s):
+        out = _ring_ulysses_attention_body(
+            q_s[0, 0, 0],
+            k_s[0, 0, 0],
+            qkv_s[0, 0, 0],
+            heads=heads,
+            head_dim=head_dim,
+            scale=scale,
+            qk_head_major=True,
+            kv_seq_len=shard_real,
+            use_fixed_m=True,
+            residual_fn=_cpu_residual_fn,
+        )
+        return out[None, None, None]
+
+    got_pad = np.asarray(
+        jax.jit(_fn)(jnp.asarray(q_sh), jnp.asarray(k_sh), jnp.asarray(qkv_sh)),
+        dtype=np.float32,
+    ).reshape(outer, ring, shard_buf, heads, head_dim)
+    got_real = got_pad[:, :, :shard_real, :, :].reshape(
+        outer, ring * shard_real, heads, head_dim
+    )
+    np.testing.assert_allclose(got_real, ref, rtol=1e-4, atol=1e-4)
+
+
+def test_fused_2d_ring_ulysses_stablehlo_lowering() -> None:
+    """Single fused op emits all_to_all + collective_permute + cond in StableHLO."""
+    outer, ring, uly = 2, 2, 2
+    s_local, heads, head_dim = 16, 8, 32
+    scale = 1.0 / math.sqrt(head_dim)
+    mesh = _make_mesh_3d(outer, ring, uly)
+    spec_qk = PartitionSpec("batch", "ring", "uly", None, None, None)
+    spec_2d = PartitionSpec("batch", "ring", "uly", None, None)
+
+    @functools.partial(
+        jax.shard_map,
+        mesh=mesh,
+        in_specs=(spec_qk, spec_qk, spec_2d),
+        out_specs=spec_2d,
+        check_vma=False,
+    )
+    def _fn(q_s, k_s, qkv_s):
+        out = _ring_ulysses_attention_body(
+            q_s[0, 0, 0],
+            k_s[0, 0, 0],
+            qkv_s[0, 0, 0],
+            heads=heads,
+            head_dim=head_dim,
+            scale=scale,
+            qk_head_major=True,
+            use_fixed_m=True,
+            residual_fn=_cpu_residual_fn,
+        )
+        return out[None, None, None]
+
+    q_s = jax.ShapeDtypeStruct(
+        (outer, ring, uly, heads, s_local, head_dim), jnp.bfloat16
+    )
+    qkv_s = jax.ShapeDtypeStruct(
+        (outer, ring, uly, s_local, 3 * heads * head_dim), jnp.bfloat16
+    )
+    hlo = str(jax.jit(_fn).lower(q_s, q_s, qkv_s).compiler_ir(dialect="stablehlo"))
+    assert "stablehlo.all_to_all" in hlo
+    assert "stablehlo.collective_permute" in hlo
+    assert "stablehlo.if" in hlo or "stablehlo.case" in hlo

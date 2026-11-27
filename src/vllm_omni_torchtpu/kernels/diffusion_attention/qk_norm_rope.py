@@ -1,0 +1,370 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Fused q/k RMSNorm + interleaved RoPE (+ optional BHSD transpose) for Wan on TPU.
+
+Wan's self-attention normalizes q and k with an RMSNorm over all
+``heads * head_dim`` channels, then rotates interleaved (even, odd) channel
+pairs of every head. This kernel reads the q and k column blocks of the
+fused QKV projection output once and writes the normalized, rotated q and k
+once, either in row-major ``(T, H * D)`` (``qk_norm_rope``) or directly in
+head-major ``(B, H, S, D)`` (``qk_norm_rope_bhsd``), eliminating the separate
+``(B, S, H, D) -> (B, H, S, D)`` physical relayout copies ahead of Ulysses
+all-to-all and flash attention.
+
+Per row of q (and k), with ``C = heads * head_dim``::
+
+    y = bf16(x * rsqrt(mean(x ^ 2) + eps) * w)  # RMSNorm, f32 math
+    out = y * cos + (y @ P) * sin  # per head, f32 math
+
+``cos``/``sin`` hold each half-dim frequency repeated for its pair, and ``P``
+is the signed pair-swap permutation (``(y @ P)[2i] = -y[2i+1]``,
+``(y @ P)[2i+1] = y[2i]``). The permutation runs on the otherwise idle MXU
+and is exact (one +-1 term per output).
+"""
+
+from __future__ import annotations
+
+import functools
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+
+NUM_SUBLANES = 8
+NUM_LANES = 128
+DEFAULT_BLOCK_ROWS = 256
+DEFAULT_VMEM_LIMIT_BYTES = 64 * 1024 * 1024
+_VMEM_VALIDATED_TPU_KINDS = ("7x", "v6")
+
+
+def _resolve_vmem_limit_bytes(
+    vmem_limit_bytes: int | None, interpret: bool
+) -> int | None:
+    if interpret:
+        return None
+    if vmem_limit_bytes is not None:
+        return vmem_limit_bytes
+    try:
+        devices = jax.devices()
+    except RuntimeError:
+        return None
+    tpu_kinds = [
+        getattr(d, "device_kind", "").lower()
+        for d in devices
+        if getattr(d, "platform", "") == "tpu"
+    ]
+    if tpu_kinds and all(
+        any(tag in kind for tag in _VMEM_VALIDATED_TPU_KINDS) for kind in tpu_kinds
+    ):
+        return DEFAULT_VMEM_LIMIT_BYTES
+    return None
+
+
+def _pair_swap(head_dim: int) -> np.ndarray:
+    p = np.zeros((head_dim, head_dim), np.float32)
+    even = np.arange(0, head_dim, 2)
+    p[even + 1, even] = -1.0
+    p[even, even + 1] = 1.0
+    return p
+
+
+def _kernel(
+    q_ref: jax.Ref,
+    k_ref: jax.Ref,
+    wq_ref: jax.Ref,
+    wk_ref: jax.Ref,
+    cos_ref: jax.Ref,
+    sin_ref: jax.Ref,
+    p_ref: jax.Ref,
+    q_out_ref: jax.Ref,
+    k_out_ref: jax.Ref,
+    *,
+    eps: float,
+    head_dim: int,
+    num_heads: int,
+    q_scale: float = 1.0,
+    k_scale: float = 1.0,
+) -> None:
+    cos = cos_ref[...].astype(jnp.float32)
+    sin = sin_ref[...].astype(jnp.float32)
+    inv_dim = 1.0 / (head_dim * num_heads)
+    heads = [slice(h * head_dim, (h + 1) * head_dim) for h in range(num_heads)]
+    for x_ref, w_ref, o_ref, scale in (
+        (q_ref, wq_ref, q_out_ref, q_scale),
+        (k_ref, wk_ref, k_out_ref, k_scale),
+    ):
+        # Row statistics over all heads first; the head loop keeps the f32
+        # temporaries at (block_rows, head_dim).
+        sum_sq = sum(
+            jnp.sum(jnp.square(x_ref[:, sl].astype(jnp.float32)), -1, keepdims=True)
+            for sl in heads
+        )
+        inv_rms = jax.lax.rsqrt(sum_sq * inv_dim + eps)
+        for sl in heads:
+            x = x_ref[:, sl].astype(jnp.float32)
+            y = (x * inv_rms * w_ref[0:1, sl].astype(jnp.float32)).astype(jnp.bfloat16)
+            swapped = jnp.dot(y, p_ref[...], preferred_element_type=jnp.float32)
+            out_f32 = y.astype(jnp.float32) * cos + swapped * sin
+            if scale != 1.0:
+                out_f32 = out_f32 * jnp.float32(scale)
+            o_ref[:, sl] = out_f32.astype(o_ref.dtype)
+
+
+def _kernel_bhsd(
+    q_ref: jax.Ref,
+    k_ref: jax.Ref,
+    wq_ref: jax.Ref,
+    wk_ref: jax.Ref,
+    cos_ref: jax.Ref,
+    sin_ref: jax.Ref,
+    p_ref: jax.Ref,
+    q_out_ref: jax.Ref,
+    k_out_ref: jax.Ref,
+    *,
+    eps: float,
+    head_dim: int,
+    num_heads: int,
+    head_block: int,
+    q_scale: float = 1.0,
+    k_scale: float = 1.0,
+) -> None:
+    blk = pl.program_id(2) if head_block < num_heads else 0
+    cos = cos_ref[0].astype(jnp.float32)
+    sin = sin_ref[0].astype(jnp.float32)
+    inv_dim = 1.0 / (head_dim * num_heads)
+    all_heads = [slice(h * head_dim, (h + 1) * head_dim) for h in range(num_heads)]
+    for x_ref, w_ref, o_ref, scale in (
+        (q_ref, wq_ref, q_out_ref, q_scale),
+        (k_ref, wk_ref, k_out_ref, k_scale),
+    ):
+        sum_sq = sum(
+            jnp.sum(jnp.square(x_ref[0, :, sl].astype(jnp.float32)), -1, keepdims=True)
+            for sl in all_heads
+        )
+        inv_rms = jax.lax.rsqrt(sum_sq * inv_dim + eps)
+        for i in range(head_block):
+            if head_block == num_heads:
+                x = x_ref[0, :, all_heads[i]].astype(jnp.float32)
+            else:
+                offset = pl.multiple_of((blk * head_block + i) * head_dim, head_dim)
+                x = x_ref[0, :, pl.ds(offset, head_dim)].astype(jnp.float32)
+            y = (x * inv_rms * w_ref[i, 0:1, :].astype(jnp.float32)).astype(
+                jnp.bfloat16
+            )
+            swapped = jnp.dot(y, p_ref[...], preferred_element_type=jnp.float32)
+            out_f32 = y.astype(jnp.float32) * cos + swapped * sin
+            if scale != 1.0:
+                out_f32 = out_f32 * jnp.float32(scale)
+            o_ref[0, i] = out_f32.astype(o_ref.dtype)
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=(
+        "eps",
+        "head_dim",
+        "block_rows",
+        "q_scale",
+        "k_scale",
+        "interpret",
+    ),
+)
+def qk_norm_rope(
+    qkv: jax.Array,
+    wq: jax.Array,
+    wk: jax.Array,
+    cos: jax.Array,
+    sin: jax.Array,
+    *,
+    eps: float,
+    head_dim: int,
+    block_rows: int = DEFAULT_BLOCK_ROWS,
+    q_scale: float = 1.0,
+    k_scale: float = 1.0,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """Normalized, rotated ``(q, k)`` in ``(T, C)`` from fused ``(T, 3C)`` QKV."""
+    if head_dim % NUM_LANES != 0:
+        raise ValueError(
+            f"qk_norm_rope requires head_dim to be a multiple of {NUM_LANES}, "
+            f"got {head_dim}."
+        )
+    if block_rows <= 0 or block_rows % NUM_SUBLANES != 0:
+        raise ValueError(
+            f"block_rows must be a positive multiple of {NUM_SUBLANES}, "
+            f"got {block_rows}."
+        )
+    rows, three_dim = qkv.shape
+    dim = three_dim // 3
+    out = jax.ShapeDtypeStruct((rows, dim), qkv.dtype)
+    row_block = pl.BlockSpec((block_rows, dim), lambda i: (i, 0))
+    table_block = pl.BlockSpec((block_rows, head_dim), lambda i: (i, 0))
+    weight_block = pl.BlockSpec((NUM_SUBLANES, dim), lambda i: (0, 0))
+    vmem_limit = _resolve_vmem_limit_bytes(None, interpret)
+    return pl.pallas_call(
+        functools.partial(
+            _kernel,
+            eps=eps,
+            head_dim=head_dim,
+            num_heads=dim // head_dim,
+            q_scale=q_scale,
+            k_scale=k_scale,
+        ),
+        grid=(pl.cdiv(rows, block_rows),),
+        in_specs=[
+            row_block,  # q columns of qkv
+            pl.BlockSpec((block_rows, dim), lambda i: (i, 1)),  # k columns
+            weight_block,
+            weight_block,
+            table_block,
+            table_block,
+            pl.BlockSpec((head_dim, head_dim), lambda i: (0, 0)),
+        ],
+        out_specs=[row_block, row_block],
+        out_shape=[out, out],
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel",),
+            vmem_limit_bytes=vmem_limit,
+        ),
+        interpret=interpret,
+    )(
+        qkv,
+        qkv,
+        jnp.broadcast_to(wq[None, :], (NUM_SUBLANES, dim)),
+        jnp.broadcast_to(wk[None, :], (NUM_SUBLANES, dim)),
+        cos,
+        sin,
+        jnp.asarray(_pair_swap(head_dim), jnp.bfloat16),
+    )
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=(
+        "eps",
+        "head_dim",
+        "block_rows",
+        "head_block",
+        "q_scale",
+        "k_scale",
+        "vmem_limit_bytes",
+        "interpret",
+    ),
+)
+def qk_norm_rope_bhsd(
+    qkv: jax.Array,
+    wq: jax.Array,
+    wk: jax.Array,
+    cos: jax.Array,
+    sin: jax.Array,
+    *,
+    eps: float,
+    head_dim: int,
+    block_rows: int = DEFAULT_BLOCK_ROWS,
+    head_block: int | None = None,
+    q_scale: float = 1.0,
+    k_scale: float = 1.0,
+    vmem_limit_bytes: int | None = None,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array]:
+    """Normalized, rotated ``(q, k)`` emitted directly in ``(B, H, S, D)``."""
+    if head_dim % NUM_LANES != 0:
+        raise ValueError(
+            f"qk_norm_rope_bhsd requires head_dim to be a multiple of {NUM_LANES}, "
+            f"got {head_dim}."
+        )
+    if block_rows <= 0 or block_rows % NUM_SUBLANES != 0:
+        raise ValueError(
+            f"block_rows must be a positive multiple of {NUM_SUBLANES}, "
+            f"got {block_rows}."
+        )
+    batch, seq_len, three_dim = qkv.shape
+    dim = three_dim // 3
+    num_heads = dim // head_dim
+    eff_head_block = num_heads if head_block is None else head_block
+    if eff_head_block <= 0 or num_heads % eff_head_block != 0:
+        raise ValueError(
+            f"head_block ({eff_head_block}) must be positive and divide "
+            f"num_heads ({num_heads})."
+        )
+    if cos.ndim == 2:
+        cos = cos[None, :, :]
+    if sin.ndim == 2:
+        sin = sin[None, :, :]
+    cos_batch = cos.shape[0]
+    sin_batch = sin.shape[0]
+
+    out = jax.ShapeDtypeStruct((batch, num_heads, seq_len, head_dim), qkv.dtype)
+    vmem_limit = _resolve_vmem_limit_bytes(vmem_limit_bytes, interpret)
+    wq_3d = jnp.broadcast_to(
+        wq.reshape(num_heads, 1, head_dim), (num_heads, NUM_SUBLANES, head_dim)
+    )
+    wk_3d = jnp.broadcast_to(
+        wk.reshape(num_heads, 1, head_dim), (num_heads, NUM_SUBLANES, head_dim)
+    )
+    return pl.pallas_call(
+        functools.partial(
+            _kernel_bhsd,
+            eps=eps,
+            head_dim=head_dim,
+            num_heads=num_heads,
+            head_block=eff_head_block,
+            q_scale=q_scale,
+            k_scale=k_scale,
+        ),
+        grid=(batch, pl.cdiv(seq_len, block_rows), num_heads // eff_head_block),
+        in_specs=[
+            pl.BlockSpec((1, block_rows, dim), lambda b, s, h: (b, s, 0)),
+            pl.BlockSpec((1, block_rows, dim), lambda b, s, h: (b, s, 1)),
+            pl.BlockSpec(
+                (eff_head_block, NUM_SUBLANES, head_dim), lambda b, s, h: (h, 0, 0)
+            ),
+            pl.BlockSpec(
+                (eff_head_block, NUM_SUBLANES, head_dim), lambda b, s, h: (h, 0, 0)
+            ),
+            pl.BlockSpec(
+                (1, block_rows, head_dim),
+                lambda b, s, h: (0 if cos_batch == 1 else b, s, 0),
+            ),
+            pl.BlockSpec(
+                (1, block_rows, head_dim),
+                lambda b, s, h: (0 if sin_batch == 1 else b, s, 0),
+            ),
+            pl.BlockSpec((head_dim, head_dim), lambda b, s, h: (0, 0)),
+        ],
+        out_specs=[
+            pl.BlockSpec(
+                (1, eff_head_block, block_rows, head_dim), lambda b, s, h: (b, h, s, 0)
+            ),
+            pl.BlockSpec(
+                (1, eff_head_block, block_rows, head_dim), lambda b, s, h: (b, h, s, 0)
+            ),
+        ],
+        out_shape=[out, out],
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel", "parallel", "arbitrary"),
+            vmem_limit_bytes=vmem_limit,
+        ),
+        interpret=interpret,
+    )(
+        qkv,
+        qkv,
+        wq_3d,
+        wk_3d,
+        cos,
+        sin,
+        jnp.asarray(_pair_swap(head_dim), jnp.bfloat16),
+    )

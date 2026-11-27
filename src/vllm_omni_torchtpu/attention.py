@@ -124,6 +124,33 @@ def _flash_attention_op(qk_prescaled: bool = False):
     return op
 
 
+@run_once
+def _flash_attention_masked_op(kv_seq_len: int, qk_prescaled: bool = False):
+    """Builds a Pallas flash attention op masking trailing K/V pad tokens."""
+    from vllm_omni_torchtpu.ulysses_bhsd import flash_attention_bhsd_local
+
+    def diffusion_flash_attention_masked(
+        q: jax.Array, k: jax.Array, v: jax.Array, scale: float
+    ) -> jax.Array:
+        out = flash_attention_bhsd_local(
+            q.swapaxes(1, 2),
+            k.swapaxes(1, 2),
+            v.swapaxes(1, 2),
+            scale=scale,
+            kv_seq_len=kv_seq_len,
+            qk_prescaled=qk_prescaled,
+        )
+        return out.transpose(0, 3, 1, 2).astype(q.dtype)
+
+    ps = "_prescaled" if qk_prescaled else ""
+    op = pallas.jax_op(
+        f"pallas::diffusion_flash_attention_kv{kv_seq_len}{ps}",
+        diffusion_flash_attention_masked,
+    )
+    op.register_fake(lambda q, k, v, scale: q.new_empty((*q.shape[:3], v.shape[-1])))
+    return op
+
+
 class TpuFlashAttentionImpl(TpuSDPAImpl):
     """Pallas flash attention for diffusion transformers on TPU."""
 
@@ -172,7 +199,21 @@ class TpuFlashAttentionImpl(TpuSDPAImpl):
             )
         if self._needs_sdpa_fallback(query, key, attn_metadata):
             return super().forward(query, key, value, attn_metadata)
-        if getattr(self, "_tpu_qk_prescaled", False):
+        qk_prescaled = bool(getattr(self, "_tpu_qk_prescaled", False))
+        from vllm_omni_torchtpu.wan_lane_pad import (
+            padded_self_attn_kv_seq_len,
+            wan_lane_pad_enabled,
+        )
+
+        if wan_lane_pad_enabled():
+            kv_len = padded_self_attn_kv_seq_len(
+                query.shape[1], key.shape[1], ring_size=1
+            )
+            if kv_len is not None:
+                return _flash_attention_masked_op(kv_len, qk_prescaled)(
+                    query, key, value, self.softmax_scale
+                )
+        if qk_prescaled:
             if self._prescaled_op is None:
                 self._prescaled_op = _flash_attention_op(True)
             op = self._prescaled_op
@@ -230,8 +271,14 @@ def _ring_attention_op(
     ring_impl = ring_flash_attention_bhsd if is_bhsd else ring_flash_attention_bshd
 
     def _body(q: jax.Array, k: jax.Array, v: jax.Array, scale: float) -> jax.Array:
+        from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
+            _accepts_kwarg,
+        )
+
         extra: dict[str, Any] = {}
-        if qk_prescaled:
+        if _accepts_kwarg(ring_impl, "qk_prescaled"):
+            extra["qk_prescaled"] = bool(qk_prescaled)
+        elif qk_prescaled:
             extra["qk_prescaled"] = True
         if q_seq_len is not None:
             extra["q_seq_len"] = q_seq_len

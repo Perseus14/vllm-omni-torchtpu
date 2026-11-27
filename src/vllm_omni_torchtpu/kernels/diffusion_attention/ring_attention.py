@@ -89,6 +89,7 @@ def ring_fixed_m_operands(
     ring_axis: str,
     gate: float = FIXED_M_SAFE_BOUND,
     v_max_bound: float = RING_V_MAX_BOUND,
+    v_ok: jax.Array | None = None,
     seq_axis: int = 2,
     q_seq_len: int | None = None,
     kv_seq_len: int | None = None,
@@ -160,10 +161,13 @@ def ring_fixed_m_operands(
     gate_bound = qn_max * (kn_cent_max + 2.0 * kn_mean_norm)
 
     # Value magnitude guard computed in native dtype (bf16 abs/max are exact)
-    # and reduced across ring_axis so o_sum cannot overflow float32.
-    v_max_local = jnp.max(jnp.abs(v_eff)).astype(jnp.float32)
-    v_max_global = lax.pmax(v_max_local, axis_name=ring_axis)
-    v_ok = v_max_global <= v_max_bound
+    # and reduced across ring_axis so o_sum cannot overflow float32. Callers
+    # may supply a precomputed cross-ring-reduced v_ok predicate to avoid a
+    # data dependency on V's Ulysses all-to-all.
+    if v_ok is None:
+        v_max_local = jnp.max(jnp.abs(v_eff)).astype(jnp.float32)
+        v_max_global = lax.pmax(v_max_local, axis_name=ring_axis)
+        v_ok = v_max_global <= v_max_bound
 
     head_ok = (gate_bound <= gate) & v_ok
     mk_arr = jnp.stack([jnp.ceil(m_bound), head_ok.astype(jnp.float32)])
@@ -192,6 +196,7 @@ def ring_flash_attention_bhsd(
     block_q_override: int | None = None,
     gate: float = FIXED_M_SAFE_BOUND,
     v_max_bound: float = RING_V_MAX_BOUND,
+    v_ok: jax.Array | None = None,
     interpret: bool = False,
     residual_fn: Callable[..., tuple[jax.Array, jax.Array, jax.Array]] = (
         residual_flash_attention_bhsd
@@ -206,6 +211,9 @@ def ring_flash_attention_bhsd(
     eff_fixed_m = (
         _env_flag(RING_FIXED_M_ENV) if use_fixed_m is None else bool(use_fixed_m)
     )
+    use_prescale = (
+        _env_flag(ATTN_PRESCALE_ENV) if qk_prescaled is None else bool(qk_prescaled)
+    )
     kv_orig_len = kv_seq_len if kv_seq_len is not None else k.shape[2]
     if (
         eff_fixed_m
@@ -217,20 +225,34 @@ def ring_flash_attention_bhsd(
         # via LSE rather than summed in _accumulate_scan.
         eff_fixed_m = False
     if not eff_fixed_m:
+        extra_online: dict[str, Any] = {}
+        for k_name, k_val in (
+            ("q_seq_len", q_seq_len),
+            ("kv_seq_len", kv_seq_len),
+            ("qk_prescaled", use_prescale),
+            ("disable_bounds_checks", disable_bounds_checks),
+            ("skip_device_barrier", skip_device_barrier),
+            ("zero_q_pad", zero_q_pad),
+            ("interpret", interpret),
+        ):
+            if _accepts_kwarg(residual_fn, k_name):
+                extra_online[k_name] = k_val
+        online_residual = (
+            functools.partial(residual_fn, **extra_online)
+            if extra_online
+            else residual_fn
+        )
         return _online_ring_flash_attention_bhsd(
             q,
             k,
             v,
             ring_axis=ring_axis,
             scale=scale,
-            residual_fn=residual_fn,
+            residual_fn=online_residual,
         )
 
     ring_size = lax.axis_size(ring_axis)
     head_dim = q.shape[-1]
-    use_prescale = (
-        _env_flag(ATTN_PRESCALE_ENV) if qk_prescaled is None else bool(qk_prescaled)
-    )
     if use_prescale:
         score_scale = 1.0
     else:
@@ -273,6 +295,7 @@ def ring_flash_attention_bhsd(
         ring_axis=ring_axis,
         gate=gate,
         v_max_bound=v_max_bound,
+        v_ok=v_ok,
         seq_axis=2,
         q_seq_len=q_seq_len,
         kv_seq_len=kv_seq_len,
@@ -366,6 +389,7 @@ def ring_flash_attention_bshd(
     block_q_override: int | None = None,
     gate: float = FIXED_M_SAFE_BOUND,
     v_max_bound: float = RING_V_MAX_BOUND,
+    v_ok: jax.Array | None = None,
     interpret: bool = False,
     residual_fn: Callable[..., tuple[jax.Array, jax.Array, jax.Array]] = (
         residual_flash_attention_bhsd
@@ -388,6 +412,7 @@ def ring_flash_attention_bshd(
         block_q_override=block_q_override,
         gate=gate,
         v_max_bound=v_max_bound,
+        v_ok=v_ok,
         interpret=interpret,
         residual_fn=residual_fn,
     )
