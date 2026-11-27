@@ -120,6 +120,7 @@ def _ring_ulysses_attention_body(
     use_fixed_m: bool | None = None,
     output_slice_a2a: bool | None = None,
     precomputed_stats: jax.Array | None = None,
+    qkv_already_uly_exchanged: bool = False,
     native_uly_split: bool | None = None,
     fuse_final_norm: bool | None = None,
     residual_fn: Callable[..., tuple[jax.Array, jax.Array, jax.Array]] = (
@@ -199,22 +200,76 @@ def _ring_ulysses_attention_body(
         )
     )
 
+    if qkv_already_uly_exchanged and not use_native_split:
+        raise ValueError(
+            "qkv_already_uly_exchanged=True requires use_native_split=True"
+        )
+
     if use_native_split:
         # Exchange along major axis 0 without transposing (U, H/U, S_local, D) ->
         # (H/U, U, S_local, D), eliminating SC.5/4/3 on Q/K/V and emitting
         # (U*H/U, D, S_local) directly for reverse all_to_all (zero stack/pad).
-        q_u = lax.all_to_all(qh, uly_axis, split_axis=0, concat_axis=0, tiled=True)
-        k_u = lax.all_to_all(kh, uly_axis, split_axis=0, concat_axis=0, tiled=True)
-        v_u = lax.all_to_all(vh, uly_axis, split_axis=0, concat_axis=0, tiled=True)
+        if qkv_already_uly_exchanged:
+            if not (qk_head_major and v_head_major):
+                raise ValueError(
+                    "qkv_already_uly_exchanged=True requires head-major Q, K, and V"
+                )
+            q_u, k_u, v_u = qh, kh, vh
+        else:
+            q_u = lax.all_to_all(qh, uly_axis, split_axis=0, concat_axis=0, tiled=True)
+            k_u = lax.all_to_all(kh, uly_axis, split_axis=0, concat_axis=0, tiled=True)
+            v_u = lax.all_to_all(vh, uly_axis, split_axis=0, concat_axis=0, tiled=True)
+
         from vllm_omni_torchtpu.kernels.megakernels import attn_v3 as _attn_v3
+        from vllm_omni_torchtpu.kernels.megakernels import attn_v4 as _attn_v4
+
+        can_mk_persistent = (
+            uly_split_residual_fn is residual_flash_attention_uly_split_bhsd
+            and lax.axis_size(ring_axis) == 2
+        )
+        if (
+            can_mk_persistent
+            and _attn_v4.attn_v4_enabled()
+            and _attn_v4.attn_v4_rev_d2d_enabled()
+            and uly_size == 2
+        ):
+            out_ring = _attn_v4.ring_flash_attention_uly_split_v4(
+                q_u[None],
+                k_u[None],
+                v_u[None],
+                uly_size=uly_size,
+                ring_axis=ring_axis,
+                uly_axis=uly_axis,
+                scale=scale,
+                kv_seq_len=kv_seq_len,
+                qk_prescaled=qk_prescaled,
+                v_ok=precomputed_v_ok,
+                precomputed_stats=(
+                    precomputed_stats[None] if precomputed_stats is not None else None
+                ),
+                precomputed_stats_already_uly_exchanged=qkv_already_uly_exchanged,
+                fuse_final_norm=fuse_final_norm,
+                rev_d2d=True,
+            )[0]
+            if _attn_v4.attn_v4_rev_d2d_t_enabled():
+                return out_ring.transpose(1, 0, 2).reshape(s_local, inner)
+            return (
+                out_ring.reshape(uly_size, heads // uly_size, head_dim, s_local)
+                .transpose(3, 0, 1, 2)
+                .reshape(s_local, inner)
+            )
 
         if (
-            _attn_v3.attn_v3_enabled()
-            and uly_split_residual_fn is residual_flash_attention_uly_split_bhsd
-            and lax.axis_size(ring_axis) == 2
+            can_mk_persistent
+            and not _attn_v4.attn_v4_enabled()
+            and _attn_v3.attn_v3_enabled()
+            and _attn_v3.attn_v3_rev_d2d_enabled()
+            and _attn_v3._env_flag(_attn_v3.ATTN_V3_PERSISTENT_ENV, False)
+            and _attn_v3._env_flag("VLLM_OMNI_TPU_ATTN_V3_DB_Q_OUT", True)
+            and uly_size == 2
+            and os.environ.get("VLLM_OMNI_TPU_ATTN_V3_HYBRID", "0") != "1"
+            and os.environ.get("VLLM_OMNI_TPU_ATTN_V3_PERSISTENT_ONLINE", "0") != "1"
         ):
-            # Track A2 (MK-ATTN): persistent 2-hop ring megakernel w/ in-kernel
-            # remote K/V DMA (opt-in VLLM_OMNI_TPU_ATTN_V3=1).
             out_ring = _attn_v3.ring_flash_attention_uly_split_v3(
                 q_u[None],
                 k_u[None],
@@ -229,40 +284,36 @@ def _ring_ulysses_attention_body(
                 precomputed_stats=(
                     precomputed_stats[None] if precomputed_stats is not None else None
                 ),
-            )[0]
-            if (
-                _attn_v3.attn_v3_rev_d2d_enabled()
-                and _attn_v3._env_flag(_attn_v3.ATTN_V3_PERSISTENT_ENV, False)
-                and _attn_v3._env_flag("VLLM_OMNI_TPU_ATTN_V3_DB_Q_OUT", True)
-                and uly_size == 2
-                and not os.environ.get("VLLM_OMNI_TPU_ATTN_V3_HYBRID", "0") == "1"
-                and not os.environ.get("VLLM_OMNI_TPU_ATTN_V3_PERSISTENT_ONLINE", "0") == "1"
-            ):
-                if _attn_v3.attn_v3_rev_d2d_t_enabled():
-                    return out_ring.transpose(1, 0, 2).reshape(s_local, inner)
-                return (
-                    out_ring.reshape(uly_size, heads // uly_size, head_dim, s_local)
-                    .transpose(3, 0, 1, 2)
-                    .reshape(s_local, inner)
-                )
-        else:
-            out_ring = ring_flash_attention_uly_split_bhsd(
-                q_u[None],
-                k_u[None],
-                v_u[None],
-                uly_size=uly_size,
-                ring_axis=ring_axis,
-                uly_axis=uly_axis,
-                scale=scale,
-                kv_seq_len=kv_seq_len,
-                qk_prescaled=qk_prescaled,
-                v_ok=precomputed_v_ok,
-                precomputed_stats=(
-                    precomputed_stats[None] if precomputed_stats is not None else None
-                ),
+                precomputed_stats_already_uly_exchanged=qkv_already_uly_exchanged,
                 fuse_final_norm=fuse_final_norm,
-                residual_fn=uly_split_residual_fn,
+                rev_d2d=True,
             )[0]
+            if _attn_v3.attn_v3_rev_d2d_t_enabled():
+                return out_ring.transpose(1, 0, 2).reshape(s_local, inner)
+            return (
+                out_ring.reshape(uly_size, heads // uly_size, head_dim, s_local)
+                .transpose(3, 0, 1, 2)
+                .reshape(s_local, inner)
+            )
+
+        out_ring = ring_flash_attention_uly_split_bhsd(
+            q_u[None],
+            k_u[None],
+            v_u[None],
+            uly_size=uly_size,
+            ring_axis=ring_axis,
+            uly_axis=uly_axis,
+            scale=scale,
+            kv_seq_len=kv_seq_len,
+            qk_prescaled=qk_prescaled,
+            v_ok=precomputed_v_ok,
+            precomputed_stats=(
+                precomputed_stats[None] if precomputed_stats is not None else None
+            ),
+            precomputed_stats_already_uly_exchanged=qkv_already_uly_exchanged,
+            fuse_final_norm=fuse_final_norm,
+            residual_fn=uly_split_residual_fn,
+        )[0]
         out_u = lax.all_to_all(
             out_ring.reshape(uly_size, heads // uly_size, head_dim, s_local),
             uly_axis,
@@ -341,6 +392,7 @@ def _ring_ulysses_attention_op(
     v_head_major: bool = False,
     output_slice_a2a: bool = False,
     has_precomputed_stats: bool = False,
+    qkv_already_uly_exchanged: bool = False,
     native_uly_split: bool = False,
     fuse_final_norm: bool = False,
 ) -> Any:
@@ -377,12 +429,18 @@ def _ring_ulysses_attention_op(
     sa_tag = "_us" if native_uly_split else ("_sa" if output_slice_a2a else "")
     fn_tag = "_fn" if (native_uly_split and fuse_final_norm) else ""
     st_tag = "_st" if has_precomputed_stats else ""
+    qx_tag = "_qx" if qkv_already_uly_exchanged else ""
+    if os.environ.get("VLLM_OMNI_TPU_ATTN_V4", "0") == "1":
+        attn_tag = "_v4"
+    elif os.environ.get("VLLM_OMNI_TPU_ATTN_V3", "0") == "1":
+        attn_tag = "_v3"
+    else:
+        attn_tag = ""
     op_name = (
         f"pallas::wan_ring_ulysses_bhsd_{outer_size}_{ring_size}_{uly_size}"
         f"_{heads}_{head_dim}_{'hm' if qk_head_major else 'sm'}"
         f"_{'ps' if qk_prescaled else 'ns'}_{kv_seq_len or 0}"
-        f"{v_tag}{sa_tag}{fn_tag}{st_tag}"
-        f"{'_v3' if os.environ.get('VLLM_OMNI_TPU_ATTN_V3', '0') == '1' else ''}"
+        f"{v_tag}{sa_tag}{fn_tag}{st_tag}{qx_tag}{attn_tag}"
     )
 
     if has_precomputed_stats:
@@ -409,6 +467,7 @@ def _ring_ulysses_attention_op(
                 kv_seq_len=kv_seq_len,
                 output_slice_a2a=output_slice_a2a,
                 precomputed_stats=stats[0, 0, 0],
+                qkv_already_uly_exchanged=qkv_already_uly_exchanged,
                 native_uly_split=native_uly_split,
                 fuse_final_norm=fuse_final_norm,
             )
@@ -467,6 +526,7 @@ def _ring_ulysses_attention_op(
             qk_prescaled=qk_prescaled,
             kv_seq_len=kv_seq_len,
             output_slice_a2a=output_slice_a2a,
+            qkv_already_uly_exchanged=qkv_already_uly_exchanged,
             native_uly_split=native_uly_split,
             fuse_final_norm=fuse_final_norm,
         )
@@ -651,6 +711,7 @@ def ring_ulysses_flash_attention(
     qk_prescaled: bool = False,
     value_bhsd: torch.Tensor | None = None,
     precomputed_stats: torch.Tensor | None = None,
+    qkv_already_uly_exchanged: bool = False,
 ) -> torch.Tensor:
     """Fused 2D Ulysses + Ring self-attention for one ``WanSelfAttention`` call.
 
@@ -726,6 +787,7 @@ def ring_ulysses_flash_attention(
         v_head_major=v_head_major,
         output_slice_a2a=output_slice_a2a,
         has_precomputed_stats=precomputed_stats is not None,
+        qkv_already_uly_exchanged=qkv_already_uly_exchanged and native_uly_split,
         native_uly_split=native_uly_split,
         fuse_final_norm=fuse_final_norm,
     )

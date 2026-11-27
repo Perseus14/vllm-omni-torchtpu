@@ -91,6 +91,7 @@ def _body_base(q, k, v, st):
         qk_prescaled=True,
         precomputed_stats=st[0, 0, 0][None],
         fuse_final_norm=True,
+        use_megakernel=False,
     )[0]
     out_u = lax.all_to_all(
         out_ring.reshape(ULY, H // ULY, D, S_LOCAL),

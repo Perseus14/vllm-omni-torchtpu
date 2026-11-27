@@ -2191,6 +2191,8 @@ def ring_flash_attention_uly_split_v3(
     v_max_bound: float = RING_V_MAX_BOUND,
     v_ok: jax.Array | None = None,
     precomputed_stats: jax.Array | None = None,
+    precomputed_stats_already_uly_exchanged: bool = False,
+    fuse_final_norm: bool | None = None,
     fixed_variant: str | None = None,
     online_bq: int | None = None,
     online_bkv_compute: int | None = None,
@@ -2199,6 +2201,7 @@ def ring_flash_attention_uly_split_v3(
     interpret: bool = False,
 ) -> jax.Array:
     """Drop-in Track A1+A2 replacement for ``ring_flash_attention_uly_split_bhsd``."""
+    del fuse_final_norm
     ring_size = lax.axis_size(ring_axis)
     _, _, s_local, head_dim = q.shape
     use_prescale = (
@@ -2221,6 +2224,9 @@ def ring_flash_attention_uly_split_v3(
             kv_seq_len=kv_orig_len,
             gate=gate,
             v_max_bound=v_max_bound,
+            precomputed_stats_already_uly_exchanged=(
+                precomputed_stats_already_uly_exchanged
+            ),
         )
     else:
         mk_arr, all_fixed_global = ring_fixed_m_operands_uly_split(
