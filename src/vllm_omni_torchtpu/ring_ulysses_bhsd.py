@@ -219,6 +219,83 @@ def _ring_ulysses_attention_body(
             q_u = lax.all_to_all(qh, uly_axis, split_axis=0, concat_axis=0, tiled=True)
             k_u = lax.all_to_all(kh, uly_axis, split_axis=0, concat_axis=0, tiled=True)
             v_u = lax.all_to_all(vh, uly_axis, split_axis=0, concat_axis=0, tiled=True)
+
+        from vllm_omni_torchtpu.kernels.megakernels import attn_v3 as _attn_v3
+        from vllm_omni_torchtpu.kernels.megakernels import attn_v4 as _attn_v4
+
+        can_mk_persistent = (
+            uly_split_residual_fn is residual_flash_attention_uly_split_bhsd
+            and lax.axis_size(ring_axis) == 2
+        )
+        if (
+            can_mk_persistent
+            and _attn_v4.attn_v4_enabled()
+            and _attn_v4.attn_v4_rev_d2d_enabled()
+            and uly_size == 2
+        ):
+            out_ring = _attn_v4.ring_flash_attention_uly_split_v4(
+                q_u[None],
+                k_u[None],
+                v_u[None],
+                uly_size=uly_size,
+                ring_axis=ring_axis,
+                uly_axis=uly_axis,
+                scale=scale,
+                kv_seq_len=kv_seq_len,
+                qk_prescaled=qk_prescaled,
+                v_ok=precomputed_v_ok,
+                precomputed_stats=(
+                    precomputed_stats[None] if precomputed_stats is not None else None
+                ),
+                precomputed_stats_already_uly_exchanged=qkv_already_uly_exchanged,
+                fuse_final_norm=fuse_final_norm,
+                rev_d2d=True,
+            )[0]
+            if _attn_v4.attn_v4_rev_d2d_t_enabled():
+                return out_ring.transpose(1, 0, 2).reshape(s_local, inner)
+            return (
+                out_ring.reshape(uly_size, heads // uly_size, head_dim, s_local)
+                .transpose(3, 0, 1, 2)
+                .reshape(s_local, inner)
+            )
+
+        if (
+            can_mk_persistent
+            and not _attn_v4.attn_v4_enabled()
+            and _attn_v3.attn_v3_enabled()
+            and _attn_v3.attn_v3_rev_d2d_enabled()
+            and _attn_v3._env_flag(_attn_v3.ATTN_V3_PERSISTENT_ENV, False)
+            and _attn_v3._env_flag("VLLM_OMNI_TPU_ATTN_V3_DB_Q_OUT", True)
+            and uly_size == 2
+            and os.environ.get("VLLM_OMNI_TPU_ATTN_V3_HYBRID", "0") != "1"
+            and os.environ.get("VLLM_OMNI_TPU_ATTN_V3_PERSISTENT_ONLINE", "0") != "1"
+        ):
+            out_ring = _attn_v3.ring_flash_attention_uly_split_v3(
+                q_u[None],
+                k_u[None],
+                v_u[None],
+                uly_size=uly_size,
+                ring_axis=ring_axis,
+                uly_axis=uly_axis,
+                scale=scale,
+                kv_seq_len=kv_seq_len,
+                qk_prescaled=qk_prescaled,
+                v_ok=precomputed_v_ok,
+                precomputed_stats=(
+                    precomputed_stats[None] if precomputed_stats is not None else None
+                ),
+                precomputed_stats_already_uly_exchanged=qkv_already_uly_exchanged,
+                fuse_final_norm=fuse_final_norm,
+                rev_d2d=True,
+            )[0]
+            if _attn_v3.attn_v3_rev_d2d_t_enabled():
+                return out_ring.transpose(1, 0, 2).reshape(s_local, inner)
+            return (
+                out_ring.reshape(uly_size, heads // uly_size, head_dim, s_local)
+                .transpose(3, 0, 1, 2)
+                .reshape(s_local, inner)
+            )
+
         out_ring = ring_flash_attention_uly_split_bhsd(
             q_u[None],
             k_u[None],
@@ -353,11 +430,17 @@ def _ring_ulysses_attention_op(
     fn_tag = "_fn" if (native_uly_split and fuse_final_norm) else ""
     st_tag = "_st" if has_precomputed_stats else ""
     qx_tag = "_qx" if qkv_already_uly_exchanged else ""
+    if os.environ.get("VLLM_OMNI_TPU_ATTN_V4", "0") == "1":
+        attn_tag = "_v4"
+    elif os.environ.get("VLLM_OMNI_TPU_ATTN_V3", "0") == "1":
+        attn_tag = "_v3"
+    else:
+        attn_tag = ""
     op_name = (
         f"pallas::wan_ring_ulysses_bhsd_{outer_size}_{ring_size}_{uly_size}"
         f"_{heads}_{head_dim}_{'hm' if qk_head_major else 'sm'}"
         f"_{'ps' if qk_prescaled else 'ns'}_{kv_seq_len or 0}"
-        f"{v_tag}{sa_tag}{fn_tag}{st_tag}{qx_tag}"
+        f"{v_tag}{sa_tag}{fn_tag}{st_tag}{qx_tag}{attn_tag}"
     )
 
     if has_precomputed_stats:

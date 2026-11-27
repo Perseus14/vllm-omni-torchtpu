@@ -49,6 +49,7 @@ from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
     LOG2_E,
     LSE_EPS,
     _slice_seq,
+    can_use_uly_split_residual,
     max_row_norm_per_head,
     merge_partials,
     partial_to_lse,
@@ -781,6 +782,7 @@ def ring_flash_attention_uly_split_bhsd(
     precomputed_stats: jax.Array | None = None,
     precomputed_stats_already_uly_exchanged: bool = False,
     fuse_final_norm: bool | None = None,
+    use_megakernel: bool = True,
     interpret: bool = False,
     residual_fn: Callable[..., tuple[jax.Array, jax.Array, jax.Array]] = (
         residual_flash_attention_uly_split_bhsd
@@ -794,6 +796,77 @@ def ring_flash_attention_uly_split_bhsd(
     """
     ring_size = lax.axis_size(ring_axis)
     head_dim = q.shape[-1]
+    if (
+        use_megakernel
+        and residual_fn is residual_flash_attention_uly_split_bhsd
+        and ring_size == 2
+        and can_use_uly_split_residual(
+            q.shape[2],
+            kv_seq_len,
+            uly_size,
+            head_dim,
+            zero_q_pad=zero_q_pad,
+            block_q_override=block_q_override,
+        )
+    ):
+        from vllm_omni_torchtpu.kernels.megakernels import attn_v4 as _attn_v4
+
+        if _attn_v4.attn_v4_enabled():
+            return _attn_v4.ring_flash_attention_uly_split_v4(
+                q,
+                k,
+                v,
+                uly_size=uly_size,
+                ring_axis=ring_axis,
+                uly_axis=uly_axis,
+                scale=scale,
+                kv_seq_len=kv_seq_len,
+                qk_prescaled=qk_prescaled,
+                disable_bounds_checks=disable_bounds_checks,
+                skip_device_barrier=skip_device_barrier,
+                zero_q_pad=zero_q_pad,
+                block_q_override=block_q_override,
+                gate=gate,
+                v_max_bound=v_max_bound,
+                v_ok=v_ok,
+                precomputed_stats=precomputed_stats,
+                precomputed_stats_already_uly_exchanged=(
+                    precomputed_stats_already_uly_exchanged
+                ),
+                fuse_final_norm=fuse_final_norm,
+                rev_d2d=False,
+                interpret=interpret,
+            )
+
+        from vllm_omni_torchtpu.kernels.megakernels import attn_v3 as _attn_v3
+
+        if _attn_v3.attn_v3_enabled():
+            return _attn_v3.ring_flash_attention_uly_split_v3(
+                q,
+                k,
+                v,
+                uly_size=uly_size,
+                ring_axis=ring_axis,
+                uly_axis=uly_axis,
+                scale=scale,
+                kv_seq_len=kv_seq_len,
+                qk_prescaled=qk_prescaled,
+                disable_bounds_checks=disable_bounds_checks,
+                skip_device_barrier=skip_device_barrier,
+                zero_q_pad=zero_q_pad,
+                block_q_override=block_q_override,
+                gate=gate,
+                v_max_bound=v_max_bound,
+                v_ok=v_ok,
+                precomputed_stats=precomputed_stats,
+                precomputed_stats_already_uly_exchanged=(
+                    precomputed_stats_already_uly_exchanged
+                ),
+                fuse_final_norm=fuse_final_norm,
+                rev_d2d=False,
+                interpret=bool(interpret),
+            )
+
     use_prescale = (
         _env_flag(ATTN_PRESCALE_ENV) if qk_prescaled is None else bool(qk_prescaled)
     )
