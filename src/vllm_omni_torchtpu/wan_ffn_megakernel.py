@@ -320,6 +320,10 @@ def patch_wan_kn_linear_pack() -> None:
     if env_bool(WAN_MK_FFN_ENV, False)():
         targets.discard("ffn_up")
         targets.discard("ffn_dn")
+    if env_bool("VLLM_OMNI_TPU_WAN_MK_QKV", False)():
+        targets.discard("qkv")
+    if env_bool("VLLM_OMNI_TPU_WAN_MK_OPROJ_XATTN", False)():
+        targets.discard("to_out1")
     if not targets:
         return
 

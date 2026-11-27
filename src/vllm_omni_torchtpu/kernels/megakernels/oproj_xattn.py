@@ -1559,6 +1559,7 @@ def _oproj_xattn_ring_attn_only_op(
     kv_seq_len: int | None,
     has_precomputed_stats: bool,
     fuse_final_norm: bool,
+    qkv_already_uly_exchanged: bool = False,
 ) -> Any:
     """Self-attention up to ``out_ring`` ``(B, U, H_u, D, S_local)`` (no rev-A2A)."""
     from torch_tpu._internal import pallas as torch_pallas
@@ -1582,9 +1583,12 @@ def _oproj_xattn_ring_attn_only_op(
         stats: jax.Array | None,
         scale: float,
     ) -> jax.Array:
-        q_u = lax.all_to_all(q, "uly", split_axis=0, concat_axis=0, tiled=True)
-        k_u = lax.all_to_all(k, "uly", split_axis=0, concat_axis=0, tiled=True)
-        v_u = lax.all_to_all(v, "uly", split_axis=0, concat_axis=0, tiled=True)
+        if qkv_already_uly_exchanged:
+            q_u, k_u, v_u = q, k, v
+        else:
+            q_u = lax.all_to_all(q, "uly", split_axis=0, concat_axis=0, tiled=True)
+            k_u = lax.all_to_all(k, "uly", split_axis=0, concat_axis=0, tiled=True)
+            v_u = lax.all_to_all(v, "uly", split_axis=0, concat_axis=0, tiled=True)
         out_ring = ring_flash_attention_uly_split_bhsd(
             q_u[None],
             k_u[None],
@@ -1596,15 +1600,17 @@ def _oproj_xattn_ring_attn_only_op(
             kv_seq_len=kv_seq_len,
             qk_prescaled=qk_prescaled,
             precomputed_stats=stats[None] if stats is not None else None,
+            precomputed_stats_already_uly_exchanged=qkv_already_uly_exchanged,
             fuse_final_norm=fuse_final_norm,
         )[0]
         s_local = q.shape[1]
         return out_ring.reshape(uly_size, (heads // uly_size) * head_dim, s_local)
 
     tag = "_st" if has_precomputed_stats else ""
+    ex_tag = "_ex" if qkv_already_uly_exchanged else ""
     op_name = (
         f"pallas::wan_mk_ring_attn_only_{outer_size}_{ring_size}_{uly_size}"
-        f"_{heads}_{head_dim}_{kv_seq_len or 0}{tag}"
+        f"_{heads}_{head_dim}_{kv_seq_len or 0}{tag}{ex_tag}"
     )
 
     if has_precomputed_stats:
@@ -2036,8 +2042,31 @@ def patch_wan_mk_oproj_xattn() -> None:
             video_layout=video_layout,
         )
 
-        norm_hidden_states = self.norm1(hidden_states, scale_msa, shift_msa).type_as(
-            hidden_states
+        from vllm_omni_torchtpu.kernels.megakernels.qkv_rope_d2d import (
+            _mk_qkv_tiling,
+            _resolve_to_qkv_kn,
+            can_use_mk_qkv,
+            get_qkv_rope_d2d_op,
+            wan_mk_qkv_enabled,
+            wan_self_attention_mk_qkv,
+        )
+
+        use_mk_qkv = (
+            temb.ndim != 4
+            and wan_mk_qkv_enabled()
+            and can_use_mk_qkv(
+                self,
+                hidden_states,
+                scale_msa,
+                shift_msa,
+                rotary_emb=rotary_emb,
+                attn_metadata=self_attn_metadata,
+            )
+        )
+        norm_hidden_states = (
+            None
+            if use_mk_qkv
+            else self.norm1(hidden_states, scale_msa, shift_msa).type_as(hidden_states)
         )
 
         used_reva2a = False
@@ -2062,9 +2091,9 @@ def patch_wan_mk_oproj_xattn() -> None:
                 )
 
                 layout = ru_mod.ring_ulysses_layout(
-                    self.attn1, norm_hidden_states, self_attn_metadata
+                    self.attn1, hidden_states, self_attn_metadata
                 )
-                s_local = norm_hidden_states.shape[1]
+                s_local = hidden_states.shape[1]
                 kv_seq_len = (
                     ru_mod._ring_padded_kv_seq_len(
                         s_local, ring_size=layout[1], uly_size=layout[2]
@@ -2077,10 +2106,10 @@ def patch_wan_mk_oproj_xattn() -> None:
                     and layout[1] > 1
                     and layout[2] == 2
                     and ru_mod.can_use_ring_ulysses_bhsd(
-                        self.attn1, norm_hidden_states, self_attn_metadata
+                        self.attn1, hidden_states, self_attn_metadata
                     )
                     and rope_mod.can_fuse_qk_norm_rope(
-                        self.attn1, norm_hidden_states, rotary_emb
+                        self.attn1, hidden_states, rotary_emb
                     )
                     and attn_kernel_mod._uly_split_plan(
                         s_local,
@@ -2092,7 +2121,6 @@ def patch_wan_mk_oproj_xattn() -> None:
                 ):
                     w_o1, b_o1, o1_kn = o1_wb
                     outer, ring_size, uly_size = layout
-                    qkv, _ = self.attn1.to_qkv(norm_hidden_states)
                     cos, sin = rotary_emb
                     cos_3d = rope_mod._table_3d(cos, s_local, self.attn1.head_dim)
                     sin_3d = rope_mod._table_3d(sin, s_local, self.attn1.head_dim)
@@ -2107,34 +2135,111 @@ def patch_wan_mk_oproj_xattn() -> None:
                         else 1.0
                     )
                     valid_t = rope_mod._get_valid_local_len_tensor(
-                        self.attn1, s_local, qkv.device
+                        self.attn1, s_local, hidden_states.device
                     )
-                    stats_op = rope_mod._qkv_norm_rope_bhsd_stats_op(
-                        rope_mod._wan_qkv_stats_block_rows(),
-                        prescaled=prescale,
-                    )
-                    if prescale:
-                        q_bhsd, k_bhsd, v_bhsd, qkv_stats = stats_op(
-                            qkv,
-                            self.attn1.norm_q.weight,
-                            self.attn1.norm_k.weight,
-                            cos_3d,
-                            sin_3d,
-                            valid_t,
-                            self.attn1.norm_q.variance_epsilon,
-                            self.attn1.head_dim,
-                            q_scale,
+                    if use_mk_qkv:
+                        block_rows, m_sub, k_chunk, n_sub, weight_layout = (
+                            _mk_qkv_tiling()
                         )
-                    else:
-                        q_bhsd, k_bhsd, v_bhsd, qkv_stats = stats_op(
-                            qkv,
+                        qkv_weights_kn = bool(
+                            _resolve_to_qkv_kn(self.attn1.to_qkv, hidden_states.shape[2])
+                        )
+                        qkv_op = get_qkv_rope_d2d_op(
+                            outer,
+                            ring_size,
+                            uly_size,
+                            head_dim=self.attn1.head_dim,
+                            prescale=prescale,
+                            block_rows=block_rows,
+                            m_sub=m_sub,
+                            k_chunk=k_chunk,
+                            n_sub=n_sub,
+                            weight_layout=weight_layout,
+                            weights_kn=qkv_weights_kn,
+                        )
+                        q_u, k_u, v_u, stats_u = qkv_op(
+                            hidden_states.reshape(1, 1, 1, 1, s_local, 5120),
+                            scale_msa.reshape(1, 1, 1, 1, 1, 5120),
+                            shift_msa.reshape(1, 1, 1, 1, 1, 5120),
+                            self.attn1.to_qkv.weight,
+                            self.attn1.to_qkv.bias,
                             self.attn1.norm_q.weight,
                             self.attn1.norm_k.weight,
-                            cos_3d,
-                            sin_3d,
-                            valid_t,
-                            self.attn1.norm_q.variance_epsilon,
-                            self.attn1.head_dim,
+                            cos_3d.expand(1, s_local, self.attn1.head_dim).reshape(
+                                1, 1, 1, 1, s_local, self.attn1.head_dim
+                            ),
+                            sin_3d.expand(1, s_local, self.attn1.head_dim).reshape(
+                                1, 1, 1, 1, s_local, self.attn1.head_dim
+                            ),
+                            valid_t.reshape(1, 1, 1, 1),
+                            float(getattr(self.norm1, "eps", 1e-6)),
+                            float(self.attn1.norm_q.variance_epsilon),
+                            float(q_scale),
+                        )
+                        q_in = q_u.reshape(
+                            1, 1, 1, self.attn1.num_heads, s_local, self.attn1.head_dim
+                        )
+                        k_in = k_u.reshape(
+                            1, 1, 1, self.attn1.num_heads, s_local, self.attn1.head_dim
+                        )
+                        v_in = v_u.reshape(
+                            1, 1, 1, self.attn1.num_heads, s_local, self.attn1.head_dim
+                        )
+                        stats_in = stats_u.reshape(
+                            1, 1, 1, self.attn1.num_heads, 2 * self.attn1.head_dim
+                        )
+                        if not getattr(
+                            _mk_oproj_xattn_block_forward, "_logged_cd_compose", False
+                        ):
+                            setattr(
+                                _mk_oproj_xattn_block_forward, "_logged_cd_compose", True
+                            )
+                            logger.info(
+                                "Track C+D composed ACTIVE: MK-QKV + MK-OPROJ-REVA2A "
+                                "(shape=%s layout=%s)",
+                                tuple(hidden_states.shape),
+                                layout,
+                            )
+                    else:
+                        qkv, _ = self.attn1.to_qkv(norm_hidden_states)
+                        stats_op = rope_mod._qkv_norm_rope_bhsd_stats_op(
+                            rope_mod._wan_qkv_stats_block_rows(),
+                            prescaled=prescale,
+                        )
+                        if prescale:
+                            q_bhsd, k_bhsd, v_bhsd, qkv_stats = stats_op(
+                                qkv,
+                                self.attn1.norm_q.weight,
+                                self.attn1.norm_k.weight,
+                                cos_3d,
+                                sin_3d,
+                                valid_t,
+                                self.attn1.norm_q.variance_epsilon,
+                                self.attn1.head_dim,
+                                q_scale,
+                            )
+                        else:
+                            q_bhsd, k_bhsd, v_bhsd, qkv_stats = stats_op(
+                                qkv,
+                                self.attn1.norm_q.weight,
+                                self.attn1.norm_k.weight,
+                                cos_3d,
+                                sin_3d,
+                                valid_t,
+                                self.attn1.norm_q.variance_epsilon,
+                                self.attn1.head_dim,
+                            )
+                        q_in = q_bhsd.reshape(
+                            1, 1, 1, self.attn1.num_heads, s_local, self.attn1.head_dim
+                        )
+                        k_in = k_bhsd.reshape(
+                            1, 1, 1, self.attn1.num_heads, s_local, self.attn1.head_dim
+                        )
+                        v_in = v_bhsd.reshape(
+                            1, 1, 1, self.attn1.num_heads, s_local, self.attn1.head_dim
+                        )
+                        stats_in = qkv_stats.reshape(
+                            1, 1, 1, self.attn1.num_heads, qkv_stats.shape[2]
                         )
                     kv_seq_len = ru_mod._ring_padded_kv_seq_len(
                         s_local, ring_size=ring_size, uly_size=uly_size
@@ -2149,13 +2254,14 @@ def patch_wan_mk_oproj_xattn() -> None:
                         kv_seq_len,
                         True,
                         True,
+                        qkv_already_uly_exchanged=use_mk_qkv,
                     )
                     softmax_scale = rope_mod._resolve_softmax_scale(self.attn1)
                     out_ring = attn_only_op(
-                        q_bhsd.reshape(1, 1, 1, self.attn1.num_heads, s_local, self.attn1.head_dim),
-                        k_bhsd.reshape(1, 1, 1, self.attn1.num_heads, s_local, self.attn1.head_dim),
-                        v_bhsd.reshape(1, 1, 1, self.attn1.num_heads, s_local, self.attn1.head_dim),
-                        qkv_stats.reshape(1, 1, 1, self.attn1.num_heads, qkv_stats.shape[2]),
+                        q_in,
+                        k_in,
+                        v_in,
+                        stats_in,
                         float(softmax_scale),
                     )
                     reva2a_op = _oproj_reva2a_op(
@@ -2171,10 +2277,24 @@ def patch_wan_mk_oproj_xattn() -> None:
                     used_reva2a = True
 
         if not used_reva2a:
-            hidden_states = (
-                hidden_states
-                + self.attn1(norm_hidden_states, rotary_emb, self_attn_metadata) * gate_msa
-            ).type_as(hidden_states)
+            if use_mk_qkv:
+                hidden_states = (
+                    hidden_states
+                    + wan_self_attention_mk_qkv(
+                        self,
+                        hidden_states,
+                        scale_msa,
+                        shift_msa,
+                        rotary_emb,
+                        self_attn_metadata,
+                    )
+                    * gate_msa
+                ).type_as(hidden_states)
+            else:
+                hidden_states = (
+                    hidden_states
+                    + self.attn1(norm_hidden_states, rotary_emb, self_attn_metadata) * gate_msa
+                ).type_as(hidden_states)
 
         used_to_out_res2 = False
         if xattn_info is not None and use_chain and xattn_info[6] and xattn_info[7]:
