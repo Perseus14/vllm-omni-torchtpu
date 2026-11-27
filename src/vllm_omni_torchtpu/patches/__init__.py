@@ -144,6 +144,7 @@ def apply_omni_model_specific_patches() -> None:
 
     patch_wan_cross_attn_kv_cache()
     _patch_wan_cross_attn_norm_opt()
+    _patch_wan_dit_compiler_options()
 
 
 def _patch_qwen_image_rope_txt_freqs_clone() -> None:
@@ -1314,9 +1315,7 @@ def _get_halo_rank_state(
     key = (rank, world_size, device, dtype)
     state = _HALO_RANK_STATE_CACHE.get(key)
     if state is None:
-        prev_idx = torch.tensor(
-            [max(rank - 1, 0)], dtype=torch.int32, device=device
-        )
+        prev_idx = torch.tensor([max(rank - 1, 0)], dtype=torch.int32, device=device)
         next_idx = torch.tensor(
             [min(rank + 1, world_size - 1)], dtype=torch.int32, device=device
         )
@@ -1628,4 +1627,122 @@ def _patch_wan_cross_attn_norm_opt() -> None:
     logger.info(
         "Applied TPU patch: exact FP32 x*x RMSNorm%s.",
         " and WanCrossAttention.to_q fusion barriers" if use_to_q_barrier else "",
+    )
+
+
+_WAN_DIT_COMPILER_OPTIONS_PATCHED = "_tpu_wan_dit_compiler_options_patched"
+_VALID_XLA_OPT_LEVELS = frozenset({"O0", "O1", "O2", "O3"})
+
+
+def _get_tpu_custom_compiler_options() -> Any:
+    tpu_mod = getattr(torch, "tpu", None)
+    compiler_mod = getattr(tpu_mod, "compiler", None)
+    return getattr(compiler_mod, "custom_compiler_options", None)
+
+
+def _collect_tpu_tensors(obj: Any) -> list[torch.Tensor]:
+    found: list[torch.Tensor] = []
+    if isinstance(obj, torch.Tensor):
+        if obj.device.type == "tpu":
+            found.append(obj)
+        return found
+    if isinstance(obj, (tuple, list)):
+        for item in obj:
+            found.extend(_collect_tpu_tensors(item))
+        return found
+    if isinstance(obj, dict):
+        for item in obj.values():
+            found.extend(_collect_tpu_tensors(item))
+        return found
+    sample = getattr(obj, "sample", None)
+    if isinstance(sample, torch.Tensor) and sample.device.type == "tpu":
+        found.append(sample)
+    return found
+
+
+def _read_wan_dit_compiler_options() -> dict[str, str]:
+    import os
+
+    options: dict[str, str] = {}
+    vmem_raw = os.environ.get("VLLM_OMNI_TPU_WAN_DIT_SCOPED_VMEM_KIB", "").strip()
+    if vmem_raw and vmem_raw != "0":
+        try:
+            vmem_kib = int(vmem_raw)
+        except ValueError as exc:
+            raise ValueError(
+                "VLLM_OMNI_TPU_WAN_DIT_SCOPED_VMEM_KIB must be a positive integer, "
+                f"got {vmem_raw!r}"
+            ) from exc
+        if vmem_kib <= 0:
+            raise ValueError(
+                f"VLLM_OMNI_TPU_WAN_DIT_SCOPED_VMEM_KIB must be > 0, got {vmem_kib}"
+            )
+        options["xla_tpu_scoped_vmem_limit_kib"] = str(vmem_kib)
+
+    opt_raw = os.environ.get("VLLM_OMNI_TPU_WAN_DIT_OPT_LEVEL", "").strip().upper()
+    if opt_raw:
+        if opt_raw not in _VALID_XLA_OPT_LEVELS:
+            raise ValueError(
+                "VLLM_OMNI_TPU_WAN_DIT_OPT_LEVEL must be one of "
+                f"{sorted(_VALID_XLA_OPT_LEVELS)}, got {opt_raw!r}"
+            )
+        options["xla_optimization_level"] = opt_raw
+    return options
+
+
+def _patch_wan_dit_compiler_options() -> None:
+    """Scope XLA TPU compiler options exclusively to WanTransformer3DModel.
+
+    Opt-in via ``VLLM_OMNI_TPU_WAN_DIT_SCOPED_VMEM_KIB`` (e.g. ``49152`` or
+    ``65472``) and/or ``VLLM_OMNI_TPU_WAN_DIT_OPT_LEVEL`` (e.g. ``O2``); off by
+    default. Applying larger scoped VMEM and O2 optimization strictly inside
+    ``WanTransformer3DModel.forward`` (flushing inputs before entry and outputs
+    before exit) unlocks higher MXU utilization on wide DiT GEMMs while leaving
+    8-way spatially-sharded VAE decode untouched at default 32 MiB / O1.
+    """
+    options = _read_wan_dit_compiler_options()
+    if not options:
+        return
+
+    custom_compiler_options = _get_tpu_custom_compiler_options()
+    if custom_compiler_options is None:
+        logger.warning(
+            "Skipping TPU patch: torch.tpu.compiler.custom_compiler_options "
+            "unavailable for Wan DiT compiler options %s.",
+            options,
+        )
+        return
+
+    from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import (
+        WanTransformer3DModel,
+    )
+
+    if getattr(WanTransformer3DModel.forward, _WAN_DIT_COMPILER_OPTIONS_PATCHED, False):
+        return
+
+    orig_forward = WanTransformer3DModel.forward
+    WanTransformer3DModel._tpu_orig_dit_compiler_opts_forward = orig_forward
+    frozen_options = dict(options)
+
+    def _dit_compiler_opts_forward(self: Any, *args: Any, **kwargs: Any) -> Any:
+        in_tpu = _collect_tpu_tensors(args)
+        in_tpu.extend(_collect_tpu_tensors(kwargs))
+        if not in_tpu:
+            return orig_forward(self, *args, **kwargs)
+        # Materialize deferred pre-DiT ops before entering the DiT scope, and
+        # materialize all DiT outputs before exiting so downstream scheduler /
+        # 8-way VAE ops never inherit DiT scoped_vmem / O2 settings.
+        synchronize_tensors(in_tpu, wait=False)
+        with custom_compiler_options(frozen_options):
+            out = orig_forward(self, *args, **kwargs)
+            out_tpu = _collect_tpu_tensors(out)
+            if out_tpu:
+                synchronize_tensors(out_tpu, wait=False)
+        return out
+
+    setattr(_dit_compiler_opts_forward, _WAN_DIT_COMPILER_OPTIONS_PATCHED, True)
+    WanTransformer3DModel.forward = _dit_compiler_opts_forward
+    logger.info(
+        "Applied TPU patch: DiT-scoped compiler options %s for WanTransformer3DModel.",
+        frozen_options,
     )
