@@ -443,3 +443,159 @@ def test_fused_2d_ring_ulysses_v_head_major_exact_parity(padded: bool) -> None:
     v_spec = jax.ShapeDtypeStruct(q_hm.shape, jnp.bfloat16)
     hlo = str(jitted.lower(v_spec, v_spec, v_spec).compiler_ir(dialect="stablehlo"))
     assert "stablehlo.partition_id" not in hlo
+
+
+@pytest.mark.parametrize("use_fixed_m", [True, False])
+@pytest.mark.parametrize("v_head_major", [False, True])
+def test_fused_2d_ring_ulysses_output_slice_a2a_bit_exact(
+    monkeypatch: pytest.MonkeyPatch, use_fixed_m: bool, v_head_major: bool
+) -> None:
+    """``output_slice_a2a=True`` is 0-ULP bit-identical to baseline (incl. outlier)."""
+    if v_head_major and use_fixed_m:
+        monkeypatch.setenv("VLLM_OMNI_TPU_RING_FIXED_M_1PASS", "1")
+    rng = np.random.default_rng(1234 if use_fixed_m else 5678)
+    outer, ring, uly = 2, 2, 2
+    shard_real, pad_per_ring, heads, head_dim = 24, 8, 8, 32
+    shard_buf = shard_real + pad_per_ring
+    s_local = shard_buf // uly
+    scale = 1.0 / math.sqrt(head_dim)
+
+    def _pad(x: np.ndarray, sentinel: float) -> np.ndarray:
+        shards = np.split(x, ring, axis=1)
+        blk = np.full(
+            (outer, pad_per_ring, heads, head_dim), sentinel, dtype=np.float32
+        )
+        return np.stack(
+            [np.concatenate([s, blk], axis=1) for s in shards], axis=1
+        ).reshape(outer, ring, uly, s_local, heads, head_dim)
+
+    q_real = rng.normal(0.0, 0.5, (outer, ring * shard_real, heads, head_dim)).astype(
+        np.float32
+    )
+    k_real = rng.normal(0.0, 0.5, (outer, ring * shard_real, heads, head_dim)).astype(
+        np.float32
+    )
+    v_real = rng.normal(0.0, 0.5, (outer, ring * shard_real, heads, head_dim)).astype(
+        np.float32
+    )
+    if use_fixed_m:
+        # Trigger _lse_scan outlier fallback path on one head/rank.
+        q_real[:, shard_real:, 3, :] *= 30.0
+        k_real[:, shard_real:, 3, :] *= 20.0
+    q_bf = np.asarray(jnp.asarray(q_real, dtype=jnp.bfloat16), dtype=np.float32)
+    k_bf = np.asarray(jnp.asarray(k_real, dtype=jnp.bfloat16), dtype=np.float32)
+    v_bf = np.asarray(jnp.asarray(v_real, dtype=jnp.bfloat16), dtype=np.float32)
+    ref = _reference_attention_bshd(q_bf, k_bf, v_bf, scale=scale)
+
+    q_sh = _pad(q_real, 1e3).transpose(0, 1, 2, 4, 3, 5)
+    k_sh = _pad(k_real, 1e3).transpose(0, 1, 2, 4, 3, 5)
+    if v_head_major:
+        qkv_sh = _pad(v_real, 1e3).transpose(0, 1, 2, 4, 3, 5)
+    else:
+        v_sh = _pad(v_real, 1e3).reshape(outer, ring, uly, s_local, heads * head_dim)
+        zeros = np.zeros_like(v_sh)
+        qkv_sh = np.concatenate([zeros, zeros, v_sh], axis=-1)
+
+    mesh = _make_mesh_3d(outer, ring, uly)
+    spec_qk = PartitionSpec("batch", "ring", "uly", None, None, None)
+    spec_2d = PartitionSpec("batch", "ring", "uly", None, None)
+    spec_v = spec_qk if v_head_major else spec_2d
+
+    def _run(slice_a2a: bool) -> np.ndarray:
+        @functools.partial(
+            jax.shard_map,
+            mesh=mesh,
+            in_specs=(spec_qk, spec_qk, spec_v),
+            out_specs=spec_2d,
+            check_vma=False,
+        )
+        def _fn(q_s, k_s, qkv_s):
+            out = _ring_ulysses_attention_body(
+                q_s[0, 0, 0],
+                k_s[0, 0, 0],
+                qkv_s[0, 0, 0],
+                heads=heads,
+                head_dim=head_dim,
+                scale=scale,
+                qk_head_major=True,
+                v_head_major=v_head_major,
+                kv_seq_len=shard_real,
+                use_fixed_m=use_fixed_m,
+                output_slice_a2a=slice_a2a,
+                residual_fn=_cpu_residual_fn,
+            )
+            return out[None, None, None]
+
+        arr = jax.jit(_fn)(
+            jnp.asarray(q_sh, dtype=jnp.bfloat16),
+            jnp.asarray(k_sh, dtype=jnp.bfloat16),
+            jnp.asarray(qkv_sh, dtype=jnp.bfloat16),
+        )
+        return np.asarray(arr, dtype=np.float32)
+
+    base = _run(False)
+    cand = _run(True)
+    assert np.array_equal(cand, base, equal_nan=True)
+
+    got_real = cand.reshape(outer, ring, shard_buf, heads, head_dim)[
+        :, :, :shard_real, :, :
+    ].reshape(outer, ring * shard_real, heads, head_dim)
+    np.testing.assert_allclose(got_real, ref, rtol=2e-2, atol=2e-2)
+
+
+def _has_slice_output_a2a(hlo_text: str) -> bool:
+    return any(
+        '"stablehlo.all_to_all"' in line
+        and "concat_dimension = 0 : i64" in line
+        and "split_dimension = 0 : i64" in line
+        for line in hlo_text.splitlines()
+    )
+
+
+def test_fused_2d_ring_ulysses_output_slice_a2a_env_and_stablehlo(monkeypatch) -> None:
+    """Env flag activates split/concat dim=0 only when s_local % 128 == 0."""
+    outer, ring, uly = 2, 2, 2
+    heads, head_dim = 8, 32
+    mesh = _make_mesh_3d(outer, ring, uly)
+    spec_qk = PartitionSpec("batch", "ring", "uly", None, None, None)
+    spec_2d = PartitionSpec("batch", "ring", "uly", None, None)
+
+    def _lower_hlo(s_local: int) -> str:
+        @functools.partial(
+            jax.shard_map,
+            mesh=mesh,
+            in_specs=(spec_qk, spec_qk, spec_2d),
+            out_specs=spec_2d,
+            check_vma=False,
+        )
+        def _fn(q_s, k_s, qkv_s):
+            out = _ring_ulysses_attention_body(
+                q_s[0, 0, 0],
+                k_s[0, 0, 0],
+                qkv_s[0, 0, 0],
+                heads=heads,
+                head_dim=head_dim,
+                scale=1.0 / math.sqrt(head_dim),
+                qk_head_major=True,
+                use_fixed_m=True,
+                residual_fn=_cpu_residual_fn,
+            )
+            return out[None, None, None]
+
+        q_s = jax.ShapeDtypeStruct(
+            (outer, ring, uly, heads, s_local, head_dim), jnp.bfloat16
+        )
+        qkv_s = jax.ShapeDtypeStruct(
+            (outer, ring, uly, s_local, 3 * heads * head_dim), jnp.bfloat16
+        )
+        return str(jax.jit(_fn).lower(q_s, q_s, qkv_s).compiler_ir(dialect="stablehlo"))
+
+    monkeypatch.setenv("VLLM_OMNI_TPU_RING_OUTPUT_SLICE_A2A", "1")
+    hlo_aligned = _lower_hlo(128)
+    assert _has_slice_output_a2a(hlo_aligned)
+    hlo_unaligned = _lower_hlo(16)
+    assert not _has_slice_output_a2a(hlo_unaligned)
+
+    monkeypatch.setenv("VLLM_OMNI_TPU_RING_OUTPUT_SLICE_A2A", "0")
+    hlo_off = _lower_hlo(128)
+    assert not _has_slice_output_a2a(hlo_off)

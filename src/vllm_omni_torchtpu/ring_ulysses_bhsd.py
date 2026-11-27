@@ -65,11 +65,21 @@ from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
 logger = init_logger(__name__)
 
 RING_ULYSSES_BHSD_ENV = "VLLM_OMNI_TPU_RING_ULYSSES_BHSD"
+RING_OUTPUT_SLICE_A2A_ENV = "VLLM_OMNI_TPU_RING_OUTPUT_SLICE_A2A"
 _PATCHED = "_tpu_ring_ulysses_bhsd_patched"
 
 
 def ring_ulysses_bhsd_enabled() -> bool:
     return os.environ.get(RING_ULYSSES_BHSD_ENV, "0").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def ring_output_slice_a2a_enabled() -> bool:
+    return os.environ.get(RING_OUTPUT_SLICE_A2A_ENV, "0").strip().lower() in (
         "1",
         "true",
         "yes",
@@ -92,6 +102,7 @@ def _ring_ulysses_attention_body(
     qk_prescaled: bool = False,
     kv_seq_len: int | None = None,
     use_fixed_m: bool | None = None,
+    output_slice_a2a: bool | None = None,
     residual_fn: Callable[..., tuple[jax.Array, jax.Array, jax.Array]] = (
         residual_flash_attention_bhsd
     ),
@@ -159,6 +170,13 @@ def _ring_ulysses_attention_body(
         kh = _seq_gather(kh)
         vh = _seq_gather(vh)
 
+    eff_slice_a2a = (
+        ring_output_slice_a2a_enabled() and s_local % 128 == 0
+        if output_slice_a2a is None
+        else bool(output_slice_a2a)
+    )
+    use_slice_a2a = uly_size > 1 and eff_slice_a2a
+
     out_ring = ring_flash_attention_bhsd(
         qh[None],
         kh[None],
@@ -169,16 +187,27 @@ def _ring_ulysses_attention_body(
         use_fixed_m=use_fixed_m,
         qk_prescaled=qk_prescaled,
         v_ok=precomputed_v_ok,
+        output_uly_split=uly_size if use_slice_a2a else 1,
         residual_fn=residual_fn,
-    )[0]
+    )
 
+    if use_slice_a2a:
+        # out_ring has shape (U, 1, H / U, S_local, D) with S_local minor and
+        # D=128 2nd-minor; exchanging along major axis 0 keeps T(8,128) intact
+        # and avoids HA109 dim[0]=H/U sublane padding and SC transposes.
+        out_u = lax.all_to_all(
+            out_ring[:, 0], uly_axis, split_axis=0, concat_axis=0, tiled=True
+        )
+        return out_u.transpose(2, 0, 1, 3).reshape(s_local, inner)
+
+    out_seq = out_ring[0]
     if uly_size > 1:
         # (H / U, U * S_local, D) -> (H, S_local, D), keeping D=128 minor.
         out_h = lax.all_to_all(
-            out_ring, uly_axis, split_axis=1, concat_axis=0, tiled=True
+            out_seq, uly_axis, split_axis=1, concat_axis=0, tiled=True
         )
     else:
-        out_h = out_ring
+        out_h = out_seq
 
     return out_h.transpose(1, 0, 2).reshape(s_local, inner)
 
@@ -194,8 +223,15 @@ def _ring_ulysses_attention_op(
     qk_prescaled: bool,
     kv_seq_len: int | None,
     v_head_major: bool = False,
+    output_slice_a2a: bool = False,
 ) -> Any:
     """Builds the fused 2D (outer, ring, uly) Ulysses + Ring torch custom op."""
+    if output_slice_a2a:
+        logger.info(
+            "Enabled %s for wan_ring_ulysses_bhsd (uly=%d).",
+            RING_OUTPUT_SLICE_A2A_ENV,
+            uly_size,
+        )
     mesh = cast(Any, torch).tpu.pallas.get_pallas_mesh(
         axis_names=("batch", "ring", "uly"),
         mesh_shape=(outer_size, ring_size, uly_size),
@@ -218,6 +254,7 @@ def _ring_ulysses_attention_op(
             v_head_major=v_head_major,
             qk_prescaled=qk_prescaled,
             kv_seq_len=kv_seq_len,
+            output_slice_a2a=output_slice_a2a,
         )
         return out[None, None, None]
 
@@ -231,10 +268,11 @@ def _ring_ulysses_attention_op(
         )(q, k, qkv)
 
     v_tag = "_vhm" if v_head_major else ""
+    sa_tag = "_sa" if output_slice_a2a else ""
     op_name = (
         f"pallas::wan_ring_ulysses_bhsd_{outer_size}_{ring_size}_{uly_size}"
         f"_{heads}_{head_dim}_{'hm' if qk_head_major else 'sm'}"
-        f"_{'ps' if qk_prescaled else 'ns'}_{kv_seq_len or 0}{v_tag}"
+        f"_{'ps' if qk_prescaled else 'ns'}_{kv_seq_len or 0}{v_tag}{sa_tag}"
     )
     # jax_op's stub types partition specs as tuple[tuple[str, ...], ...].
     # pyrefly: ignore[no-matching-overload]
@@ -445,6 +483,9 @@ def ring_ulysses_flash_attention(
     kv_seq_len = _ring_padded_kv_seq_len(
         s_local, ring_size=ring_size, uly_size=uly_size
     )
+    output_slice_a2a = (
+        ring_output_slice_a2a_enabled() and uly_size > 1 and s_local % 128 == 0
+    )
     op = _ring_ulysses_attention_op(
         outer,
         ring_size,
@@ -454,7 +495,8 @@ def ring_ulysses_flash_attention(
         head_major,
         qk_prescaled,
         kv_seq_len,
-        v_head_major,
+        v_head_major=v_head_major,
+        output_slice_a2a=output_slice_a2a,
     )
     qk_shape = (
         (1, 1, 1, heads, s_local, head_dim)

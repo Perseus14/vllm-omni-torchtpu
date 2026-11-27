@@ -61,6 +61,36 @@ from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
 RING_FIXED_M_ENV = "VLLM_OMNI_TPU_RING_FIXED_M"
 RING_FIXED_M_1PASS_ENV = "VLLM_OMNI_TPU_RING_FIXED_M_1PASS"
 
+
+def _seq_slices(x: jax.Array, split_u: int) -> tuple[jax.Array, ...]:
+    """Slice ``x`` into ``split_u`` equal chunks along sequence axis 2."""
+    if split_u <= 1:
+        return (x,)
+    s_total = x.shape[2]
+    if s_total % split_u != 0:
+        raise ValueError(
+            f"Sequence length {s_total} must divide output_uly_split={split_u}"
+        )
+    s_local = s_total // split_u
+    return tuple(x[:, :, u * s_local : (u + 1) * s_local, :] for u in range(split_u))
+
+
+def _normalize_cast_slices(
+    o_slices: tuple[jax.Array, ...] | list[jax.Array],
+    *,
+    l_slices: tuple[jax.Array, ...] | list[jax.Array] | None = None,
+    dtype: Any,
+) -> tuple[jax.Array, ...]:
+    """Normalize optional unnormalized residual slices and cast to ``dtype``."""
+    if l_slices is None:
+        return tuple(o_u.astype(dtype) for o_u in o_slices)
+    out: list[jax.Array] = []
+    for o_u, l_u in zip(o_slices, l_slices):
+        l_safe = jnp.maximum(l_u, LSE_EPS)
+        out.append(jnp.where(l_u > 0.0, o_u / l_safe, 0.0).astype(dtype))
+    return tuple(out)
+
+
 # Upper bound on |V| across all ring shards ensuring that
 # 2^FIXED_M_RECENTER * S_total * |V| stays well below float32 max (2^128).
 RING_V_MAX_BOUND = 256.0
@@ -271,6 +301,7 @@ def ring_flash_attention_bhsd(
     v_max_bound: float = RING_V_MAX_BOUND,
     v_ok: jax.Array | None = None,
     interpret: bool = False,
+    output_uly_split: int = 1,
     residual_fn: Callable[..., tuple[jax.Array, jax.Array, jax.Array]] = (
         residual_flash_attention_bhsd
     ),
@@ -280,7 +311,17 @@ def ring_flash_attention_bhsd(
     When ``use_fixed_m`` is ``False`` (the default unless
     ``VLLM_OMNI_TPU_RING_FIXED_M=1`` is set), delegates to the PR #38 online
     ring implementation for exact baseline parity.
+    When ``output_uly_split > 1``, returns ``(U, B, H, S_local // U, D)`` in
+    ``q.dtype`` so the caller can exchange ``U`` along major axis 0 via
+    ``lax.all_to_all(..., split_axis=0, concat_axis=0, tiled=True)``.
     """
+    if output_uly_split < 1:
+        raise ValueError(f"output_uly_split must be >= 1, got {output_uly_split}")
+    if output_uly_split > 1 and q.shape[2] % output_uly_split != 0:
+        raise ValueError(
+            f"Query seq len {q.shape[2]} must divide "
+            f"output_uly_split={output_uly_split}"
+        )
     eff_fixed_m = (
         _env_flag(RING_FIXED_M_ENV) if use_fixed_m is None else bool(use_fixed_m)
     )
@@ -315,7 +356,7 @@ def ring_flash_attention_bhsd(
             if extra_online
             else residual_fn
         )
-        return _online_ring_flash_attention_bhsd(
+        out_online = _online_ring_flash_attention_bhsd(
             q,
             k,
             v,
@@ -323,6 +364,9 @@ def ring_flash_attention_bhsd(
             scale=scale,
             residual_fn=online_residual,
         )
+        if output_uly_split <= 1:
+            return out_online
+        return jnp.stack(_seq_slices(out_online, output_uly_split), axis=0)
 
     ring_size = lax.axis_size(ring_axis)
     head_dim = q.shape[-1]
@@ -376,26 +420,44 @@ def ring_flash_attention_bhsd(
 
     if ring_size == 1:
 
-        def _single_uniform(_: None) -> jax.Array:
+        def _single_uniform(_: None) -> tuple[jax.Array, ...]:
             mk_u = jnp.stack([mk_arr[0], jnp.ones_like(mk_arr[0])])
             o_un, _, l_un = _call_residual(q, k, v, uniform=True, mk_in=mk_u)
-            l_safe = jnp.maximum(l_un, LSE_EPS)
-            return jnp.where(l_un > 0.0, o_un / l_safe, 0.0).astype(q.dtype)
+            return _normalize_cast_slices(
+                _seq_slices(o_un, output_uly_split),
+                l_slices=_seq_slices(l_un, output_uly_split),
+                dtype=q.dtype,
+            )
 
-        def _single_hybrid(_: None) -> jax.Array:
+        def _single_hybrid(_: None) -> tuple[jax.Array, ...]:
             o_un, m_un, l_un = _call_residual(q, k, v, uniform=False, mk_in=mk_arr)
-            o_norm, _ = partial_to_lse(o_un, m_un, l_un)
-            return o_norm.astype(q.dtype)
+            if output_uly_split <= 1:
+                o_norm, _ = partial_to_lse(o_un, m_un, l_un)
+                return (o_norm.astype(q.dtype),)
+            parts: list[jax.Array] = []
+            for o_u, m_u, l_u in zip(
+                _seq_slices(o_un, output_uly_split),
+                _seq_slices(m_un, output_uly_split),
+                _seq_slices(l_un, output_uly_split),
+            ):
+                o_norm_u, _ = partial_to_lse(o_u, m_u, l_u)
+                parts.append(o_norm_u.astype(q.dtype))
+            return tuple(parts)
 
-        return lax.cond(all_fixed_global, _single_uniform, _single_hybrid, None)
+        single_parts = lax.cond(all_fixed_global, _single_uniform, _single_hybrid, None)
+        return (
+            single_parts[0]
+            if output_uly_split <= 1
+            else jnp.stack(single_parts, axis=0)
+        )
 
     perm = [(i, (i + 1) % ring_size) for i in range(ring_size)]
 
-    def _accumulate_scan(_: None) -> jax.Array:
+    def _accumulate_scan(_: None) -> tuple[jax.Array, ...]:
         mk_uniform = jnp.stack([mk_arr[0], jnp.ones_like(mk_arr[0])])
         k_cur, v_cur = k, v
-        o_sum: jax.Array | None = None
-        l_sum: jax.Array | None = None
+        o_slices: list[jax.Array] | None = None
+        l_slices: list[jax.Array] | None = None
         for hop in range(ring_size):
             is_last = hop == ring_size - 1
             if not is_last:
@@ -406,24 +468,30 @@ def ring_flash_attention_bhsd(
             o_curr, _, l_curr = _call_residual(
                 q, k_cur, v_cur, uniform=True, mk_in=mk_uniform
             )
-            if o_sum is None or l_sum is None:
-                o_sum = o_curr
-                l_sum = l_curr
+            # Slice per-hop tensors BEFORE summing and return a tuple out of
+            # lax.cond (stacking outside) so XLA fuses per-slice accumulation,
+            # normalization, and bf16 cast without materializing an S_total copy.
+            o_parts = _seq_slices(o_curr, output_uly_split)
+            l_parts = _seq_slices(l_curr, output_uly_split)
+            if o_slices is None or l_slices is None:
+                o_slices = list(o_parts)
+                l_slices = list(l_parts)
             else:
-                o_sum = o_sum + o_curr
-                l_sum = l_sum + l_curr
+                o_slices = [a + b for a, b in zip(o_slices, o_parts)]
+                l_slices = [a + b for a, b in zip(l_slices, l_parts)]
             if not is_last:
                 k_cur, v_cur = k_next, v_next
-        assert o_sum is not None and l_sum is not None
-        l_safe = jnp.maximum(l_sum, LSE_EPS)
-        o_norm = jnp.where(l_sum > 0.0, o_sum / l_safe, 0.0)
-        # Cast inside the lax.cond branch to halve the branch output copy.
-        return o_norm.astype(q.dtype)
+        assert o_slices is not None and l_slices is not None
+        return _normalize_cast_slices(
+            o_slices,
+            l_slices=l_slices,
+            dtype=q.dtype,
+        )
 
-    def _lse_scan(_: None) -> jax.Array:
+    def _lse_scan(_: None) -> tuple[jax.Array, ...]:
         k_cur, v_cur = k, v
-        o_acc: jax.Array | None = None
-        lse_acc: jax.Array | None = None
+        o_slices: list[jax.Array] | None = None
+        lse_slices: list[jax.Array] | None = None
         for hop in range(ring_size):
             is_last = hop == ring_size - 1
             if not is_last:
@@ -432,17 +500,33 @@ def ring_flash_attention_bhsd(
             o_curr, m_curr, l_curr = _call_residual(
                 q, k_cur, v_cur, uniform=False, mk_in=mk_arr
             )
-            o_part, lse_part = partial_to_lse(o_curr, m_curr, l_curr)
-            if o_acc is None or lse_acc is None:
-                o_acc, lse_acc = o_part, lse_part
+            o_parts = _seq_slices(o_curr, output_uly_split)
+            m_parts = _seq_slices(m_curr, output_uly_split)
+            l_parts = _seq_slices(l_curr, output_uly_split)
+            if o_slices is None or lse_slices is None:
+                o_slices, lse_slices = [], []
+                for o_u, m_u, l_u in zip(o_parts, m_parts, l_parts):
+                    op_u, lsep_u = partial_to_lse(o_u, m_u, l_u)
+                    o_slices.append(op_u)
+                    lse_slices.append(lsep_u)
             else:
-                o_acc, lse_acc = merge_partials(o_acc, lse_acc, o_part, lse_part)
+                next_o: list[jax.Array] = []
+                next_lse: list[jax.Array] = []
+                for acc_o, acc_lse, o_u, m_u, l_u in zip(
+                    o_slices, lse_slices, o_parts, m_parts, l_parts
+                ):
+                    op_u, lsep_u = partial_to_lse(o_u, m_u, l_u)
+                    merged_o, merged_lse = merge_partials(acc_o, acc_lse, op_u, lsep_u)
+                    next_o.append(merged_o)
+                    next_lse.append(merged_lse)
+                o_slices, lse_slices = next_o, next_lse
             if not is_last:
                 k_cur, v_cur = k_next, v_next
-        assert o_acc is not None
-        return o_acc.astype(q.dtype)
+        assert o_slices is not None
+        return _normalize_cast_slices(o_slices, dtype=q.dtype)
 
-    return lax.cond(all_fixed_global, _accumulate_scan, _lse_scan, None)
+    out_parts = lax.cond(all_fixed_global, _accumulate_scan, _lse_scan, None)
+    return out_parts[0] if output_uly_split <= 1 else jnp.stack(out_parts, axis=0)
 
 
 def ring_flash_attention_bshd(

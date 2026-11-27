@@ -594,3 +594,62 @@ def test_ring_fixed_m_1pass_strictly_tighter_and_exact(
     )
     ref = _reference_attention_bhsd(q_real, k_real, v_real, scale=scale)
     np.testing.assert_allclose(got_real, ref, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("ring_size", [1, 2])
+@pytest.mark.parametrize("use_fixed_m", [True, False])
+def test_ring_flash_attention_output_uly_split_exact(
+    ring_size: int, use_fixed_m: bool
+) -> None:
+    """``output_uly_split > 1`` splits S_total bit-identically across all branches."""
+    rng = np.random.default_rng(91 if use_fixed_m else 92)
+    b, h, s_per_ring, d = 1, 4, 32, 32
+    s_total = ring_size * s_per_ring
+    q = rng.normal(0.0, 0.5, (b, h, s_total, d)).astype(np.float32)
+    k = rng.normal(0.0, 0.5, (b, h, s_total, d)).astype(np.float32)
+    v = rng.normal(0.0, 0.5, (b, h, s_total, d)).astype(np.float32)
+    if use_fixed_m:
+        # Force hybrid/LSE branch on head 1 so both branches are covered.
+        q[:, 1, : s_per_ring // 2, :] *= 25.0
+        k[:, 1, : s_per_ring // 2, :] *= 20.0
+
+    mesh = _make_mesh(ring_size)
+    spec = PartitionSpec(None, None, "ring", None)
+
+    def _run(split_u: int) -> np.ndarray:
+        @functools.partial(
+            jax.shard_map,
+            mesh=mesh,
+            in_specs=(spec, spec, spec),
+            out_specs=PartitionSpec(None, None, None, "ring", None)
+            if split_u > 1
+            else spec,
+            check_vma=False,
+        )
+        def _fn(q_s, k_s, v_s):
+            return ring_flash_attention_bhsd(
+                q_s,
+                k_s,
+                v_s,
+                ring_axis="ring",
+                scale=1.0 / math.sqrt(d),
+                use_fixed_m=use_fixed_m,
+                output_uly_split=split_u,
+                residual_fn=_cpu_residual_fn,
+            )
+
+        out = jax.jit(_fn)(
+            jnp.asarray(q, dtype=jnp.bfloat16),
+            jnp.asarray(k, dtype=jnp.bfloat16),
+            jnp.asarray(v, dtype=jnp.bfloat16),
+        )
+        return np.asarray(out, dtype=np.float32)
+
+    base = _run(1)
+    split = _run(2)
+    reshaped = (
+        split.reshape(2, b, h, ring_size, s_per_ring // 2, d)
+        .transpose(1, 2, 3, 0, 4, 5)
+        .reshape(b, h, s_total, d)
+    )
+    assert np.array_equal(reshaped, base)
