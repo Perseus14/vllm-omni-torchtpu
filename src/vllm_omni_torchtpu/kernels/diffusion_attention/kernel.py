@@ -389,6 +389,7 @@ def _splash_attention_forward(
     column_heads: tuple[int, int] | None = None,
     emit_residuals: bool = False,
     uniform_fixed_m: bool | None = None,
+    skip_uniform_cond: bool = False,
     disable_bounds_checks: bool | None = None,
     skip_device_barrier: bool | None = None,
     cost_estimate: bool | None = None,
@@ -549,13 +550,16 @@ def _splash_attention_forward(
         )(mk_op, q_op, k_op, v_op)
 
     if use_fixed_m and eff_uniform:
-        all_fixed = jnp.all(mk[1] > 0.5)
-        all_out = lax.cond(
-            all_fixed,
-            lambda op: _invoke(True, True, op),
-            lambda op: _invoke(False, False, op),
-            (mk, q, k, v),
-        )
+        if skip_uniform_cond:
+            all_out = _invoke(True, True, (mk, q, k, v))
+        else:
+            all_fixed = jnp.all(mk[1] > 0.5)
+            all_out = lax.cond(
+                all_fixed,
+                lambda op: _invoke(True, True, op),
+                lambda op: _invoke(True, False, op),
+                (mk, q, k, v),
+            )
     else:
         all_out = _invoke(use_fixed_m, False, (mk, q, k, v))
 
@@ -816,6 +820,7 @@ def residual_flash_attention_bhsd(
     kv_seq_len: int | None = None,
     use_fixed_m: bool = False,
     uniform_fixed_m: bool | None = None,
+    skip_uniform_cond: bool = False,
     mk: jax.Array | None = None,
     qk_prescaled: bool | None = None,
     disable_bounds_checks: bool | None = None,
@@ -893,6 +898,7 @@ def residual_flash_attention_bhsd(
             column_heads=None,
             emit_residuals=True,
             uniform_fixed_m=uniform_fixed_m,
+            skip_uniform_cond=skip_uniform_cond,
             disable_bounds_checks=disable_bounds_checks,
             skip_device_barrier=skip_device_barrier,
             interpret=interpret,

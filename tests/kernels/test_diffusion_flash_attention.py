@@ -126,6 +126,7 @@ def test_g5_bhsd_and_residual_uniform_fixed_m_cpu():
         scale=scale,
         use_fixed_m=True,
         uniform_fixed_m=True,
+        skip_uniform_cond=True,
         interpret=not _on_tpu(),
     )
     o_norm, lse = partial_to_lse(o_un, m, lse_denom)
@@ -137,7 +138,7 @@ def test_g5_bhsd_and_residual_uniform_fixed_m_cpu():
 
 
 def test_g5_uniform_fixed_m_outlier_fallback_cpu():
-    """Uniform fixed-m falls back via lax.cond when any head exceeds gate."""
+    """Uniform fixed-m falls back to hybrid fixed+online via lax.cond on outliers."""
     q, k, v = _inputs(1, 280, 2112, 2, 2, 128, seed=1)
     q = q.at[:, :, 0].multiply(12.0)
     scale = 1.0 / math.sqrt(128)
@@ -151,6 +152,22 @@ def test_g5_uniform_fixed_m_outlier_fallback_cpu():
         interpret=not _on_tpu(),
     )
     _check(out, _reference(q, k, v, scale))
+
+    # Hybrid residual path with mixed heads (head 0 online, head 1 fixed) via mk.
+    qh, kh, vh = (jnp.swapaxes(x, 1, 2) for x in (q, k, v))
+    mk_mixed = jnp.array([[200.0, 20.0], [0.0, 1.0]], dtype=jnp.float32)
+    o_un, m, lse_denom = residual_flash_attention_bhsd(
+        qh,
+        kh,
+        vh,
+        scale=scale,
+        use_fixed_m=True,
+        uniform_fixed_m=False,
+        mk=mk_mixed,
+        interpret=not _on_tpu(),
+    )
+    o_norm, _ = partial_to_lse(o_un, m, lse_denom)
+    _check(jnp.swapaxes(o_norm, 1, 2), _reference(q, k, v, scale))
 
 
 @pytest.mark.tpu_test
