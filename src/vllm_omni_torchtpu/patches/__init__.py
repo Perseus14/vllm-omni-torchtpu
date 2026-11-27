@@ -169,8 +169,28 @@ def apply_omni_model_specific_patches() -> None:
     except Exception as exc:  # pragma: no cover - optional megakernel hook
         logger.warning("Skipping Wan MK-QKV patch due to import/init error: %s", exc)
     _patch_wan_fused_norm_adaln()
-    # Opt-in (VLLM_OMNI_TPU_WAN_MK_FFN); a no-op when unset. After every
-    # other WanTransformerBlock.forward patch, so its norm3 stand-in wins.
+    # Track E opt-in hooks (all default OFF when env vars are unset):
+    from vllm_omni_torchtpu.kernels.megakernels.block_persistent import (
+        patch_wan_scan_blocks,
+    )
+    from vllm_omni_torchtpu.kernels.megakernels.cross_attn_subblock import (
+        patch_wan_cross_attn_subblock,
+    )
+    from vllm_omni_torchtpu.patches.wan_batch_text_encode import (
+        patch_wan_batch_text_encode,
+    )
+    from vllm_omni_torchtpu.patches.wan_nondit_dispatch import (
+        patch_wan_nondit_dispatch,
+    )
+
+    patch_wan_batch_text_encode()
+    patch_wan_nondit_dispatch()
+    patch_wan_cross_attn_subblock()
+    patch_wan_scan_blocks()
+    # Opt-in Track B1/B2/B3 (VLLM_OMNI_TPU_WAN_MK_FFN / WAN_KN_PACK); a no-op
+    # when unset. Registered outermost on WanTransformerBlock.forward so
+    # KN_PACK materializes _tpu_weight_kn_2d before inner block hooks run and
+    # MK_FFN's norm3 stand-in wins.
     from vllm_omni_torchtpu.wan_ffn_megakernel import patch_wan_ffn_megakernel
 
     patch_wan_ffn_megakernel()
