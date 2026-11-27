@@ -145,6 +145,7 @@ def apply_omni_model_specific_patches() -> None:
 
     patch_wan_cross_attn_kv_cache()
     _patch_wan_cross_attn_norm_opt()
+    _patch_wan_norm3_dminor_fence()
     _patch_wan_dit_compiler_options()
 
 
@@ -1681,6 +1682,96 @@ def _patch_wan_cross_attn_norm_opt() -> None:
     logger.info(
         "Applied TPU patch: exact FP32 x*x RMSNorm%s.",
         " and WanCrossAttention.to_q fusion barriers" if use_to_q_barrier else "",
+    )
+
+
+_WAN_NORM3_DMINOR_FENCE_PATCHED = "_tpu_wan_norm3_dminor_fence_patched"
+_WAN_NORM3_DMINOR_FENCED = "_tpu_wan_norm3_dminor_fenced"
+
+
+def _wan_pin_dminor_jax(x: Any) -> Any:
+    """Constrain a 3D activation tensor to D-minor ``(0, 1, 2)`` major-to-minor."""
+    from jax.experimental.layout import Layout, with_layout_constraint
+
+    return with_layout_constraint(x, Layout((0, 1, 2)))
+
+
+@run_once
+def _wan_pin_dminor_op() -> Any:
+    """Build the torch custom op pinning 3D ``(B, S, D)`` activations D-minor."""
+    import jax  # noqa: F401
+    from torch.tpu import pallas
+
+    def wan_pin_dminor(x: jax.Array) -> jax.Array:
+        return _wan_pin_dminor_jax(x)
+
+    op = pallas.jax_op("pallas::wan_pin_dminor", wan_pin_dminor)
+    op.register_fake(lambda x: x.new_empty(x.shape))
+    return op
+
+
+def _patch_wan_norm3_dminor_fence() -> None:
+    """Pin ``WanTransformerBlock.norm3`` D-minor and fence its output from FFN.
+
+    Opt-in via ``VLLM_OMNI_TPU_WAN_NORM3_DMINOR_FENCE=1`` (off by default).
+
+    Root cause (module_1571 / module_1546 XProf + HLO audit):
+    1. Both self- and cross-attention Pallas kernels emit S-minor outputs, so
+       XLA lowers ``attn1.to_out + resid`` and ``attn2.to_out + resid`` in
+       ``{1,2,0}`` (S-minor). That pulls ``norm3`` into ``{0,1}``, triggering
+       three serial exposed SparseCore layout transposes per block: ``SC.2``
+       (``norm3`` S->D before ``ffn_up``), ``SC.1`` (``ffn_down`` D->S for
+       the FFN skip add), and ``SC.cloned.1`` (block output S->D at ``ROOT``).
+    2. Constraining ``norm3`` input to D-minor ``Layout((0, 1, 2))`` (HLO
+       ``{2,1,0}``) keeps ``attn1/2.to_out + resid``, ``norm2``, ``norm3``,
+       ``ffn``, and ``ROOT`` uniformly D-minor (0 SC calls), while fencing
+       ``norm3`` output with ``_optimization_barrier_op()`` stops XLA from
+       recomputing ``norm3`` inside every N-tile of ``ffn_up`` (letting
+       ``ffn_down`` fuse the final residual add in its ``kOutput`` epilogue).
+    """
+    if not env_bool("VLLM_OMNI_TPU_WAN_NORM3_DMINOR_FENCE", False)():
+        return
+
+    from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import (
+        WanTransformerBlock,
+    )
+
+    if getattr(WanTransformerBlock.forward, _WAN_NORM3_DMINOR_FENCE_PATCHED, False):
+        return
+
+    orig_block_forward = WanTransformerBlock.forward
+    WanTransformerBlock._tpu_orig_norm3_dminor_forward = orig_block_forward
+
+    def _fenced_block_forward(self: Any, *args: Any, **kwargs: Any) -> torch.Tensor:
+        norm3 = getattr(self, "norm3", None)
+        if norm3 is not None and not getattr(
+            norm3.forward, _WAN_NORM3_DMINOR_FENCED, False
+        ):
+            orig_norm3_forward = norm3.forward
+
+            def _fenced_norm3_forward(
+                x: torch.Tensor, *norm_args: Any, **norm_kwargs: Any
+            ) -> Any:
+                if x.device.type != "tpu":
+                    return orig_norm3_forward(x, *norm_args, **norm_kwargs)
+                if x.ndim == 3:
+                    x = _wan_pin_dminor_op()(x)
+                out = orig_norm3_forward(x, *norm_args, **norm_kwargs)
+                barrier = _optimization_barrier_op()
+                if isinstance(out, tuple):
+                    return (barrier(out[0]), *out[1:])
+                return barrier(out)
+
+            setattr(_fenced_norm3_forward, _WAN_NORM3_DMINOR_FENCED, True)
+            norm3._tpu_orig_norm3_dminor_forward = orig_norm3_forward
+            norm3.forward = _fenced_norm3_forward
+        return orig_block_forward(self, *args, **kwargs)
+
+    setattr(_fenced_block_forward, _WAN_NORM3_DMINOR_FENCE_PATCHED, True)
+    WanTransformerBlock.forward = _fenced_block_forward
+    logger.info(
+        "Applied TPU patch: WanTransformerBlock.norm3 D-minor layout constraint "
+        "and FFN fusion barrier."
     )
 
 
