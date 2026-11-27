@@ -1379,14 +1379,8 @@ def persistent_ring_flash_attention_uly_split_v3(
                         )
                 _dispatch(_tail)
 
-            @pl.when(jnp.logical_and(wait_remote_here, not dbg_local))
-            def _wait_chunk_recv():
-                k_copies[chunk_idx].wait_recv()
-                v_copies[chunk_idx].wait_recv()
-                if has_tail and chunk_idx == 0:
-                    assert cp_kt is not None and cp_vt is not None
-                    cp_kt.wait_recv()
-                    cp_vt.wait_recv()
+            if not dbg_local:
+                wait_remote_here()
 
             if has_tail:
                 assert kt_rem_hbm is not None and vt_rem_hbm is not None
@@ -1487,34 +1481,45 @@ def persistent_ring_flash_attention_uly_split_v3(
             out_sem = vrefs[vidx + 2]
 
             steps_per_head = uly_size * q_tiles
-            for ci, (lo, hi) in enumerate(head_chunks):
-                chunk_steps = (hi - lo) * steps_per_head
+            total_steps = num_q_heads * steps_per_head
 
-                def _chunk_step(step_in_chunk: Any, _: None, _lo=lo, _ci=ci) -> None:
-                    h_idx = _lo + step_in_chunk // steps_per_head
-                    rem = step_in_chunk % steps_per_head
-                    uq_idx = rem // q_tiles
-                    qi_idx = rem % q_tiles
-                    step_global = _lo * steps_per_head + step_in_chunk
-                    _run_one_q_tile_db(
-                        step_global,
-                        h_idx,
-                        uq_idx,
-                        qi_idx,
-                        q_vmem,
-                        o_sc,
-                        l_sc,
-                        m_sc,
-                        kt_vmem,
-                        vt_vmem,
-                        out_vmem,
-                        dma_sem,
-                        out_sem,
-                        wait_remote_here=(step_in_chunk == 0),
-                        chunk_idx=_ci,
-                    )
+            def _step(step: Any, _: None) -> None:
+                h_idx = step // steps_per_head
+                rem = step % steps_per_head
+                uq_idx = rem // q_tiles
+                qi_idx = rem % q_tiles
 
-                lax.fori_loop(0, chunk_steps, _chunk_step, None)
+                def _waits() -> None:
+                    for ci, (lo, _hi) in enumerate(head_chunks):
+
+                        @pl.when(step == lo * steps_per_head)
+                        def _w(_ci=ci):
+                            k_copies[_ci].wait_recv()
+                            v_copies[_ci].wait_recv()
+                            if has_tail and _ci == 0:
+                                assert cp_kt is not None and cp_vt is not None
+                                cp_kt.wait_recv()
+                                cp_vt.wait_recv()
+
+                _run_one_q_tile_db(
+                    step,
+                    h_idx,
+                    uq_idx,
+                    qi_idx,
+                    q_vmem,
+                    o_sc,
+                    l_sc,
+                    m_sc,
+                    kt_vmem,
+                    vt_vmem,
+                    out_vmem,
+                    dma_sem,
+                    out_sem,
+                    wait_remote_here=_waits,
+                    chunk_idx=0,
+                )
+
+            lax.fori_loop(0, total_steps, _step, None)
 
         vmem_allocs: list[Any] = [
             pltpu.VMEM((bq, head_dim_qk), jnp.bfloat16),
