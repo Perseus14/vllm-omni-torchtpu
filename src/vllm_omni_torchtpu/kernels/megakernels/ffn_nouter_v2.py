@@ -1,0 +1,438 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Flat 2D-grid N-outer 1x-weight-read Wan FFN megakernel pair for TPU v7x.
+
+Improves on ``ffn_nouter.py`` by replacing the Python-unrolled N-chunk loop and
+nested ``emit_pipeline`` with a single flat ``pallas_call(grid=(n_chunks, n_m))``:
+  - Mosaic's pipeline keeps the weight chunk resident across all ``n_m`` steps
+    of each ``ci`` and automatically prefetches ``ci + 1`` when double-buffered,
+    removing pipeline cold-fill/drain restarts and manual DMA ``shalt`` waits.
+  - Compiles one kernel body instead of ``n_chunks`` unrolled copies (~6x faster
+    compile and ~6–14x fewer VLIW bundles for the LP LLO scheduler).
+  - Supports exact FP32 tanh-GELU via ``lax.tanh``, ``lax.logistic(2u)``, or
+    ``1 / (1 + exp2(-2 * log2(e) * u))`` (algebraically identical).
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import functools
+import math
+from typing import Any
+
+import jax
+import jax.numpy as jnp
+from jax import lax
+from jax.experimental import pallas as pl
+from jax.experimental.layout import Layout, with_layout_constraint
+from jax.experimental.pallas import tpu as pltpu
+
+from vllm_omni_torchtpu.kernels.megakernels.ffn_fused import (
+    _GELU_SQRT_2_OVER_PI,
+    _GELU_SQRT_2_OVER_PI_X_C,
+    BF16,
+    F32,
+    NUM_LANES,
+    NUM_SUBLANES,
+)
+from vllm_omni_torchtpu.kernels.wan_norm_adaln import wan_layer_norm_adaln
+
+_SUB_M = 256
+_SUB_N = 256
+_NEG_2_LOG2E = -2.0 * math.log2(math.e)
+
+
+@dataclasses.dataclass(frozen=True)
+class FfnNOuterV2Config:
+    """Tiling and scheduling knobs for flat 2D-grid N-outer FFN."""
+
+    bm_up: int = 256
+    bn_up: int = 2304  # 6 chunks x 22.5 MiB -> fits Buffered(2) = 45 MiB @ bm=256
+    bk_up: int = 1024  # divides 5120 (1024, 1280, 2560, 5120)
+    w_buf_up: int = 2  # 2 = automatic Mosaic weight prefetch; 1 = single-buffered
+    bm_dn: int = 256
+    bn_dn: int = (
+        1280  # 4 chunks x 33.75 MiB (w_buf_dn=1) or 512 (10 chunks, w_buf_dn=2)
+    )
+    bk_dn: int = 1536  # divides 13824 (1536, 2304, 4608, 13824)
+    w_buf_dn: int = 1
+    ep_rows_up: int = 32
+    ep_rows_dn: int = 64
+    vmem_limit_bytes: int = 59 * 1024 * 1024
+    lp_scheduler: bool = True
+    gelu_impl: str = "tanh"  # "tanh" | "logistic" | "exp2"
+    # Optional: fuse LN3+AdaLN3 into W_up or keep standalone wan_layer_norm_adaln
+    fuse_norm: bool = False
+    # Optional: use XLA (K, N) for W_up+GELU and Pallas N-outer for W_dn+gate+res
+    hybrid_xla_up: bool = False
+
+
+DEFAULT_NOUTER_V2_CONFIG = FfnNOuterV2Config()
+
+
+def exact_gelu_f32(y: jax.Array, impl: str = "tanh") -> jax.Array:
+    """100% exact FP32 tanh-GELU ``0.5 * y * (1 + tanh(u))``."""
+    u = y * (F32(_GELU_SQRT_2_OVER_PI) + F32(_GELU_SQRT_2_OVER_PI_X_C) * (y * y))
+    if impl == "logistic":
+        # Exact identity: 0.5 * (1 + tanh(u)) == 1 / (1 + exp(-2u)) == sigmoid(2u)
+        return y * lax.logistic(F32(2.0) * u)
+    if impl == "exp2":
+        # Exact identity using v7x native EUP exp2:
+        # clamp exponent input to avoid +inf*0 edge if |y| is huge, though for
+        # finite y <= 1e4, 1/(1+inf) = 0 -> y*0 = 0 is already exact.
+        e = jnp.exp2(jnp.clip(F32(_NEG_2_LOG2E) * u, F32(-126.0), F32(126.0)))
+        return y * lax.reciprocal(F32(1.0) + e)
+    return F32(0.5) * y * (F32(1.0) + lax.tanh(u))
+
+
+def _up_kernel(
+    x_ref: Any,  # (bm, D) BF16
+    w_ref: Any,  # (D, bn) BF16
+    b_ref: Any,  # (8, bn) FP32
+    g_ref: Any,  # (bm, bn) BF16
+    *,
+    bm: int,
+    bn: int,
+    dim: int,
+    bk: int,
+    ep_rows: int,
+    gelu_impl: str,
+) -> None:
+    n_k = dim // bk
+    for sn in range(0, bn, _SUB_N):
+        b_row = b_ref[0:1, sn : sn + _SUB_N].astype(BF16)
+        for sm in range(0, bm, _SUB_M):
+            acc = lax.dot(
+                x_ref[sm : sm + _SUB_M, 0:bk],
+                w_ref[0:bk, sn : sn + _SUB_N],
+                preferred_element_type=F32,
+            )
+            for ki in range(1, n_k):
+                k_sl = slice(ki * bk, (ki + 1) * bk)
+                acc = acc + lax.dot(
+                    x_ref[sm : sm + _SUB_M, k_sl],
+                    w_ref[k_sl, sn : sn + _SUB_N],
+                    preferred_element_type=F32,
+                )
+            for r_off in range(0, _SUB_M, ep_rows):
+                r_acc = slice(r_off, r_off + ep_rows)
+                r_sl = slice(sm + r_off, sm + r_off + ep_rows)
+                # Match TorchTPU F.linear rounding: bf16(acc) + bf16(bias).
+                h = (acc[r_acc, :].astype(BF16) + b_row).astype(F32)
+                g_ref[r_sl, sn : sn + _SUB_N] = exact_gelu_f32(h, gelu_impl).astype(
+                    BF16
+                )
+
+
+def _dn_kernel(
+    g_ref: Any,  # (bm, F) BF16
+    w_ref: Any,  # (F, bn) BF16
+    b_ref: Any,  # (8, bn) FP32
+    gate_ref: Any,  # (8, bn) FP32
+    x_ref: Any,  # (bm, bn) BF16
+    out_ref: Any,  # (bm, bn) BF16
+    *,
+    bm: int,
+    bn: int,
+    ffn_dim: int,
+    bk: int,
+    ep_rows: int,
+) -> None:
+    n_k = ffn_dim // bk
+    for sn in range(0, bn, _SUB_N):
+        b_row = b_ref[0:1, sn : sn + _SUB_N].astype(BF16)
+        g_row = gate_ref[0:1, sn : sn + _SUB_N]
+        for sm in range(0, bm, _SUB_M):
+            acc = lax.dot(
+                g_ref[sm : sm + _SUB_M, 0:bk],
+                w_ref[0:bk, sn : sn + _SUB_N],
+                preferred_element_type=F32,
+            )
+            for ki in range(1, n_k):
+                k_sl = slice(ki * bk, (ki + 1) * bk)
+                acc = acc + lax.dot(
+                    g_ref[sm : sm + _SUB_M, k_sl],
+                    w_ref[k_sl, sn : sn + _SUB_N],
+                    preferred_element_type=F32,
+                )
+            for r_off in range(0, _SUB_M, ep_rows):
+                r_acc = slice(r_off, r_off + ep_rows)
+                r_sl = slice(sm + r_off, sm + r_off + ep_rows)
+                # Match TorchTPU F.linear rounding: bf16(acc) + bf16(bias),
+                # then FP32 gate multiply and FP32 residual add.
+                o = (acc[r_acc, :].astype(BF16) + b_row).astype(F32) * g_row
+                out_ref[r_sl, sn : sn + _SUB_N] = (
+                    x_ref[r_sl, sn : sn + _SUB_N].astype(F32) + o
+                ).astype(BF16)
+
+
+def _pack_vec(v: jax.Array, dim: int) -> jax.Array:
+    if v.ndim == 1:
+        v = v.reshape(1, 1, dim)
+    elif v.ndim == 2:
+        v = v[:, None, :]
+    elif v.ndim != 3:
+        raise ValueError(f"Expected 1D/2D/3D param, got {v.shape}.")
+    return jnp.broadcast_to(v.astype(F32), (v.shape[0], NUM_SUBLANES, dim))
+
+
+def _cparams(cfg: FfnNOuterV2Config, interpret: bool) -> pltpu.CompilerParams:
+    kw: dict[str, Any] = {
+        "dimension_semantics": ("parallel", "parallel"),
+    }
+    if not interpret:
+        kw["vmem_limit_bytes"] = cfg.vmem_limit_bytes
+        kw["disable_bounds_checks"] = True
+        kw["skip_device_barrier"] = True
+        if cfg.lp_scheduler:
+            kw["flags"] = {"XLA_TPU_FORCE_LP_LLO_SCHEDULER": True}
+    return pltpu.CompilerParams(**kw)
+
+
+def _check_cfg(seq_len: int, dim: int, ffn_dim: int, cfg: FfnNOuterV2Config) -> None:
+    checks = (
+        (seq_len % cfg.bm_up == 0 and cfg.bm_up % _SUB_M == 0, "bm_up"),
+        (ffn_dim % cfg.bn_up == 0 and cfg.bn_up % _SUB_N == 0, "bn_up"),
+        (dim % cfg.bk_up == 0 and cfg.bk_up % NUM_LANES == 0, "bk_up"),
+        (seq_len % cfg.bm_dn == 0 and cfg.bm_dn % _SUB_M == 0, "bm_dn"),
+        (dim % cfg.bn_dn == 0 and cfg.bn_dn % _SUB_N == 0, "bn_dn"),
+        (ffn_dim % cfg.bk_dn == 0 and cfg.bk_dn % NUM_LANES == 0, "bk_dn"),
+        (_SUB_M % cfg.ep_rows_up == 0 and cfg.ep_rows_up % NUM_SUBLANES == 0, "ep_up"),
+        (_SUB_M % cfg.ep_rows_dn == 0 and cfg.ep_rows_dn % NUM_SUBLANES == 0, "ep_dn"),
+        (cfg.gelu_impl in ("tanh", "logistic", "exp2"), "gelu_impl"),
+    )
+    for ok, name in checks:
+        if not ok:
+            raise ValueError(f"wan_ffn_nouter_v2: bad {name} in {cfg}.")
+
+
+@functools.partial(jax.jit, static_argnames=("eps", "cfg", "interpret"))
+def wan_ffn_up_v2(
+    x: jax.Array,
+    scale: jax.Array,
+    shift: jax.Array,
+    w_up: jax.Array,
+    b_up: jax.Array,
+    *,
+    eps: float,
+    cfg: FfnNOuterV2Config = DEFAULT_NOUTER_V2_CONFIG,
+    interpret: bool = False,
+) -> jax.Array:
+    """``gelu_tanh(W_up(AdaLN3(LN3(x))) + b_up)`` via flat 2D-grid Pallas."""
+    batch, seq_len, dim = x.shape
+    ffn_dim = b_up.shape[-1]
+    _check_cfg(seq_len, dim, ffn_dim, cfg)
+
+    if not interpret:
+        x = with_layout_constraint(x, Layout((0, 1, 2)))
+
+    xn = wan_layer_norm_adaln(
+        x,
+        scale,
+        shift,
+        eps=eps,
+        has_adaln=True,
+        has_weight=False,
+        has_bias=False,
+        interpret=interpret,
+    )
+
+    if cfg.hybrid_xla_up:
+        w2d = (
+            jnp.transpose(w_up, (1, 0, 2)).reshape(dim, ffn_dim)
+            if w_up.ndim == 3
+            else w_up
+        )
+        h = jnp.einsum("bsk,kn->bsn", xn, w2d) + b_up
+        hf = h.astype(F32)
+        u = hf * (F32(_GELU_SQRT_2_OVER_PI) + F32(_GELU_SQRT_2_OVER_PI_X_C) * (hf * hf))
+        acc_mode = getattr(getattr(lax, "AccuracyMode", None), "HIGHEST", None)
+        t = lax.tanh(u, accuracy=acc_mode) if acc_mode is not None else lax.tanh(u)
+        g = (F32(0.5) * hf * (F32(1.0) + t)).astype(x.dtype)
+        return lax.optimization_barrier(g)
+
+    chunk_packed = w_up.ndim == 3
+    n_chunks = ffn_dim // cfg.bn_up
+    n_m = seq_len // cfg.bm_up
+    b_up_8 = jnp.broadcast_to(
+        b_up.reshape(1, ffn_dim).astype(F32), (NUM_SUBLANES, ffn_dim)
+    )
+    w_mode = pl.Buffered(cfg.w_buf_up)
+    if chunk_packed:
+        w_spec = pl.BlockSpec(
+            (None, dim, cfg.bn_up), lambda ci, mi: (ci, 0, 0), pipeline_mode=w_mode
+        )
+    else:
+        w_spec = pl.BlockSpec(
+            (dim, cfg.bn_up), lambda ci, mi: (0, ci), pipeline_mode=w_mode
+        )
+
+    cparams = _cparams(cfg, interpret)
+
+    def _run_one(xn_2d: jax.Array) -> jax.Array:
+        return pl.pallas_call(
+            functools.partial(
+                _up_kernel,
+                bm=cfg.bm_up,
+                bn=cfg.bn_up,
+                dim=dim,
+                bk=cfg.bk_up,
+                ep_rows=cfg.ep_rows_up,
+                gelu_impl=cfg.gelu_impl,
+            ),
+            out_shape=jax.ShapeDtypeStruct((seq_len, ffn_dim), x.dtype),
+            grid=(n_chunks, n_m),
+            in_specs=[
+                pl.BlockSpec((cfg.bm_up, dim), lambda ci, mi: (mi, 0)),
+                w_spec,
+                pl.BlockSpec((NUM_SUBLANES, cfg.bn_up), lambda ci, mi: (0, ci)),
+            ],
+            out_specs=pl.BlockSpec((cfg.bm_up, cfg.bn_up), lambda ci, mi: (mi, ci)),
+            compiler_params=cparams,
+            interpret=interpret,
+            name="wan_ffn_up_v2",
+        )(xn_2d, w_up, b_up_8)
+
+    g = _run_one(xn[0])[None] if batch == 1 else jax.vmap(_run_one)(xn)
+    if not interpret:
+        g = with_layout_constraint(g, Layout((0, 1, 2)))
+    return g
+
+
+@functools.partial(jax.jit, static_argnames=("cfg", "interpret"))
+def wan_ffn_dn_v2(
+    g: jax.Array,
+    x_res: jax.Array,
+    gate: jax.Array,
+    w_dn: jax.Array,
+    b_dn: jax.Array,
+    *,
+    cfg: FfnNOuterV2Config = DEFAULT_NOUTER_V2_CONFIG,
+    interpret: bool = False,
+) -> jax.Array:
+    """``x_res + gate * (g @ W_dn + b_dn)`` via flat 2D-grid Pallas."""
+    batch, seq_len, ffn_dim = g.shape
+    dim = x_res.shape[-1]
+    _check_cfg(seq_len, dim, ffn_dim, cfg)
+
+    if not interpret:
+        g = with_layout_constraint(g, Layout((0, 1, 2)))
+        x_res = with_layout_constraint(x_res, Layout((0, 1, 2)))
+
+    chunk_packed = w_dn.ndim == 3
+    n_chunks = dim // cfg.bn_dn
+    n_m = seq_len // cfg.bm_dn
+    gate_b = _pack_vec(gate, dim)
+    b_dn_8 = jnp.broadcast_to(b_dn.reshape(1, dim).astype(F32), (NUM_SUBLANES, dim))
+    w_mode = pl.Buffered(cfg.w_buf_dn)
+    if chunk_packed:
+        w_spec = pl.BlockSpec(
+            (None, ffn_dim, cfg.bn_dn), lambda ci, mi: (ci, 0, 0), pipeline_mode=w_mode
+        )
+    else:
+        w_spec = pl.BlockSpec(
+            (ffn_dim, cfg.bn_dn), lambda ci, mi: (0, ci), pipeline_mode=w_mode
+        )
+
+    cparams = _cparams(cfg, interpret)
+
+    def _run_one(g_2d: jax.Array, x_2d: jax.Array, gate_2d: jax.Array) -> jax.Array:
+        return pl.pallas_call(
+            functools.partial(
+                _dn_kernel,
+                bm=cfg.bm_dn,
+                bn=cfg.bn_dn,
+                ffn_dim=ffn_dim,
+                bk=cfg.bk_dn,
+                ep_rows=cfg.ep_rows_dn,
+            ),
+            out_shape=jax.ShapeDtypeStruct((seq_len, dim), x_res.dtype),
+            grid=(n_chunks, n_m),
+            in_specs=[
+                pl.BlockSpec((cfg.bm_dn, ffn_dim), lambda ci, mi: (mi, 0)),
+                w_spec,
+                pl.BlockSpec((NUM_SUBLANES, cfg.bn_dn), lambda ci, mi: (0, ci)),
+                pl.BlockSpec((NUM_SUBLANES, cfg.bn_dn), lambda ci, mi: (0, ci)),
+                pl.BlockSpec((cfg.bm_dn, cfg.bn_dn), lambda ci, mi: (mi, ci)),
+            ],
+            out_specs=pl.BlockSpec((cfg.bm_dn, cfg.bn_dn), lambda ci, mi: (mi, ci)),
+            compiler_params=cparams,
+            interpret=interpret,
+            name="wan_ffn_dn_v2",
+        )(g_2d, w_dn, b_dn_8, gate_2d, x_2d)
+
+    if batch == 1:
+        out = _run_one(g[0], x_res[0], gate_b[0])[None]
+    else:
+        gate_in = jnp.broadcast_to(gate_b, (batch, NUM_SUBLANES, dim))
+        out = jax.vmap(_run_one)(g, x_res, gate_in)
+    if not interpret:
+        out = with_layout_constraint(out, Layout((0, 1, 2)))
+    return out
+
+
+@functools.partial(jax.jit, static_argnames=("eps", "cfg", "interpret"))
+def wan_ffn_nouter_v2(
+    x: jax.Array,
+    scale: jax.Array,
+    shift: jax.Array,
+    gate: jax.Array,
+    w_up: jax.Array,
+    b_up: jax.Array,
+    w_dn: jax.Array,
+    b_dn: jax.Array,
+    *,
+    eps: float,
+    cfg: FfnNOuterV2Config = DEFAULT_NOUTER_V2_CONFIG,
+    interpret: bool = False,
+) -> jax.Array:
+    """Full FFN sub-block via flat 2D-grid N-outer pair."""
+    g = wan_ffn_up_v2(
+        x, scale, shift, w_up, b_up, eps=eps, cfg=cfg, interpret=interpret
+    )
+    return wan_ffn_dn_v2(g, x, gate, w_dn, b_dn, cfg=cfg, interpret=interpret)
+
+
+@functools.cache
+def wan_ffn_nouter_v2_op(
+    cfg: FfnNOuterV2Config = DEFAULT_NOUTER_V2_CONFIG,
+    chunk_packed: bool = True,
+) -> Any:
+    """Builds the torch custom op wrapping ``wan_ffn_nouter_v2``."""
+    from torch.tpu import pallas
+
+    def _fn(
+        x: jax.Array,
+        scale: jax.Array,
+        shift: jax.Array,
+        gate: jax.Array,
+        w_up: jax.Array,
+        b_up: jax.Array,
+        w_dn: jax.Array,
+        b_dn: jax.Array,
+        eps: float,
+    ) -> jax.Array:
+        return wan_ffn_nouter_v2(
+            x, scale, shift, gate, w_up, b_up, w_dn, b_dn, eps=eps, cfg=cfg
+        )
+
+    tag = "ck" if chunk_packed else "kn"
+    name = (
+        f"pallas::wan_ffn_v2_{tag}_u{cfg.bm_up}x{cfg.bn_up}x{cfg.bk_up}b{cfg.w_buf_up}"
+        f"_d{cfg.bm_dn}x{cfg.bn_dn}x{cfg.bk_dn}b{cfg.w_buf_dn}_{cfg.gelu_impl}"
+        f"_hx{int(cfg.hybrid_xla_up)}"
+    )
+    op = pallas.jax_op(name, _fn)
+    op.register_fake(lambda x, *_: x.new_empty(x.shape))
+    return op

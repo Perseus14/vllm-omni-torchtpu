@@ -169,6 +169,11 @@ def apply_omni_model_specific_patches() -> None:
     except Exception as exc:  # pragma: no cover - optional megakernel hook
         logger.warning("Skipping Wan MK-QKV patch due to import/init error: %s", exc)
     _patch_wan_fused_norm_adaln()
+    # Opt-in (VLLM_OMNI_TPU_WAN_MK_FFN); a no-op when unset. After every
+    # other WanTransformerBlock.forward patch, so its norm3 stand-in wins.
+    from vllm_omni_torchtpu.wan_ffn_megakernel import patch_wan_ffn_megakernel
+
+    patch_wan_ffn_megakernel()
     _patch_wan_dit_compiler_options()
 
 
