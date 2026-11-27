@@ -166,5 +166,52 @@ def _run(kn, *args):
     return (h + o * gate).astype(x.dtype)
 
 
+def _lin_f32(x, w_nk, b):
+    return jnp.einsum(
+        "bsk,nk->bsn",
+        x.astype(jnp.float32),
+        w_nk.astype(jnp.float32),
+        precision=lax.Precision.HIGHEST,
+    ) + b.astype(jnp.float32)
+
+
+def _exact_gelu_f32(hf):
+    u = hf * (
+        jnp.float32(ffn_fused._GELU_SQRT_2_OVER_PI)
+        + jnp.float32(ffn_fused._GELU_SQRT_2_OVER_PI_X_C) * (hf * hf)
+    )
+    acc_mode = getattr(getattr(lax, "AccuracyMode", None), "HIGHEST", None)
+    t = lax.tanh(u, accuracy=acc_mode) if acc_mode is not None else lax.tanh(u)
+    return jnp.float32(0.5) * hf * (jnp.float32(1.0) + t)
+
+
+def _run_f32(*args):
+    if CASE == "ffn_up":
+        x, w_nk, _, b = args
+        return _exact_gelu_f32(_lin_f32(x, w_nk, b))
+    if CASE == "ffn_dn":
+        g, x, gate, w_nk, _, b = args
+        o = _lin_f32(g, w_nk, b)
+        return x.astype(jnp.float32) + o * gate.astype(jnp.float32)
+    if CASE == "ffn_pair":
+        x, gate, wu_nk, _, bu, wd_nk, _, bd = args
+        g = _exact_gelu_f32(_lin_f32(x, wu_nk, bu))
+        o = _lin_f32(g, wd_nk, bd)
+        return x.astype(jnp.float32) + o * gate.astype(jnp.float32)
+    if CASE in ("qkv", "sq5120"):
+        x, w_nk, _, b = args
+        return _lin_f32(x, w_nk, b)
+    x, gate, wq_nk, _, bq, wo_nk, _, bo, wu_nk, _, bu, wd_nk, _, bd = args
+    scale = jnp.float32(jnp.bfloat16(0.01))
+    y = _lin_f32(x, wq_nk, bq)
+    h = x.astype(jnp.float32) + y[:, :, :5120] * scale
+    for _ in range(3):
+        h = h + _lin_f32(h, wo_nk, bo) * scale
+    g = _exact_gelu_f32(_lin_f32(h, wu_nk, bu))
+    o = _lin_f32(g, wd_nk, bd)
+    return h + o * gate.astype(jnp.float32)
+
+
 baseline = _per_core(lambda *a: _run(False, *a))
 candidate = _per_core(lambda *a: _run(True, *a))
+reference_fp32 = _per_core(_run_f32)

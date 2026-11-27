@@ -148,11 +148,14 @@ def _dn_kernel(
     ffn_dim: int,
     bk: int,
     ep_rows: int,
+    gate_is_bf16: bool = False,
 ) -> None:
     n_k = ffn_dim // bk
     for sn in range(0, bn, _SUB_N):
         b_row = b_ref[0:1, sn : sn + _SUB_N].astype(BF16)
         g_row = gate_ref[0:1, sn : sn + _SUB_N]
+        if gate_is_bf16:
+            g_row = g_row.astype(BF16)
         for sm in range(0, bm, _SUB_M):
             acc = lax.dot(
                 g_ref[sm : sm + _SUB_M, 0:bk],
@@ -169,12 +172,19 @@ def _dn_kernel(
             for r_off in range(0, _SUB_M, ep_rows):
                 r_acc = slice(r_off, r_off + ep_rows)
                 r_sl = slice(sm + r_off, sm + r_off + ep_rows)
-                # Match TorchTPU F.linear rounding: bf16(acc) + bf16(bias),
-                # then FP32 gate multiply and FP32 residual add.
-                o = (acc[r_acc, :].astype(BF16) + b_row).astype(F32) * g_row
-                out_ref[r_sl, sn : sn + _SUB_N] = (
-                    x_ref[r_sl, sn : sn + _SUB_N].astype(F32) + o
-                ).astype(BF16)
+                # Match TorchTPU F.linear rounding: bf16(acc) + bf16(bias).
+                lin = acc[r_acc, :].astype(BF16) + b_row
+                if gate_is_bf16:
+                    # Match native BF16 TorchTPU graph (bf16 mul -> bf16 add).
+                    out_ref[r_sl, sn : sn + _SUB_N] = (
+                        x_ref[r_sl, sn : sn + _SUB_N] + lin * g_row
+                    )
+                else:
+                    # Match FP32 gate promotion (f32 mul -> f32 add -> bf16).
+                    o = lin.astype(F32) * g_row
+                    out_ref[r_sl, sn : sn + _SUB_N] = (
+                        x_ref[r_sl, sn : sn + _SUB_N].astype(F32) + o
+                    ).astype(BF16)
 
 
 def _pack_vec(v: jax.Array, dim: int) -> jax.Array:
@@ -333,6 +343,8 @@ def wan_ffn_dn_v2(
     chunk_packed = w_dn.ndim == 3
     n_chunks = dim // cfg.bn_dn
     n_m = seq_len // cfg.bm_dn
+    # Inspect dtype before _pack_vec widens gate to F32 for the (8, bn) BlockSpec.
+    gate_is_bf16 = gate.dtype == BF16
     gate_b = _pack_vec(gate, dim)
     b_dn_8 = jnp.broadcast_to(b_dn.reshape(1, dim).astype(F32), (NUM_SUBLANES, dim))
     w_mode = pl.Buffered(cfg.w_buf_dn)
@@ -356,6 +368,7 @@ def wan_ffn_dn_v2(
                 ffn_dim=ffn_dim,
                 bk=cfg.bk_dn,
                 ep_rows=cfg.ep_rows_dn,
+                gate_is_bf16=gate_is_bf16,
             ),
             out_shape=jax.ShapeDtypeStruct((seq_len, dim), x_res.dtype),
             grid=(n_chunks, n_m),
