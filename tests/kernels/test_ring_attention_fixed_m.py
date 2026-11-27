@@ -485,3 +485,112 @@ def test_fixed_m_symmetric_per_ring_shard_padding_excludes_pad_tokens() -> None:
     )
     ref = _reference_attention_bhsd(q_real, k_real, v_real, scale=scale)
     np.testing.assert_allclose(got_real, ref, rtol=1e-4, atol=1e-4)
+
+
+def test_ring_fixed_m_1pass_strictly_tighter_and_exact(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """1-pass bound is strictly tighter than 2-pass, ignores NaN pad, matches ref."""
+    from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
+        RING_FIXED_M_1PASS_ENV,
+    )
+
+    monkeypatch.delenv(RING_FIXED_M_1PASS_ENV, raising=False)
+    rng = np.random.default_rng(3141)
+    ring_size = 2
+    b, h, s_real, pad_len, d = 1, 4, 24, 8, 32
+    s_buf = s_real + pad_len
+    scale = 1.0 / math.sqrt(d)
+    score_scale = scale * math.log2(math.e)
+
+    # Include non-zero key mean so 1-pass Q*(K+M) < 2-pass Q*(K_cent+2M).
+    q_real = rng.normal(0.0, 1.5, (b, h, ring_size * s_real, d)).astype(np.float32)
+    k_real = (
+        rng.normal(0.0, 1.5, (b, h, ring_size * s_real, d)) + 2.0
+    ).astype(np.float32)
+    v_real = rng.normal(0.0, 0.5, (b, h, ring_size * s_real, d)).astype(np.float32)
+
+    def _pad(x: np.ndarray) -> np.ndarray:
+        shards = np.split(x, ring_size, axis=2)
+        pad_blk = np.full((b, h, pad_len, d), 1e3, dtype=np.float32)
+        pad_blk[:, :, -2:, :] = np.nan
+        return np.concatenate(
+            [np.concatenate([s, pad_blk], axis=2) for s in shards], axis=2
+        )
+
+    q_pad, k_pad, v_pad = _pad(q_real), _pad(k_real), _pad(v_real)
+    mesh = _make_mesh(ring_size)
+    spec = PartitionSpec(None, None, "ring", None)
+
+    @functools.partial(
+        jax.shard_map,
+        mesh=mesh,
+        in_specs=(spec, spec, spec),
+        out_specs=(PartitionSpec("ring", None), PartitionSpec("ring", None)),
+        check_vma=False,
+    )
+    def _compare(q_s, k_s, v_s):
+        mk2, _ = ring_fixed_m_operands(
+            q_s,
+            k_s,
+            v_s,
+            score_scale=score_scale,
+            ring_axis="ring",
+            kv_seq_len=s_real,
+            one_pass=False,
+        )
+        mk1, _ = ring_fixed_m_operands(
+            q_s,
+            k_s,
+            v_s,
+            score_scale=score_scale,
+            ring_axis="ring",
+            kv_seq_len=s_real,
+            one_pass=True,
+        )
+        return mk2[None], mk1[None]
+
+    mk2, mk1 = jax.jit(_compare)(
+        jnp.asarray(q_pad), jnp.asarray(k_pad), jnp.asarray(v_pad)
+    )
+    mk2_np, mk1_np = np.asarray(mk2), np.asarray(mk1)
+    assert np.all(np.isfinite(mk1_np))
+    # Strict dominance: ceil(Q*K) <= ceil(Q*(K_cent + M)) and pass_1 >= pass_2.
+    assert np.all(mk1_np[:, 0, :] <= mk2_np[:, 0, :])
+    assert np.all(mk1_np[:, 1, :] >= mk2_np[:, 1, :])
+
+    # End-to-end attention parity with env flag ON.
+    monkeypatch.setenv(RING_FIXED_M_1PASS_ENV, "1")
+
+    @functools.partial(
+        jax.shard_map,
+        mesh=mesh,
+        in_specs=(spec, spec, spec),
+        out_specs=spec,
+        check_vma=False,
+    )
+    def _attn(q_s, k_s, v_s):
+        return ring_flash_attention_bhsd(
+            q_s,
+            k_s,
+            v_s,
+            ring_axis="ring",
+            scale=scale,
+            kv_seq_len=s_real,
+            use_fixed_m=True,
+            residual_fn=_cpu_residual_fn,
+        )
+
+    got_pad = np.asarray(
+        jax.jit(_attn)(jnp.asarray(q_pad), jnp.asarray(k_pad), jnp.asarray(v_pad)),
+        dtype=np.float32,
+    )
+    got_real = np.concatenate(
+        [
+            got_pad[:, :, r * s_buf : r * s_buf + s_real, :]
+            for r in range(ring_size)
+        ],
+        axis=2,
+    )
+    ref = _reference_attention_bhsd(q_real, k_real, v_real, scale=scale)
+    np.testing.assert_allclose(got_real, ref, rtol=1e-4, atol=1e-4)

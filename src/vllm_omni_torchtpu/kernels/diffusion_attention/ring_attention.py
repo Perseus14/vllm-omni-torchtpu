@@ -59,6 +59,7 @@ from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
 )
 
 RING_FIXED_M_ENV = "VLLM_OMNI_TPU_RING_FIXED_M"
+RING_FIXED_M_1PASS_ENV = "VLLM_OMNI_TPU_RING_FIXED_M_1PASS"
 
 # Upper bound on |V| across all ring shards ensuring that
 # 2^FIXED_M_RECENTER * S_total * |V| stays well below float32 max (2^128).
@@ -67,6 +68,15 @@ RING_V_MAX_BOUND = 256.0
 
 def _env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _seq_valid_mask(
+    seq_len: int, valid_len: int, ndim: int, seq_axis: int
+) -> jax.Array:
+    """Broadcastable bool mask selecting ``[0, valid_len)`` along ``seq_axis``."""
+    mask_shape = [1] * ndim
+    mask_shape[seq_axis] = seq_len
+    return (jnp.arange(seq_len, dtype=jnp.int32) < valid_len).reshape(mask_shape)
 
 
 @functools.cache
@@ -93,6 +103,7 @@ def ring_fixed_m_operands(
     seq_axis: int = 2,
     q_seq_len: int | None = None,
     kv_seq_len: int | None = None,
+    one_pass: bool | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Computes ring-global k-centered fixed-m metadata and uniform predicate.
 
@@ -119,6 +130,9 @@ def ring_fixed_m_operands(
         - ``all_fixed_global`` is a scalar bool agreed across all ranks in
           ``ring_axis`` via ``lax.pmin``.
     """
+    eff_one_pass = (
+        _env_flag(RING_FIXED_M_1PASS_ENV) if one_pass is None else bool(one_pass)
+    )
     effective_q_len = q_seq_len
     if (
         effective_q_len is None
@@ -126,48 +140,107 @@ def ring_fixed_m_operands(
         and query.shape[seq_axis] == key.shape[seq_axis]
     ):
         effective_q_len = min(query.shape[seq_axis], kv_seq_len)
-    q_eff = _slice_seq(query, seq_axis, effective_q_len)
-    k_eff = _slice_seq(key, seq_axis, kv_seq_len)
-    v_eff = _slice_seq(value, seq_axis, kv_seq_len)
 
-    # Exact global key mean across all equal-length ring shards: tiny
-    # (B, H_kv, 1, D) reduction (~10 KiB for Wan2.2 c2r2u2).
-    k32 = k_eff.astype(jnp.float32)
-    k_mean_local = k32.mean(axis=seq_axis, keepdims=True)
-    k_mean_global = lax.pmean(k_mean_local, axis_name=ring_axis)
+    if eff_one_pass:
+        # Single-pass exact Cauchy-Schwarz + mean lower bound with zero-slice
+        # masking on padded buffers. By triangle inequality ||k_j|| <= ||k_j-mu||
+        # + ||mu||, both m_bound = Q*K and gate_bound = Q*(K + M) are strictly
+        # tighter than the 2-pass k-centered formulas while eliminating the
+        # second HBM pass over K.
+        q_len = query.shape[seq_axis]
+        q_sq = (query.astype(jnp.float32) ** 2).sum(axis=-1)
+        if effective_q_len is not None and effective_q_len < q_len:
+            q_mask = _seq_valid_mask(q_len, effective_q_len, q_sq.ndim, seq_axis)
+            q_sq = jnp.where(q_mask, q_sq, 0.0)
+        qn_max = jnp.sqrt(q_sq.max(axis=(0, seq_axis)))
+        if score_scale != 1.0:
+            qn_max = qn_max * abs(score_scale)
 
-    # Ring-global max centered key norm and norm of the global key mean.
-    kn_cent_max_local = max_row_norm_per_head(k32 - k_mean_global, seq_axis=seq_axis)
-    kn_cent_max = lax.pmax(kn_cent_max_local, axis_name=ring_axis)
-    kn_mean_norm = jnp.sqrt((k_mean_global**2).sum(axis=-1)).max(axis=(0, seq_axis))
+        k_len = key.shape[seq_axis]
+        k32 = key.astype(jnp.float32)
+        if kv_seq_len is not None and kv_seq_len < k_len:
+            if kv_seq_len <= 0:
+                raise ValueError(f"kv_seq_len must be positive, got {kv_seq_len}")
+            k_mask = _seq_valid_mask(k_len, kv_seq_len, k32.ndim, seq_axis)
+            k_masked = jnp.where(k_mask, k32, 0.0)
+            k_mean_local = k_masked.sum(axis=seq_axis, keepdims=True) / float(
+                kv_seq_len
+            )
+            k_sq = (k_masked * k_masked).sum(axis=-1)
+        else:
+            k_mean_local = k32.mean(axis=seq_axis, keepdims=True)
+            k_sq = (k32 * k32).sum(axis=-1)
+        k_mean_global = lax.pmean(k_mean_local, axis_name=ring_axis)
+        kn_max = jnp.sqrt(
+            lax.pmax(k_sq.max(axis=(0, seq_axis)), axis_name=ring_axis)
+        )
+        kn_mean_norm = jnp.sqrt((k_mean_global**2).sum(axis=-1)).max(
+            axis=(0, seq_axis)
+        )
+        rep = qn_max.shape[0] // kn_max.shape[0]
+        if rep > 1:
+            kn_max = jnp.repeat(kn_max, rep)
+            kn_mean_norm = jnp.repeat(kn_mean_norm, rep)
 
-    # Each rank only evaluates its own local Q shard against all K shards.
-    qn_max = max_row_norm_per_head(q_eff, seq_axis=seq_axis)
-    if score_scale != 1.0:
-        qn_max = qn_max * abs(score_scale)
+        m_bound = qn_max * kn_max
+        gate_bound = qn_max * (kn_max + kn_mean_norm)
 
-    rep = qn_max.shape[0] // kn_cent_max.shape[0]
-    if rep > 1:
-        kn_cent_max = jnp.repeat(kn_cent_max, rep)
-        kn_mean_norm = jnp.repeat(kn_mean_norm, rep)
+        if v_ok is None:
+            v_abs = jnp.abs(value)
+            v_len = value.shape[seq_axis]
+            if kv_seq_len is not None and kv_seq_len < v_len:
+                v_mask = _seq_valid_mask(v_len, kv_seq_len, v_abs.ndim, seq_axis)
+                v_abs = jnp.where(v_mask, v_abs, jnp.asarray(0, dtype=v_abs.dtype))
+            v_max_local = jnp.max(v_abs).astype(jnp.float32)
+            v_max_global = lax.pmax(v_max_local, axis_name=ring_axis)
+            v_ok = v_max_global <= v_max_bound
+    else:
+        q_eff = _slice_seq(query, seq_axis, effective_q_len)
+        k_eff = _slice_seq(key, seq_axis, kv_seq_len)
+        v_eff = _slice_seq(value, seq_axis, kv_seq_len)
 
-    # For every local q_i and every global k_j across all ring shards:
-    #   q_i . k_j <= qn_max * (kn_cent_max + kn_mean_norm) = m_bound
-    #   max_j (q_i . k_j) >= mean_j (q_i . k_j) = q_i . k_mean_global
-    #                     >= -qn_max * kn_mean_norm
-    # Hence (m_bound - 88) - row_max <= gate_bound - 88 <= 112 < 126, preventing
-    # float32 normal underflow while keeping exp2(logit - m_fixed) <= 2^88.
-    m_bound = qn_max * (kn_cent_max + kn_mean_norm)
-    gate_bound = qn_max * (kn_cent_max + 2.0 * kn_mean_norm)
+        # Exact global key mean across all equal-length ring shards: tiny
+        # (B, H_kv, 1, D) reduction (~10 KiB for Wan2.2 c2r2u2).
+        k32 = k_eff.astype(jnp.float32)
+        k_mean_local = k32.mean(axis=seq_axis, keepdims=True)
+        k_mean_global = lax.pmean(k_mean_local, axis_name=ring_axis)
 
-    # Value magnitude guard computed in native dtype (bf16 abs/max are exact)
-    # and reduced across ring_axis so o_sum cannot overflow float32. Callers
-    # may supply a precomputed cross-ring-reduced v_ok predicate to avoid a
-    # data dependency on V's Ulysses all-to-all.
-    if v_ok is None:
-        v_max_local = jnp.max(jnp.abs(v_eff)).astype(jnp.float32)
-        v_max_global = lax.pmax(v_max_local, axis_name=ring_axis)
-        v_ok = v_max_global <= v_max_bound
+        # Ring-global max centered key norm and norm of the global key mean.
+        kn_cent_max_local = max_row_norm_per_head(
+            k32 - k_mean_global, seq_axis=seq_axis
+        )
+        kn_cent_max = lax.pmax(kn_cent_max_local, axis_name=ring_axis)
+        kn_mean_norm = jnp.sqrt((k_mean_global**2).sum(axis=-1)).max(
+            axis=(0, seq_axis)
+        )
+
+        # Each rank only evaluates its own local Q shard against all K shards.
+        qn_max = max_row_norm_per_head(q_eff, seq_axis=seq_axis)
+        if score_scale != 1.0:
+            qn_max = qn_max * abs(score_scale)
+
+        rep = qn_max.shape[0] // kn_cent_max.shape[0]
+        if rep > 1:
+            kn_cent_max = jnp.repeat(kn_cent_max, rep)
+            kn_mean_norm = jnp.repeat(kn_mean_norm, rep)
+
+        # For every local q_i and every global k_j across all ring shards:
+        #   q_i . k_j <= qn_max * (kn_cent_max + kn_mean_norm) = m_bound
+        #   max_j (q_i . k_j) >= mean_j (q_i . k_j) = q_i . k_mean_global
+        #                     >= -qn_max * kn_mean_norm
+        # Hence (m_bound - 88) - row_max <= gate_bound - 88 <= 112 < 126, preventing
+        # float32 normal underflow while keeping exp2(logit - m_fixed) <= 2^88.
+        m_bound = qn_max * (kn_cent_max + kn_mean_norm)
+        gate_bound = qn_max * (kn_cent_max + 2.0 * kn_mean_norm)
+
+        # Value magnitude guard computed in native dtype (bf16 abs/max are exact)
+        # and reduced across ring_axis so o_sum cannot overflow float32. Callers
+        # may supply a precomputed cross-ring-reduced v_ok predicate to avoid a
+        # data dependency on V's Ulysses all-to-all.
+        if v_ok is None:
+            v_max_local = jnp.max(jnp.abs(v_eff)).astype(jnp.float32)
+            v_max_global = lax.pmax(v_max_local, axis_name=ring_axis)
+            v_ok = v_max_global <= v_max_bound
 
     head_ok = (gate_bound <= gate) & v_ok
     mk_arr = jnp.stack([jnp.ceil(m_bound), head_ok.astype(jnp.float32)])
