@@ -1271,8 +1271,24 @@ def persistent_ring_flash_attention_uly_split_v3(
                 cp_kt_l = cp_vt_l = None
             cp_q.wait()
             q_tile = q_vmem
+            is_fixed_h = mk_ref[1, h_idx] > 0.5
 
-            def _kv_pipe_body(k_tile_ref, v_tile_ref):
+            def _dispatch(fn):
+                if fixed_mode == "hybrid":
+
+                    @pl.when(is_fixed_h)
+                    def _f():
+                        fn(True)
+
+                    @pl.when(jnp.logical_not(is_fixed_h))
+                    def _o():
+                        fn(False)
+
+                else:
+                    fn(bool(fixed_mode))
+
+            def _make_body(fixed_mode):
+              def _kv_pipe_body(k_tile_ref, v_tile_ref):
                 if fixed_mode and use_pingpong:
                     _run_pingpong_block(
                         q_tile,
@@ -1308,53 +1324,60 @@ def persistent_ring_flash_attention_uly_split_v3(
                             o_sc,
                             score_scale=score_scale,
                         )
+              return _kv_pipe_body
 
-            pltpu.emit_pipeline(
-                _kv_pipe_body,
-                grid=(kv_tiles_per_hop,),
-                in_specs=[
-                    pl.BlockSpec(
-                        (None, None, bkv, head_dim_qk),
-                        lambda t: (h_idx, t, 0, 0),
-                    ),
-                    pl.BlockSpec(
-                        (None, None, bkv, head_dim_v),
-                        lambda t: (h_idx, t, 0, 0),
-                    ),
-                ],
-                out_specs=(),
-            )(k_hbm, v_hbm)
+            def _hop(_fm):
+                (
+                pltpu.emit_pipeline(
+                    _make_body(_fm),
+                    grid=(kv_tiles_per_hop,),
+                    in_specs=[
+                        pl.BlockSpec(
+                            (None, None, bkv, head_dim_qk),
+                            lambda t: (h_idx, t, 0, 0),
+                        ),
+                        pl.BlockSpec(
+                            (None, None, bkv, head_dim_v),
+                            lambda t: (h_idx, t, 0, 0),
+                        ),
+                    ],
+                    out_specs=(),
+                )
+                )(k_hbm, v_hbm)
+            _dispatch(_hop)
 
             if has_tail:
                 assert cp_kt_l is not None and cp_vt_l is not None
                 cp_kt_l.wait()
                 cp_vt_l.wait()
-                if fixed_mode:
-                    _run_tail_fixed(
-                        kt_vmem,
-                        vt_vmem,
-                        q_tile,
-                        o_sc,
-                        l_sc,
-                        m_fixed,
-                        tot_tail=tot_tail,
-                        pad_tail=pad_tail,
-                        bkv_compute=bkv_compute,
-                        score_scale=score_scale,
-                    )
-                else:
-                    _run_tail_online(
-                        kt_vmem,
-                        vt_vmem,
-                        q_tile,
-                        m_sc,
-                        l_sc,
-                        o_sc,
-                        tot_tail=tot_tail,
-                        pad_tail=pad_tail,
-                        bkv_compute=bkv_compute,
-                        score_scale=score_scale,
-                    )
+                def _tail(_fm):
+                    if _fm:
+                        _run_tail_fixed(
+                            kt_vmem,
+                            vt_vmem,
+                            q_tile,
+                            o_sc,
+                            l_sc,
+                            m_fixed,
+                            tot_tail=tot_tail,
+                            pad_tail=pad_tail,
+                            bkv_compute=bkv_compute,
+                            score_scale=score_scale,
+                        )
+                    else:
+                        _run_tail_online(
+                            kt_vmem,
+                            vt_vmem,
+                            q_tile,
+                            m_sc,
+                            l_sc,
+                            o_sc,
+                            tot_tail=tot_tail,
+                            pad_tail=pad_tail,
+                            bkv_compute=bkv_compute,
+                            score_scale=score_scale,
+                        )
+                _dispatch(_tail)
 
             @pl.when(jnp.logical_and(wait_remote_here, not dbg_local))
             def _wait_chunk_recv():
@@ -1378,52 +1401,58 @@ def persistent_ring_flash_attention_uly_split_v3(
             else:
                 cp_kt_r = cp_vt_r = None
 
-            pltpu.emit_pipeline(
-                _kv_pipe_body,
-                grid=(kv_tiles_per_hop,),
-                in_specs=[
-                    pl.BlockSpec(
-                        (None, None, bkv, head_dim_qk),
-                        lambda t: (h_idx, t, 0, 0),
-                    ),
-                    pl.BlockSpec(
-                        (None, None, bkv, head_dim_v),
-                        lambda t: (h_idx, t, 0, 0),
-                    ),
-                ],
-                out_specs=(),
-            )(*((k_hbm, v_hbm) if dbg_local else (k_rem_hbm, v_rem_hbm)))
+            def _hop(_fm):
+                (
+                pltpu.emit_pipeline(
+                    _make_body(_fm),
+                    grid=(kv_tiles_per_hop,),
+                    in_specs=[
+                        pl.BlockSpec(
+                            (None, None, bkv, head_dim_qk),
+                            lambda t: (h_idx, t, 0, 0),
+                        ),
+                        pl.BlockSpec(
+                            (None, None, bkv, head_dim_v),
+                            lambda t: (h_idx, t, 0, 0),
+                        ),
+                    ],
+                    out_specs=(),
+                )
+                )(*((k_hbm, v_hbm) if dbg_local else (k_rem_hbm, v_rem_hbm)))
+            _dispatch(_hop)
 
             if has_tail:
                 assert cp_kt_r is not None and cp_vt_r is not None
                 cp_kt_r.wait()
                 cp_vt_r.wait()
-                if fixed_mode:
-                    _run_tail_fixed(
-                        kt_vmem,
-                        vt_vmem,
-                        q_tile,
-                        o_sc,
-                        l_sc,
-                        m_fixed,
-                        tot_tail=tot_tail,
-                        pad_tail=pad_tail,
-                        bkv_compute=bkv_compute,
-                        score_scale=score_scale,
-                    )
-                else:
-                    _run_tail_online(
-                        kt_vmem,
-                        vt_vmem,
-                        q_tile,
-                        m_sc,
-                        l_sc,
-                        o_sc,
-                        tot_tail=tot_tail,
-                        pad_tail=pad_tail,
-                        bkv_compute=bkv_compute,
-                        score_scale=score_scale,
-                    )
+                def _tail(_fm):
+                    if _fm:
+                        _run_tail_fixed(
+                            kt_vmem,
+                            vt_vmem,
+                            q_tile,
+                            o_sc,
+                            l_sc,
+                            m_fixed,
+                            tot_tail=tot_tail,
+                            pad_tail=pad_tail,
+                            bkv_compute=bkv_compute,
+                            score_scale=score_scale,
+                        )
+                    else:
+                        _run_tail_online(
+                            kt_vmem,
+                            vt_vmem,
+                            q_tile,
+                            m_sc,
+                            l_sc,
+                            o_sc,
+                            tot_tail=tot_tail,
+                            pad_tail=pad_tail,
+                            bkv_compute=bkv_compute,
+                            score_scale=score_scale,
+                        )
+                _dispatch(_tail)
 
             l_tot = l_sc[...]
             l_safe = jnp.maximum(l_tot, LSE_EPS)
@@ -1445,8 +1474,8 @@ def persistent_ring_flash_attention_uly_split_v3(
         def _scoped_body(*vrefs):
             q_vmem, o_sc, l_sc = vrefs[0], vrefs[1], vrefs[2]
             vidx = 3
-            m_sc = None if fixed_mode else vrefs[vidx]
-            if not fixed_mode:
+            m_sc = None if fixed_mode is True else vrefs[vidx]
+            if fixed_mode is not True:
                 vidx += 1
             if has_tail:
                 kt_vmem, vt_vmem = vrefs[vidx], vrefs[vidx + 1]
@@ -1492,7 +1521,7 @@ def persistent_ring_flash_attention_uly_split_v3(
             pltpu.VMEM((head_dim_v, bq), jnp.float32),
             pltpu.VMEM((NUM_SUBLANES, bq), jnp.float32),
         ]
-        if not fixed_mode:
+        if fixed_mode is not True:
             vmem_allocs.append(pltpu.VMEM((NUM_SUBLANES, bq), jnp.float32))
         if has_tail:
             vmem_allocs.extend(
@@ -1758,6 +1787,15 @@ def ring_flash_attention_uly_split_v3(
                 interpret=interpret,
             )
 
+        if os.environ.get("VLLM_OMNI_TPU_ATTN_V3_HYBRID", "0") == "1":
+            # Single persistent kernel, per-head fixed/online dispatch on
+            # mk[1, h]; no lax.cond, no XLA ppermute.
+            return persistent_ring_flash_attention_uly_split_v3(
+                q_bf16, k_bf16, v_bf16, mk_arr, bsizes,
+                uly_size=uly_size, full_tiles=full_tiles, tail_lens=tail_lens,
+                score_scale=score_scale, ring_axis=ring_axis, fixed_mode="hybrid",
+                disable_bounds_checks=disable_bounds_checks, interpret=interpret,
+            )
         if os.environ.get("VLLM_OMNI_TPU_ATTN_V3_PERSISTENT_ONLINE", "0") == "1":
             return lax.cond(all_fixed_global, _pers_fixed, _pers_online, None)
 
