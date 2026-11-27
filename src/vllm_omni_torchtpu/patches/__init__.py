@@ -35,6 +35,9 @@ from vllm_torchtpu.envs import env_bool
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import synchronize_tensors
 
+from vllm_omni_torchtpu.patches.ipc import (
+    _patch_diffusion_ipc_cpu_pack,
+)
 from vllm_omni_torchtpu.patches.ltx2 import (
     _SPLIT_ROPE_PATCHED as _SPLIT_ROPE_PATCHED,
 )
@@ -133,35 +136,6 @@ def apply_omni_model_specific_patches() -> None:
 
     patch_wan_block_boundary()
     _patch_wan_cross_attn_norm_opt()
-
-
-def _patch_diffusion_ipc_cpu_pack() -> None:
-    # -------------------------------------------------------------------------
-    # Upstream torch_tpu Root Cause Tracking:
-    # 1. Pickling a device tensor aborts process: In torch_tpu, calling
-    #    pickle.dumps on a device tensor hits
-    #    ABSL_CHECK(tensor.storage().allocator() == nullptr) in
-    #    csrc/eager/tensor_to_buffer.cc:260-261, terminating the worker process
-    #    with SIGABRT (exit code 134) with no Python traceback.
-    # 2. libtpu per-process lockfile prevents cross-process init:
-    #    Holding TPU tensors across process boundaries causes the CPU-only
-    #    orchestrator process to trigger PJRT backend initialization during
-    #    unpickling, colliding with the worker on /tmp/libtpu_lockfile.
-    #
-    # REMOVAL / FIX CONDITION:
-    # This patch can be removed once torch_tpu supports safe inter-process tensor
-    # serialization / proxy unpickling without triggering PJRT initialization
-    # in host processes that do not own TPU hardware.
-    # -------------------------------------------------------------------------
-    from vllm_omni.diffusion import ipc
-
-    orig_pack_tensor = ipc._pack_tensor_if_large
-
-    def _safe_pack_tensor_if_large(val: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
-        return orig_pack_tensor(val.cpu(), *args, **kwargs)
-
-    ipc._pack_tensor_if_large = _safe_pack_tensor_if_large
-    logger.info("Applied TPU patch: safe CPU serialization for diffusion IPC tensors.")
 
 
 def _patch_qwen_image_rope_txt_freqs_clone() -> None:
