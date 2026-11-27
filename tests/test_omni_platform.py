@@ -63,6 +63,7 @@ from vllm_omni_torchtpu.patches import (
     _patch_ltx2_vocoder_cpu_init,
     _patch_sdpa_fallback_dispatch,
     _patch_wan_vae_conv_out_lane_padding,
+    _patch_wan_vae_fast_upsample,
     _patch_wan_vae_halo_allgather,
     apply_omni_model_specific_patches,
     apply_omni_tpu_patches,
@@ -1846,3 +1847,34 @@ def test_get_diffusion_worker_cls_wraps_init_device_idempotently(
         assert os.environ["LIBTPU_INIT_ARGS"] == f"--xla_foo=1 {flag}=true"
 
     assert len(observed_in_orig) == 7
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+def test_wan_vae_fast_upsample_bit_exact(monkeypatch, dtype):
+    from diffusers.models.autoencoders.autoencoder_kl_wan import WanUpsample
+
+    orig_fwd = getattr(WanUpsample, "_tpu_orig_forward", WanUpsample.forward)
+    monkeypatch.setattr(WanUpsample, "forward", orig_fwd)
+    monkeypatch.delattr(WanUpsample, "_tpu_orig_forward", raising=False)
+
+    # Default off: untouched.
+    monkeypatch.delenv("VLLM_OMNI_WAN_VAE_FAST_UPSAMPLE", raising=False)
+    _patch_wan_vae_fast_upsample()
+    assert WanUpsample.forward is orig_fwd
+
+    up = WanUpsample(scale_factor=(2.0, 2.0), mode="nearest-exact")
+    torch.manual_seed(0)
+    x = torch.randn(4, 16, 9, 10, dtype=dtype)
+    ref = up(x)
+
+    monkeypatch.setenv("VLLM_OMNI_WAN_VAE_FAST_UPSAMPLE", "1")
+    _patch_wan_vae_fast_upsample()
+    patched = WanUpsample.forward
+    assert patched is not orig_fwd
+    # Idempotent
+    _patch_wan_vae_fast_upsample()
+    assert WanUpsample.forward is patched
+
+    out = up(x)
+    assert out.dtype == ref.dtype
+    assert torch.equal(out, ref)

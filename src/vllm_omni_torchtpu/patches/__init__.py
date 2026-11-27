@@ -109,6 +109,7 @@ def apply_omni_model_specific_patches() -> None:
     _patch_wan_vae_replicated_encode()
     _patch_ring_attention()
     _patch_wan_dist_vae_conv_out_lane_padding()
+    _patch_wan_vae_fast_upsample()
 
 
 def _patch_diffusion_ipc_cpu_pack() -> None:
@@ -1149,3 +1150,68 @@ def _patch_wan_dist_vae_conv_out_lane_padding() -> None:
     logger.info(
         "Applied TPU patch: lane-dense output padding for WanDistCausalConv3d conv_out."
     )
+
+
+_WAN_VAE_FAST_UPSAMPLE_PATCHED = "_tpu_wan_vae_fast_upsample_patched"
+
+
+def _parse_int_scale_2d(scale_factor: Any) -> tuple[int, int] | None:
+    if isinstance(scale_factor, (int, float)):
+        val = float(scale_factor)
+        if val >= 1.0 and val.is_integer():
+            iv = int(val)
+            return (iv, iv)
+        return None
+    if isinstance(scale_factor, tuple) and len(scale_factor) == 2:
+        a, b = scale_factor
+        if (
+            isinstance(a, (int, float))
+            and isinstance(b, (int, float))
+            and float(a) >= 1.0
+            and float(b) >= 1.0
+            and float(a).is_integer()
+            and float(b).is_integer()
+        ):
+            return (int(a), int(b))
+    return None
+
+
+def _patch_wan_vae_fast_upsample() -> None:
+    """Bit-exact BF16 broadcast+reshape for integer nearest(-exact) WanUpsample.
+
+    Opt-in via VLLM_OMNI_WAN_VAE_FAST_UPSAMPLE=1 (off by default).
+    Upstream WanUpsample casts bf16 -> fp32 -> bf16 around nearest-exact
+    upsampling, which performs zero arithmetic (pure 2x2 pixel replication) and
+    emits a SparseCore gather on TPU. Replacing integer 2D nearest(-exact) with
+    unsqueeze/expand/reshape in x.dtype is 100% bit-identical.
+    """
+    if not env_bool("VLLM_OMNI_WAN_VAE_FAST_UPSAMPLE", False)():
+        return
+    from diffusers.models.autoencoders.autoencoder_kl_wan import WanUpsample
+
+    orig_forward = WanUpsample.forward
+    if getattr(orig_forward, _WAN_VAE_FAST_UPSAMPLE_PATCHED, False):
+        return
+
+    def _fast_upsample_forward(self: Any, x: torch.Tensor) -> torch.Tensor:
+        if (
+            self.size is None
+            and self.mode in ("nearest", "nearest-exact")
+            and x.ndim == 4
+        ):
+            scales = _parse_int_scale_2d(self.scale_factor)
+            if scales is not None:
+                sh, sw = scales
+                n, c, h, w = x.shape
+                return (
+                    x.unsqueeze(-2)
+                    .unsqueeze(-1)
+                    .expand(n, c, h, sh, w, sw)
+                    .reshape(n, c, h * sh, w * sw)
+                )
+        return orig_forward(self, x)
+
+    setattr(_fast_upsample_forward, _WAN_VAE_FAST_UPSAMPLE_PATCHED, True)
+    WanUpsample._tpu_orig_forward = orig_forward
+    WanUpsample.forward = _fast_upsample_forward
+    logger.info("Applied TPU patch: bit-exact BF16 broadcast+reshape for WanUpsample.")
