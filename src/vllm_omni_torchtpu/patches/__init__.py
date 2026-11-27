@@ -154,6 +154,12 @@ def apply_omni_model_specific_patches() -> None:
     patch_wan_cross_attn_kv_cache()
     _patch_wan_cross_attn_norm_opt()
     _patch_wan_norm3_dminor_fence()
+    try:
+        from vllm_omni_torchtpu.kernels.megakernels.qkv_rope_d2d import patch_wan_mk_qkv
+
+        patch_wan_mk_qkv()
+    except Exception as exc:  # pragma: no cover - optional megakernel hook
+        logger.warning("Skipping Wan MK-QKV patch due to import/init error: %s", exc)
     _patch_wan_fused_norm_adaln()
     _patch_wan_dit_compiler_options()
 
