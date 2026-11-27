@@ -111,7 +111,7 @@ def _up_kernel(
 ) -> None:
     n_k = dim // bk
     for sn in range(0, bn, _SUB_N):
-        b_row = b_ref[0:1, sn : sn + _SUB_N]
+        b_row = b_ref[0:1, sn : sn + _SUB_N].astype(BF16)
         for sm in range(0, bm, _SUB_M):
             acc = lax.dot(
                 x_ref[sm : sm + _SUB_M, 0:bk],
@@ -128,7 +128,8 @@ def _up_kernel(
             for r_off in range(0, _SUB_M, ep_rows):
                 r_acc = slice(r_off, r_off + ep_rows)
                 r_sl = slice(sm + r_off, sm + r_off + ep_rows)
-                h = acc[r_acc, :] + b_row
+                # Match TorchTPU F.linear rounding: bf16(acc) + bf16(bias).
+                h = (acc[r_acc, :].astype(BF16) + b_row).astype(F32)
                 g_ref[r_sl, sn : sn + _SUB_N] = exact_gelu_f32(h, gelu_impl).astype(
                     BF16
                 )
@@ -150,7 +151,7 @@ def _dn_kernel(
 ) -> None:
     n_k = ffn_dim // bk
     for sn in range(0, bn, _SUB_N):
-        b_row = b_ref[0:1, sn : sn + _SUB_N]
+        b_row = b_ref[0:1, sn : sn + _SUB_N].astype(BF16)
         g_row = gate_ref[0:1, sn : sn + _SUB_N]
         for sm in range(0, bm, _SUB_M):
             acc = lax.dot(
@@ -168,7 +169,9 @@ def _dn_kernel(
             for r_off in range(0, _SUB_M, ep_rows):
                 r_acc = slice(r_off, r_off + ep_rows)
                 r_sl = slice(sm + r_off, sm + r_off + ep_rows)
-                o = (acc[r_acc, :] + b_row) * g_row
+                # Match TorchTPU F.linear rounding: bf16(acc) + bf16(bias),
+                # then FP32 gate multiply and FP32 residual add.
+                o = (acc[r_acc, :].astype(BF16) + b_row).astype(F32) * g_row
                 out_ref[r_sl, sn : sn + _SUB_N] = (
                     x_ref[r_sl, sn : sn + _SUB_N].astype(F32) + o
                 ).astype(BF16)
