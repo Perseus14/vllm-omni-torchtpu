@@ -302,6 +302,7 @@ def ring_fixed_m_operands_from_stats(
     uly_axis: str | None = None,
     gate: float = FIXED_M_SAFE_BOUND,
     v_max_bound: float = RING_V_MAX_BOUND,
+    precomputed_stats_already_uly_exchanged: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Computes ring-global 1-pass fixed-m metadata from precomputed local QKV stats.
 
@@ -340,23 +341,26 @@ def ring_fixed_m_operands_from_stats(
     heads_per_uly = heads // uly_size
 
     if uly_size > 1:
-        assert uly_axis is not None
-        if batch == 1:
-            gathered = lax.all_to_all(
-                stats[0].reshape(uly_size, heads_per_uly, cols),
-                uly_axis,
-                split_axis=0,
-                concat_axis=0,
-                tiled=False,
-            )[None]
+        if precomputed_stats_already_uly_exchanged:
+            gathered = stats.reshape(batch, uly_size, heads_per_uly, cols)
         else:
-            gathered = lax.all_to_all(
-                stats.reshape(batch, uly_size, heads_per_uly, cols),
-                uly_axis,
-                split_axis=1,
-                concat_axis=1,
-                tiled=False,
-            )
+            assert uly_axis is not None
+            if batch == 1:
+                gathered = lax.all_to_all(
+                    stats[0].reshape(uly_size, heads_per_uly, cols),
+                    uly_axis,
+                    split_axis=0,
+                    concat_axis=0,
+                    tiled=False,
+                )[None]
+            else:
+                gathered = lax.all_to_all(
+                    stats.reshape(batch, uly_size, heads_per_uly, cols),
+                    uly_axis,
+                    split_axis=1,
+                    concat_axis=1,
+                    tiled=False,
+                )
     else:
         gathered = stats[:, None, :, :]
 
@@ -409,6 +413,7 @@ def ring_flash_attention_bhsd(
     v_max_bound: float = RING_V_MAX_BOUND,
     v_ok: jax.Array | None = None,
     precomputed_stats: jax.Array | None = None,
+    precomputed_stats_already_uly_exchanged: bool = False,
     interpret: bool = False,
     output_uly_split: int = 1,
     residual_fn: Callable[..., tuple[jax.Array, jax.Array, jax.Array]] = (
@@ -528,6 +533,9 @@ def ring_flash_attention_bhsd(
             kv_seq_len=kv_orig_len,
             gate=gate,
             v_max_bound=v_max_bound,
+            precomputed_stats_already_uly_exchanged=(
+                precomputed_stats_already_uly_exchanged
+            ),
         )
     else:
         mk_arr, all_fixed_global = ring_fixed_m_operands(
@@ -771,6 +779,7 @@ def ring_flash_attention_uly_split_bhsd(
     v_max_bound: float = RING_V_MAX_BOUND,
     v_ok: jax.Array | None = None,
     precomputed_stats: jax.Array | None = None,
+    precomputed_stats_already_uly_exchanged: bool = False,
     fuse_final_norm: bool | None = None,
     interpret: bool = False,
     residual_fn: Callable[..., tuple[jax.Array, jax.Array, jax.Array]] = (
@@ -810,6 +819,9 @@ def ring_flash_attention_uly_split_bhsd(
             kv_seq_len=kv_orig_len,
             gate=gate,
             v_max_bound=v_max_bound,
+            precomputed_stats_already_uly_exchanged=(
+                precomputed_stats_already_uly_exchanged
+            ),
         )
     else:
         mk_arr, all_fixed_global = ring_fixed_m_operands_uly_split(

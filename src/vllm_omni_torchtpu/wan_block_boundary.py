@@ -97,9 +97,6 @@ def patch_wan_block_boundary() -> None:
             ).chunk(6, dim=1)
 
         # 1. Self-attention (inline attn1 result so no dead tensor stays live).
-        norm_hidden_states = self.norm1(hidden_states, scale_msa, shift_msa).type_as(
-            hidden_states
-        )
         self_attn_extra: dict[str, Any] = {}
         if vsa_dit_seq_shape is not None:
             self_attn_extra["vsa_dit_seq_shape"] = vsa_dit_seq_shape
@@ -116,10 +113,45 @@ def patch_wan_block_boundary() -> None:
             extra=self_attn_extra,
             video_layout=video_layout,
         )
-        hidden_states = (
-            hidden_states
-            + self.attn1(norm_hidden_states, rotary_emb, self_attn_metadata) * gate_msa
-        ).type_as(hidden_states)
+        from vllm_omni_torchtpu.kernels.megakernels.qkv_rope_d2d import (
+            can_use_mk_qkv,
+            wan_mk_qkv_enabled,
+            wan_self_attention_mk_qkv,
+        )
+
+        if (
+            temb.ndim != 4
+            and wan_mk_qkv_enabled()
+            and can_use_mk_qkv(
+                self,
+                hidden_states,
+                scale_msa,
+                shift_msa,
+                rotary_emb=rotary_emb,
+                attn_metadata=self_attn_metadata,
+            )
+        ):
+            hidden_states = (
+                hidden_states
+                + wan_self_attention_mk_qkv(
+                    self,
+                    hidden_states,
+                    scale_msa,
+                    shift_msa,
+                    rotary_emb,
+                    self_attn_metadata,
+                )
+                * gate_msa
+            ).type_as(hidden_states)
+        else:
+            norm_hidden_states = self.norm1(
+                hidden_states, scale_msa, shift_msa
+            ).type_as(hidden_states)
+            hidden_states = (
+                hidden_states
+                + self.attn1(norm_hidden_states, rotary_emb, self_attn_metadata)
+                * gate_msa
+            ).type_as(hidden_states)
 
         # 2. Cross-attention
         norm_hidden_states = self.norm2(hidden_states).type_as(hidden_states)
