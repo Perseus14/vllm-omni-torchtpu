@@ -1893,7 +1893,8 @@ def _can_use_xattn_chain(
         or hidden_states.dtype != torch.bfloat16
         or hidden_states.ndim != 3
         or hidden_states.shape[0] != 1
-        or hidden_states.shape[1] % 256 != 0
+        or hidden_states.shape[1] < 512
+        or hidden_states.shape[1] % 512 != 0
         or hidden_states.shape[2] != 5120
     ):
         return None
@@ -2010,7 +2011,8 @@ def patch_wan_mk_oproj_xattn() -> None:
             and hidden_states.dtype == torch.bfloat16
             and hidden_states.ndim == 3
             and hidden_states.shape[0] == 1
-            and hidden_states.shape[1] % 256 == 0
+            and hidden_states.shape[1] >= 1024
+            and hidden_states.shape[1] % 512 == 0
             and hidden_states.shape[2] == 5120
             and gate_msa.numel() == 5120
         ):
@@ -2018,9 +2020,20 @@ def patch_wan_mk_oproj_xattn() -> None:
             if o1_wb is not None and getattr(self.attn1.dropout, "p", 0.0) == 0.0:
                 from vllm_omni_torchtpu import ring_ulysses_bhsd as ru_mod
                 from vllm_omni_torchtpu import rope as rope_mod
+                from vllm_omni_torchtpu.kernels.diffusion_attention import (
+                    kernel as attn_kernel_mod,
+                )
 
                 layout = ru_mod.ring_ulysses_layout(
                     self.attn1, norm_hidden_states, self_attn_metadata
+                )
+                s_local = norm_hidden_states.shape[1]
+                kv_seq_len = (
+                    ru_mod._ring_padded_kv_seq_len(
+                        s_local, ring_size=layout[1], uly_size=layout[2]
+                    )
+                    if layout is not None
+                    else None
                 )
                 if (
                     layout is not None
@@ -2032,10 +2045,16 @@ def patch_wan_mk_oproj_xattn() -> None:
                     and rope_mod.can_fuse_qk_norm_rope(
                         self.attn1, norm_hidden_states, rotary_emb
                     )
+                    and attn_kernel_mod._uly_split_plan(
+                        s_local,
+                        kv_seq_len,
+                        layout[2],
+                        self.attn1.head_dim,
+                    )
+                    is not None
                 ):
                     w_o1, b_o1, o1_kn = o1_wb
                     outer, ring_size, uly_size = layout
-                    s_local = norm_hidden_states.shape[1]
                     qkv, _ = self.attn1.to_qkv(norm_hidden_states)
                     cos, sin = rotary_emb
                     cos_3d = rope_mod._table_3d(cos, s_local, self.attn1.head_dim)
@@ -2173,7 +2192,7 @@ def patch_wan_mk_oproj_xattn() -> None:
             ).type_as(hidden_states)
 
         nonlocal logged_first
-        if not logged_first:
+        if not logged_first and hidden_states.shape[1] >= 1024:
             logged_first = True
             logger.info(
                 "Track D first block: shape=%s used_reva2a=%s (o1_kn=%s) used_to_out_res2=%s",
