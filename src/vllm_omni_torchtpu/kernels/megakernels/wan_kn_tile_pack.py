@@ -34,6 +34,34 @@ from __future__ import annotations
 from typing import Any
 
 _PACKED_ATTR = "_tpu_weight_kn"
+_PACKED_2D_ATTR = "_tpu_weight_kn_2d"
+
+
+def _maybe_sync_and_release(
+    linear: Any, weight: Any, packed: Any, replace: bool
+) -> Any:
+    """Materialize a torch TPU pack once and optionally release ``linear.weight``."""
+    if not hasattr(packed, "device") or getattr(packed.device, "type", "") != "tpu":
+        return weight
+    try:
+        from vllm_torchtpu.utils import synchronize_tensors
+    except ImportError:
+        return weight
+    synchronize_tensors([packed], wait=replace)
+    if not replace:
+        return weight
+    import torch
+
+    # Replace storage with an empty tensor so the original (N, K) HBM copy is
+    # freed immediately (zero static weight bloat) while keeping ``.weight``
+    # present for attribute/reload checks.
+    sentinel = torch.empty(0, dtype=weight.dtype, device=weight.device)
+    if isinstance(weight, torch.nn.Parameter):
+        sentinel_param = torch.nn.Parameter(sentinel, requires_grad=False)
+        linear._parameters["weight"] = sentinel_param
+        return sentinel_param
+    object.__setattr__(linear, "weight", sentinel)
+    return sentinel
 
 
 def pack_kn(weight: Any) -> Any:
@@ -82,11 +110,31 @@ def pack_kn_chunks(weight: Any, chunk: int, *, chunk_axis: str) -> Any:
     return packed.contiguous() if is_torch else packed.copy()
 
 
-def packed_weight(linear: Any, chunk: int, *, chunk_axis: str) -> Any:
+def packed_kn_2d(linear: Any, *, replace: bool = False) -> Any:
+    """Returns the cached 2D ``(K, N)`` pack of ``linear.weight``, packing once.
+
+    With ``replace=True``, synchronizes the packed TPU tensor and frees the
+    original ``(N, K)`` HBM storage so weights are not duplicated.
+    """
+    weight = linear.weight
+    cached = getattr(linear, _PACKED_2D_ATTR, None)
+    if cached is not None and cached[0] is weight:
+        return cached[1]
+    packed = pack_kn(weight)
+    key_weight = _maybe_sync_and_release(linear, weight, packed, replace)
+    object.__setattr__(linear, _PACKED_2D_ATTR, (key_weight, packed))
+    return packed
+
+
+def packed_weight(
+    linear: Any, chunk: int, *, chunk_axis: str, replace: bool = False
+) -> Any:
     """Returns the cached chunk-major pack of ``linear.weight``, packing once.
 
     The cache is keyed on the weight tensor's identity and the chunking, so
-    swapping ``linear.weight`` (e.g. reloading an expert) repacks.
+    swapping ``linear.weight`` (e.g. reloading an expert) repacks. With
+    ``replace=True``, synchronizes the packed TPU tensor and frees the original
+    ``(N, K)`` storage to avoid duplicating weights in HBM.
     """
     weight = linear.weight
     key = (chunk, chunk_axis)
@@ -94,6 +142,7 @@ def packed_weight(linear: Any, chunk: int, *, chunk_axis: str) -> Any:
     if cached is not None and cached[0] is weight and cached[1] == key:
         return cached[2]
     packed = pack_kn_chunks(weight, chunk, chunk_axis=chunk_axis)
+    key_weight = _maybe_sync_and_release(linear, weight, packed, replace)
     # Plain attribute, not a buffer: it must not show up in state_dict.
-    object.__setattr__(linear, _PACKED_ATTR, (weight, key, packed))
+    object.__setattr__(linear, _PACKED_ATTR, (key_weight, key, packed))
     return packed

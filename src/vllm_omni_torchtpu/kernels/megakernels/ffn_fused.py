@@ -87,6 +87,13 @@ class FfnTiling:
     # projection streams (ffn_dim, bn) weight chunks over output columns.
     two_phase: bool = False
     bn: int = 256
+    # Two-phase only: instead of one whole-tile dot per chunk, build each
+    # (256, 256) f32 output tile from K-chunked dots and finish it (GELU or
+    # epilogue) before the next, so the accumulator stays register-sized.
+    # This is the dot structure Track D measured at 1,028 TF/s on v7x.
+    sub_tile: bool = False
+    bk_up: int = 1280
+    bk_dn: int = 1536
     # Timing diagnostics for the single-phase kernel. Both give WRONG results
     # and exist only to attribute time; never set them outside a microbench.
     #   debug_fixed_weight_chunk: every grid step reads weight chunk 0, so the
@@ -294,11 +301,35 @@ def _ffn_kernel_2p(
     else:
         lax.fori_loop(0, n_r, lambda ri, _: _norm_rows(ri), None)
 
+    sub = 256
+
+    def _tile_dot(a_ref: Any, w_ref: Any, sm: int, sn: int, k_dim: int, bk: int) -> Any:
+        """f32 ``(sub, sub)`` tile of ``a @ w``, accumulated over K chunks."""
+        acc = jnp.zeros((sub, sub), F32)
+        for k0 in range(0, k_dim, bk):
+            acc = acc + lax.dot_general(
+                a_ref[sm : sm + sub, k0 : k0 + bk],
+                w_ref[k0 : k0 + bk, sn : sn + sub],
+                _NN,
+                preferred_element_type=F32,
+            )
+        return acc
+
     def _up(step: Any, wup_ref: Any, bup_ref: Any) -> None:
         f = step.index[0]
-        h = lax.dot_general(xn_ref[...], wup_ref[...], _NN, preferred_element_type=F32)
-        g = gelu_tanh_f32(h + bup_ref[0:1, :].astype(F32), t.tanh_impl)
-        g_ref[:, pl.ds(pl.multiple_of(f * t.bf, t.bf), t.bf)] = g.astype(BF16)
+        if not t.sub_tile:
+            h = lax.dot_general(
+                xn_ref[...], wup_ref[...], _NN, preferred_element_type=F32
+            )
+            g = gelu_tanh_f32(h + bup_ref[0:1, :].astype(F32), t.tanh_impl)
+            g_ref[:, pl.ds(pl.multiple_of(f * t.bf, t.bf), t.bf)] = g.astype(BF16)
+            return
+        for sn in range(0, t.bf, sub):
+            bias = bup_ref[0:1, sn : sn + sub].astype(F32)
+            cols = pl.ds(pl.multiple_of(f * t.bf + sn, sub), sub)
+            for sm in range(0, t.bm, sub):
+                h = _tile_dot(xn_ref, wup_ref, sm, sn, dim, t.bk_up) + bias
+                g_ref[sm : sm + sub, cols] = gelu_tanh_f32(h, t.tanh_impl).astype(BF16)
 
     pltpu.emit_pipeline(
         _up,
@@ -313,9 +344,23 @@ def _ffn_kernel_2p(
     def _dn(
         wdn_ref: Any, x_ref: Any, gate_ref: Any, bdn_ref: Any, out_ref: Any
     ) -> None:
-        o = lax.dot_general(g_ref[...], wdn_ref[...], _NN, preferred_element_type=F32)
-        o = (o + bdn_ref[0:1, :].astype(F32)) * gate_ref[0:1, :]
-        out_ref[...] = (x_ref[...].astype(F32) + o).astype(out_ref.dtype)
+        if not t.sub_tile:
+            o = lax.dot_general(
+                g_ref[...], wdn_ref[...], _NN, preferred_element_type=F32
+            )
+            o = (o + bdn_ref[0:1, :].astype(F32)) * gate_ref[0:1, :]
+            out_ref[...] = (x_ref[...].astype(F32) + o).astype(out_ref.dtype)
+            return
+        for sn in range(0, t.bn, sub):
+            n_sl = slice(sn, sn + sub)
+            bias = bdn_ref[0:1, n_sl].astype(F32)
+            gate = gate_ref[0:1, n_sl]
+            for sm in range(0, t.bm, sub):
+                m_sl = slice(sm, sm + sub)
+                o = (_tile_dot(g_ref, wdn_ref, sm, sn, ffn_dim, t.bk_dn) + bias) * gate
+                out_ref[m_sl, n_sl] = (x_ref[m_sl, n_sl].astype(F32) + o).astype(
+                    out_ref.dtype
+                )
 
     gate_b = b if gate_per_batch else 0
     pltpu.emit_pipeline(
@@ -424,6 +469,20 @@ def wan_ffn_fused(
     n_f = ffn_dim // t.bf
     if t.two_phase and not weights_kn:
         raise ValueError("wan_ffn_fused: two_phase needs weights_kn=True packs.")
+    if t.sub_tile:
+        sub_ok = (
+            t.two_phase
+            and t.bm % 256 == 0
+            and t.bf % 256 == 0
+            and t.bn % 256 == 0
+            and dim % t.bk_up == 0
+            and ffn_dim % t.bk_dn == 0
+        )
+        if not sub_ok:
+            raise ValueError(
+                "wan_ffn_fused: sub_tile needs two_phase, bm/bf/bn multiples of "
+                f"256, bk_up | D and bk_dn | ffn_dim; got {t}."
+            )
     want_up = (n_f, dim, t.bf) if weights_kn else (ffn_dim, dim)
     want_dn = (n_f, t.bf, dim) if weights_kn else (dim, ffn_dim)
     if t.two_phase:

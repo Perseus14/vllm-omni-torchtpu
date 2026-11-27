@@ -6,6 +6,7 @@ covers the whole tiling sweep:
   MKFFN_BM, MKFFN_BF, MKFFN_NC   tiling (rows / ffn_dim chunk / down-dot cols)
   MKFFN_KN=1                     pre-packed (K, N) weights (wan_kn_tile_pack)
   MKFFN_2P=1, MKFFN_BN           two-phase kernel and its output-column chunk
+  MKFFN_SUB=1, MKFFN_BKUP/BKDN   two-phase: (256, 256) output tiles, K-chunked dots
   MKFFN_DBG_FIXEDW=1             timing diagnostic: no weight streaming (wrong math)
   MKFFN_DBG_NOGELU=1             timing diagnostic: identity for GELU (wrong math)
   MKFFN_TANH=tanh|exp            in-kernel tanh implementation
@@ -64,6 +65,9 @@ TILING = ffn_fused.FfnTiling(
     debug_fixed_weight_chunk=os.environ.get("MKFFN_DBG_FIXEDW", "0") == "1",
     debug_no_gelu=os.environ.get("MKFFN_DBG_NOGELU", "0") == "1",
     bn=_env_int("MKFFN_BN", 256),
+    sub_tile=os.environ.get("MKFFN_SUB", "0") == "1",
+    bk_up=_env_int("MKFFN_BKUP", 1280),
+    bk_dn=_env_int("MKFFN_BKDN", 1536),
 )
 
 
