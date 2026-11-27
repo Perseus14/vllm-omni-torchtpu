@@ -1758,7 +1758,40 @@ def ring_flash_attention_uly_split_v3(
                 interpret=interpret,
             )
 
-        return lax.cond(all_fixed_global, _pers_fixed, _pers_online, None)
+        if os.environ.get("VLLM_OMNI_TPU_ATTN_V3_PERSISTENT_ONLINE", "0") == "1":
+            return lax.cond(all_fixed_global, _pers_fixed, _pers_online, None)
+
+        def _baseline_hybrid(_: None) -> jax.Array:
+            # Outlier blocks (~15%) keep the exact baseline hybrid per-head
+            # fixed/online `_lse_scan` path (the persistent pure-online variant
+            # measured 0.76x on this branch).
+            from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
+                ring_flash_attention_uly_split_bhsd,
+            )
+
+            return ring_flash_attention_uly_split_bhsd(
+                q,
+                k,
+                v,
+                uly_size=uly_size,
+                ring_axis=ring_axis,
+                uly_axis=uly_axis,
+                scale=scale,
+                kv_seq_len=kv_seq_len,
+                qk_prescaled=qk_prescaled,
+                disable_bounds_checks=disable_bounds_checks,
+                skip_device_barrier=skip_device_barrier,
+                zero_q_pad=zero_q_pad,
+                block_q_override=block_q_override,
+                gate=gate,
+                v_max_bound=v_max_bound,
+                v_ok=v_ok,
+                precomputed_stats=precomputed_stats,
+                fuse_final_norm=True,
+                interpret=interpret,
+            ).astype(q.dtype)
+
+        return lax.cond(all_fixed_global, _pers_fixed, _baseline_hybrid, None)
 
     perm = [(i, (i + 1) % ring_size) for i in range(ring_size)]
 
