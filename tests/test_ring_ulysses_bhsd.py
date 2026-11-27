@@ -345,3 +345,101 @@ def test_fused_2d_ring_ulysses_stablehlo_lowering() -> None:
     assert "stablehlo.all_to_all" in hlo
     assert "stablehlo.collective_permute" in hlo
     assert "stablehlo.if" in hlo or "stablehlo.case" in hlo
+
+
+@pytest.mark.parametrize("padded", [False, True])
+def test_fused_2d_ring_ulysses_v_head_major_exact_parity(padded: bool) -> None:
+    """v_head_major=True matches float64 ref, masks pad tails, emits no partition_id."""
+    rng = np.random.default_rng(1777 + int(padded))
+    outer, ring, uly = 2, 2, 2
+    shard_real = 24
+    pad_per_ring = 8 if padded else 0
+    heads, head_dim = 8, 32
+    s_local = (shard_real + pad_per_ring) // uly
+    kv_seq_len = shard_real if padded else None
+    scale = 1.0 / math.sqrt(head_dim)
+
+    q_real = rng.normal(0.0, 0.5, (outer, ring * shard_real, heads, head_dim)).astype(
+        np.float32
+    )
+    k_real = rng.normal(0.0, 0.5, (outer, ring * shard_real, heads, head_dim)).astype(
+        np.float32
+    )
+    v_real = rng.normal(0.0, 0.5, (outer, ring * shard_real, heads, head_dim)).astype(
+        np.float32
+    )
+    ref = _reference_attention_bshd(q_real, k_real, v_real, scale=scale)
+
+    def _pad_and_shard(x: np.ndarray, *, pad_val: float) -> np.ndarray:
+        shards = np.split(x, ring, axis=1)
+        if pad_per_ring == 0:
+            padded_arr = np.stack(shards, axis=1)
+        else:
+            pad_blk = np.full(
+                (outer, pad_per_ring, heads, head_dim), pad_val, dtype=np.float32
+            )
+            pad_blk[:, -2:, :, :] = np.nan
+            padded_arr = np.stack(
+                [np.concatenate([s, pad_blk], axis=1) for s in shards], axis=1
+            )
+        return padded_arr.reshape(outer, ring, uly, s_local, heads, head_dim)
+
+    q_hm = _pad_and_shard(q_real, pad_val=1e3).transpose(0, 1, 2, 4, 3, 5)
+    k_hm = _pad_and_shard(k_real, pad_val=1e3).transpose(0, 1, 2, 4, 3, 5)
+    v_hm = _pad_and_shard(v_real, pad_val=1e4).transpose(0, 1, 2, 4, 3, 5)
+
+    mesh = _make_mesh_3d(outer, ring, uly)
+    spec_hm = PartitionSpec("batch", "ring", "uly", None, None, None)
+    spec_2d = PartitionSpec("batch", "ring", "uly", None, None)
+
+    @functools.partial(
+        jax.shard_map,
+        mesh=mesh,
+        in_specs=(spec_hm, spec_hm, spec_hm),
+        out_specs=spec_2d,
+        check_vma=False,
+    )
+    def _fn(q_s, k_s, v_s):
+        out = _ring_ulysses_attention_body(
+            q_s[0, 0, 0],
+            k_s[0, 0, 0],
+            v_s[0, 0, 0],
+            heads=heads,
+            head_dim=head_dim,
+            scale=scale,
+            qk_head_major=True,
+            v_head_major=True,
+            kv_seq_len=kv_seq_len,
+            use_fixed_m=True,
+            residual_fn=_cpu_residual_fn,
+        )
+        return out[None, None, None]
+
+    jitted = jax.jit(_fn)
+    got_pad = np.asarray(
+        jitted(jnp.asarray(q_hm), jnp.asarray(k_hm), jnp.asarray(v_hm)),
+        dtype=np.float32,
+    ).reshape(outer, ring, shard_real + pad_per_ring, heads, head_dim)
+    got_real = got_pad[:, :, :shard_real, :, :].reshape(
+        outer, ring * shard_real, heads, head_dim
+    )
+    np.testing.assert_allclose(got_real, ref, rtol=1e-4, atol=1e-4)
+
+    # Real token |V|=300 at last valid position must still match ref via fallback.
+    v_out = v_real.copy()
+    v_out[:, shard_real - 1, 0, 0] = 300.0
+    v_hm_out = _pad_and_shard(v_out, pad_val=1e4).transpose(0, 1, 2, 4, 3, 5)
+    got_out_pad = np.asarray(
+        jitted(jnp.asarray(q_hm), jnp.asarray(k_hm), jnp.asarray(v_hm_out)),
+        dtype=np.float32,
+    ).reshape(outer, ring, shard_real + pad_per_ring, heads, head_dim)
+    got_out_real = got_out_pad[:, :, :shard_real, :, :].reshape(
+        outer, ring * shard_real, heads, head_dim
+    )
+    ref_out = _reference_attention_bshd(q_real, k_real, v_out, scale=scale)
+    np.testing.assert_allclose(got_out_real, ref_out, rtol=1e-3, atol=1e-3)
+
+    # TorchTPU's pallas.jax_op SPMD partitioner rejects stablehlo.partition_id.
+    v_spec = jax.ShapeDtypeStruct(q_hm.shape, jnp.bfloat16)
+    hlo = str(jitted.lower(v_spec, v_spec, v_spec).compiler_ir(dialect="stablehlo"))
+    assert "stablehlo.partition_id" not in hlo

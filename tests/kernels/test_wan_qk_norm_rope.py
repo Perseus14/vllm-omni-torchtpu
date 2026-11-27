@@ -815,3 +815,83 @@ def test_ulysses_ring_bhsd_is_bit_identical_to_bshd_ulysses_plus_ring(
             (batch, num_heads // uly_size, seq_local * uly_size, head_dim),
             (batch, num_heads // uly_size, seq_local * uly_size, head_dim),
         )
+
+
+def test_qkv_norm_rope_bhsd_matches_qk_and_v_zero_ulp(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """qkv_norm_rope_bhsd is 0-ULP identical to qk_norm_rope_bhsd + V transpose."""
+    import jax.numpy as jnp
+
+    from vllm_omni_torchtpu import rope as rope_mod
+    from vllm_omni_torchtpu.kernels.diffusion_attention.qk_norm_rope import (
+        _cap_qkv_block_rows,
+        qk_norm_rope_bhsd,
+        qkv_norm_rope_bhsd,
+    )
+
+    monkeypatch.delenv(rope_mod.WAN_QKV_BHSD_ENV, raising=False)
+    assert not rope_mod._wan_qkv_bhsd_enabled()
+
+    # VMEM and seq_len capping safety checks (e.g., dummy_run seq=256 and v6e 32 MiB).
+    assert (
+        _cap_qkv_block_rows(
+            384, seq_len=256, dim=5120, itemsize=2, vmem_limit_bytes=64 * 1024 * 1024
+        )
+        == 256
+    )
+    assert (
+        _cap_qkv_block_rows(
+            384, seq_len=18944, dim=5120, itemsize=2, vmem_limit_bytes=64 * 1024 * 1024
+        )
+        == 384
+    )
+    assert (
+        _cap_qkv_block_rows(
+            384, seq_len=18944, dim=5120, itemsize=2, vmem_limit_bytes=32 * 1024 * 1024
+        )
+        <= 256
+    )
+
+    rng = np.random.default_rng(2026)
+    batch, seq, heads, head_dim = 1, 16, 2, 128
+    dim = heads * head_dim
+    qkv = jnp.asarray(rng.normal(0.0, 0.5, (batch, seq, 3 * dim)), dtype=jnp.bfloat16)
+    wq = jnp.asarray(rng.normal(1.0, 0.1, (dim,)), dtype=jnp.bfloat16)
+    wk = jnp.asarray(rng.normal(1.0, 0.1, (dim,)), dtype=jnp.bfloat16)
+    cos = jnp.asarray(rng.normal(0.0, 1.0, (1, seq, head_dim)), dtype=jnp.bfloat16)
+    sin = jnp.asarray(rng.normal(0.0, 1.0, (1, seq, head_dim)), dtype=jnp.bfloat16)
+    q_scale = (head_dim**-0.5) * rope_mod.LOG2_E
+
+    q_ref, k_ref = qk_norm_rope_bhsd(
+        qkv,
+        wq,
+        wk,
+        cos,
+        sin,
+        eps=1e-6,
+        head_dim=head_dim,
+        block_rows=8,
+        q_scale=q_scale,
+        interpret=True,
+    )
+    v_ref = (
+        qkv[:, :, 2 * dim :]
+        .reshape(batch, seq, heads, head_dim)
+        .transpose(0, 2, 1, 3)
+    )
+    q_got, k_got, v_got = qkv_norm_rope_bhsd(
+        qkv,
+        wq,
+        wk,
+        cos,
+        sin,
+        eps=1e-6,
+        head_dim=head_dim,
+        block_rows=8,
+        q_scale=q_scale,
+        interpret=True,
+    )
+    np.testing.assert_array_equal(np.asarray(q_got), np.asarray(q_ref))
+    np.testing.assert_array_equal(np.asarray(k_got), np.asarray(k_ref))
+    np.testing.assert_array_equal(np.asarray(v_got), np.asarray(v_ref))

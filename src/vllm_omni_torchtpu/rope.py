@@ -44,12 +44,15 @@ from torch_tpu._internal import pallas
 
 from vllm_omni_torchtpu.kernels.diffusion_attention.qk_norm_rope import (
     DEFAULT_BLOCK_ROWS,
+    DEFAULT_QKV_BLOCK_ROWS,
     qk_norm_rope,
     qk_norm_rope_bhsd,
+    qkv_norm_rope_bhsd,
 )
 
 LOG2_E = 1.4426950408889634
 WAN_QKNORM_BHSD_ENV = "VLLM_OMNI_TPU_WAN_QKNORM_BHSD"
+WAN_QKV_BHSD_ENV = "VLLM_OMNI_TPU_WAN_QKV_BHSD"
 WAN_QKNORM_BLOCK_ROWS_ENV = "VLLM_OMNI_TPU_WAN_QKNORM_BLOCK_ROWS"
 WAN_PRESCALE_QK_ENV = "VLLM_OMNI_TPU_WAN_PRESCALE_QK"
 # Signals ulysses_bhsd / ring_ulysses_bhsd not to double-wrap WanSelfAttention.forward.
@@ -65,6 +68,10 @@ def _wan_qknorm_bhsd_enabled() -> bool:
     return _env_enabled(WAN_QKNORM_BHSD_ENV)
 
 
+def _wan_qkv_bhsd_enabled() -> bool:
+    return _env_enabled(WAN_QKV_BHSD_ENV)
+
+
 def _wan_prescale_qk_enabled() -> bool:
     return _env_enabled(WAN_PRESCALE_QK_ENV)
 
@@ -72,6 +79,11 @@ def _wan_prescale_qk_enabled() -> bool:
 def _wan_qknorm_block_rows() -> int:
     raw = os.environ.get(WAN_QKNORM_BLOCK_ROWS_ENV, "").strip()
     return int(raw) if raw else DEFAULT_BLOCK_ROWS
+
+
+def _wan_qkv_block_rows() -> int:
+    raw = os.environ.get(WAN_QKNORM_BLOCK_ROWS_ENV, "").strip()
+    return int(raw) if raw else DEFAULT_QKV_BLOCK_ROWS
 
 
 @functools.cache
@@ -315,6 +327,85 @@ def _qk_norm_rope_bhsd_op(
         num_heads = (three_dim // 3) // head_dim
         shape = (batch, num_heads, seq, head_dim)
         return qkv.new_empty(shape), qkv.new_empty(shape)
+
+    op.register_fake(fake)
+    return op
+
+
+@functools.cache
+def _qkv_norm_rope_bhsd_op(
+    block_rows: int = DEFAULT_QKV_BLOCK_ROWS, *, prescaled: bool = False
+):
+    """Builds the torch custom op emitting ``(q, k, v)`` in ``(B, H, S, D)``."""
+    suffix = "" if block_rows == DEFAULT_QKV_BLOCK_ROWS else f"_br{block_rows}"
+    if prescaled:
+
+        def wan_qkv_norm_rope_bhsd_prescaled(
+            qkv: jax.Array,
+            wq: jax.Array,
+            wk: jax.Array,
+            cos: jax.Array,
+            sin: jax.Array,
+            eps: float,
+            head_dim: int,
+            q_scale: float,
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            return qkv_norm_rope_bhsd(
+                qkv,
+                wq,
+                wk,
+                cos,
+                sin,
+                eps=eps,
+                head_dim=head_dim,
+                block_rows=block_rows,
+                q_scale=q_scale,
+                k_scale=1.0,
+            )
+
+        op = pallas.jax_op(
+            f"pallas::wan_qkv_norm_rope_bhsd{suffix}_prescaled",
+            wan_qkv_norm_rope_bhsd_prescaled,
+        )
+
+        def fake_prescaled(qkv, wq, wk, cos, sin, eps, head_dim, q_scale):
+            batch, seq, three_dim = qkv.shape
+            num_heads = (three_dim // 3) // head_dim
+            shape = (batch, num_heads, seq, head_dim)
+            return qkv.new_empty(shape), qkv.new_empty(shape), qkv.new_empty(shape)
+
+        op.register_fake(fake_prescaled)
+        return op
+
+    def wan_qkv_norm_rope_bhsd(
+        qkv: jax.Array,
+        wq: jax.Array,
+        wk: jax.Array,
+        cos: jax.Array,
+        sin: jax.Array,
+        eps: float,
+        head_dim: int,
+    ) -> tuple[jax.Array, jax.Array, jax.Array]:
+        return qkv_norm_rope_bhsd(
+            qkv,
+            wq,
+            wk,
+            cos,
+            sin,
+            eps=eps,
+            head_dim=head_dim,
+            block_rows=block_rows,
+        )
+
+    op = pallas.jax_op(
+        f"pallas::wan_qkv_norm_rope_bhsd{suffix}", wan_qkv_norm_rope_bhsd
+    )
+
+    def fake(qkv, wq, wk, cos, sin, eps, head_dim):
+        batch, seq, three_dim = qkv.shape
+        num_heads = (three_dim // 3) // head_dim
+        shape = (batch, num_heads, seq, head_dim)
+        return qkv.new_empty(shape), qkv.new_empty(shape), qkv.new_empty(shape)
 
     op.register_fake(fake)
     return op
@@ -650,7 +741,31 @@ def wan_self_attention_fused(
     q_scale = _resolve_softmax_scale(attn) * LOG2_E if prescale else 1.0
     _set_qk_prescaled_flag(attn, prescale)
 
-    if emit_bhsd:
+    value_bhsd: torch.Tensor | None = None
+    if emit_bhsd and _wan_qkv_bhsd_enabled():
+        qkv_op = _qkv_norm_rope_bhsd_op(_wan_qkv_block_rows(), prescaled=prescale)
+        if prescale:
+            query, key, value_bhsd = qkv_op(
+                qkv,
+                attn.norm_q.weight,
+                attn.norm_k.weight,
+                cos_3d,
+                sin_3d,
+                attn.norm_q.variance_epsilon,
+                attn.head_dim,
+                q_scale,
+            )
+        else:
+            query, key, value_bhsd = qkv_op(
+                qkv,
+                attn.norm_q.weight,
+                attn.norm_k.weight,
+                cos_3d,
+                sin_3d,
+                attn.norm_q.variance_epsilon,
+                attn.head_dim,
+            )
+    elif emit_bhsd:
         bhsd_op = _qk_norm_rope_bhsd_op(_wan_qknorm_block_rows(), prescaled=prescale)
         if prescale:
             query, key = bhsd_op(
@@ -727,15 +842,18 @@ def wan_self_attention_fused(
         if can_use_ring_uly is not None and can_use_ring_uly(
             attn, hidden_states, attn_metadata
         ):
+            ring_kwargs: dict[str, Any] = {"qk_prescaled": prescale}
+            if value_bhsd is not None:
+                ring_kwargs["value_bhsd"] = value_bhsd
             out = provider.ring_ulysses_flash_attention(
                 query,
                 key,
                 qkv,
                 attn,
                 attn_metadata,
-                qk_prescaled=prescale,
+                **ring_kwargs,
             )
-            return attn.dropout(attn.to_out(out.type_as(qkv)))
+            return attn.dropout(attn.to_out(out.type_as(query)))
 
     if emit_bhsd and _can_use_ring_bhsd(attn, query, key, attn_metadata):
         out = _ulysses_ring_flash_attention_bhsd(
@@ -745,12 +863,15 @@ def wan_self_attention_fused(
             attn,
             prescale=prescale,
         )
-        return attn.dropout(attn.to_out(out.type_as(qkv)))
+        return attn.dropout(attn.to_out(out.type_as(query)))
 
     if emit_bhsd:
         query = query.transpose(1, 2)
         key = key.transpose(1, 2)
-    value = qkv[..., 2 * attn.num_heads * attn.head_dim :].unflatten(2, heads)
+    if value_bhsd is not None:
+        value = value_bhsd.transpose(1, 2)
+    else:
+        value = qkv[..., 2 * attn.num_heads * attn.head_dim :].unflatten(2, heads)
     out = attn.attn(query, key, value, attn_metadata)
     out = out.flatten(2, 3).type_as(query)
     return attn.dropout(attn.to_out(out))

@@ -88,6 +88,7 @@ def _ring_ulysses_attention_body(
     ring_axis: str = "ring",
     uly_axis: str = "uly",
     qk_head_major: bool = True,
+    v_head_major: bool = False,
     qk_prescaled: bool = False,
     kv_seq_len: int | None = None,
     use_fixed_m: bool | None = None,
@@ -100,7 +101,8 @@ def _ring_ulysses_attention_body(
     Args:
         q, k: ``(H, S_local, D)`` when ``qk_head_major=True``, else
             ``(S_local, H, D)``.
-        qkv: ``(S_local, 3 * H * D)``; V is its last third.
+        qkv: ``(H, S_local, D)`` pre-transposed V when ``v_head_major=True``,
+            else ``(S_local, 3 * H * D)`` QKV (V is its last third).
         heads: Total number of attention heads before Ulysses split.
         head_dim: Per-head dimension (``D``).
         scale: Attention softmax scale (unused inside kernel when
@@ -108,6 +110,7 @@ def _ring_ulysses_attention_body(
         ring_axis: Mesh axis for ring K/V rotation.
         uly_axis: Mesh axis for Ulysses head/sequence all-to-all.
         qk_head_major: Whether ``q`` and ``k`` are already ``(H, S_local, D)``.
+        v_head_major: Whether ``qkv`` is already head-major V ``(H, S_local, D)``.
         qk_prescaled: Whether ``q`` already carries ``scale * log2(e)``.
         kv_seq_len: Optional real per-ring-shard KV length under symmetric
             per-ring-shard padding (e.g. ``37800`` on ``37888``).
@@ -117,7 +120,6 @@ def _ring_ulysses_attention_body(
     Returns:
         Attention output ``(S_local, H * D)`` in ``q.dtype``.
     """
-    s_local = qkv.shape[0]
     inner = heads * head_dim
     uly_size = lax.axis_size(uly_axis)
 
@@ -128,15 +130,22 @@ def _ring_ulysses_attention_body(
         qh = q.transpose(1, 0, 2)
         kh = k.transpose(1, 0, 2)
 
-    v_raw = qkv[:, 2 * inner : 3 * inner]
-    vh = v_raw.reshape(s_local, heads, head_dim).transpose(1, 0, 2)
+    if v_head_major:
+        s_local = qkv.shape[1]
+        v_for_check = qkv
+        vh = qkv
+    else:
+        s_local = qkv.shape[0]
+        v_for_check = qkv[:, 2 * inner : 3 * inner]
+        vh = v_for_check.reshape(s_local, heads, head_dim).transpose(1, 0, 2)
 
     # When unpadded (kv_seq_len is None), compute the cross-(ring, uly) |V|
-    # safety verdict on raw un-transposed v_raw so ring_fixed_m_operands has no
-    # data dependency on V's Ulysses all-to-all and can overlap with it.
+    # safety verdict pre-all_to_all. Avoid lax.axis_index here: TorchTPU's
+    # pallas.jax_op SPMD partitioner rejects stablehlo.partition_id, so padded
+    # runs compute masked v_ok post-all_to_all inside ring_fixed_m_operands.
     precomputed_v_ok: jax.Array | None = None
     if kv_seq_len is None:
-        v_max_local = jnp.max(jnp.abs(v_raw)).astype(jnp.float32)
+        v_max_local = jnp.max(jnp.abs(v_for_check)).astype(jnp.float32)
         v_max_global = lax.pmax(v_max_local, axis_name=(ring_axis, uly_axis))
         precomputed_v_ok = v_max_global <= RING_V_MAX_BOUND
 
@@ -184,6 +193,7 @@ def _ring_ulysses_attention_op(
     qk_head_major: bool,
     qk_prescaled: bool,
     kv_seq_len: int | None,
+    v_head_major: bool = False,
 ) -> Any:
     """Builds the fused 2D (outer, ring, uly) Ulysses + Ring torch custom op."""
     mesh = cast(Any, torch).tpu.pallas.get_pallas_mesh(
@@ -192,6 +202,7 @@ def _ring_ulysses_attention_op(
     )
     spec_qk = PartitionSpec("batch", "ring", "uly", None, None, None)
     spec_2d = PartitionSpec("batch", "ring", "uly", None, None)
+    spec_v = spec_qk if v_head_major else spec_2d
 
     def _body(q: jax.Array, k: jax.Array, qkv: jax.Array, scale: float) -> jax.Array:
         out = _ring_ulysses_attention_body(
@@ -204,6 +215,7 @@ def _ring_ulysses_attention_op(
             ring_axis="ring",
             uly_axis="uly",
             qk_head_major=qk_head_major,
+            v_head_major=v_head_major,
             qk_prescaled=qk_prescaled,
             kv_seq_len=kv_seq_len,
         )
@@ -213,15 +225,16 @@ def _ring_ulysses_attention_op(
         return jax.shard_map(
             functools.partial(_body, scale=scale),
             mesh=mesh,
-            in_specs=(spec_qk, spec_qk, spec_2d),
+            in_specs=(spec_qk, spec_qk, spec_v),
             out_specs=spec_2d,
             check_vma=False,
         )(q, k, qkv)
 
+    v_tag = "_vhm" if v_head_major else ""
     op_name = (
         f"pallas::wan_ring_ulysses_bhsd_{outer_size}_{ring_size}_{uly_size}"
         f"_{heads}_{head_dim}_{'hm' if qk_head_major else 'sm'}"
-        f"_{'ps' if qk_prescaled else 'ns'}_{kv_seq_len or 0}"
+        f"_{'ps' if qk_prescaled else 'ns'}_{kv_seq_len or 0}{v_tag}"
     )
     # jax_op's stub types partition specs as tuple[tuple[str, ...], ...].
     # pyrefly: ignore[no-matching-overload]
@@ -229,12 +242,19 @@ def _ring_ulysses_attention_op(
         op_name,
         _fn,
         mesh=mesh,
-        input_partition_specs=(spec_qk, spec_qk, spec_2d, None),
+        input_partition_specs=(spec_qk, spec_qk, spec_v, None),
         output_partition_specs=(spec_2d,),
     )
-    op.register_fake(
-        lambda q, k, qkv, scale: qkv.new_empty((*qkv.shape[:4], qkv.shape[4] // 3))
-    )
+    if v_head_major:
+        op.register_fake(
+            lambda q, k, v, scale: v.new_empty(
+                (*v.shape[:3], v.shape[4], v.shape[3] * v.shape[5])
+            )
+        )
+    else:
+        op.register_fake(
+            lambda q, k, qkv, scale: qkv.new_empty((*qkv.shape[:4], qkv.shape[4] // 3))
+        )
     return op
 
 
@@ -384,6 +404,7 @@ def ring_ulysses_flash_attention(
     attn_metadata: Any = None,
     *,
     qk_prescaled: bool = False,
+    value_bhsd: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Fused 2D Ulysses + Ring self-attention for one ``WanSelfAttention`` call.
 
@@ -391,10 +412,14 @@ def ring_ulysses_flash_attention(
         query, key: Normalized, rotated Q and K, either head-major
             ``(1, H, S_local, D)`` or sequence-major ``(1, S_local, H, D)`` /
             ``(S_local, H * D)``.
-        qkv: ``(1, S_local, 3 * H * D)`` QKV projection (V is its last third).
+        qkv: ``(1, S_local, 3 * H * D)`` QKV projection (V is its last third
+            unless ``value_bhsd`` is provided).
         attn: ``WanSelfAttention`` module.
         attn_metadata: Optional attention metadata.
         qk_prescaled: Whether ``query`` already carries ``softmax_scale * log2(e)``.
+        value_bhsd: Optional pre-transposed head-major V ``(1, H, S_local, D)``
+            from ``qkv_norm_rope_bhsd``; when set, bypasses V slicing/transpose
+            and lets XLA free ``qkv`` immediately.
 
     Returns:
         Pre-``to_out`` attention output ``(1, S_local, H * D)``.
@@ -410,6 +435,13 @@ def ring_ulysses_flash_attention(
     head_major = (
         query.ndim == 4 and query.shape[1] == heads and query.shape[2] == s_local
     )
+    v_head_major = (
+        value_bhsd is not None
+        and value_bhsd.ndim == 4
+        and value_bhsd.shape[1] == heads
+        and value_bhsd.shape[2] == s_local
+        and value_bhsd.shape[3] == head_dim
+    )
     kv_seq_len = _ring_padded_kv_seq_len(
         s_local, ring_size=ring_size, uly_size=uly_size
     )
@@ -422,6 +454,7 @@ def ring_ulysses_flash_attention(
         head_major,
         qk_prescaled,
         kv_seq_len,
+        v_head_major,
     )
     qk_shape = (
         (1, 1, 1, heads, s_local, head_dim)
@@ -436,10 +469,15 @@ def ring_ulysses_flash_attention(
     if scale is None:
         scale = 1.0 / math.sqrt(head_dim)
 
+    v_arg = (
+        value_bhsd.reshape(1, 1, 1, heads, s_local, head_dim)
+        if v_head_major and value_bhsd is not None
+        else qkv.reshape(1, 1, 1, s_local, width)
+    )
     out = op(
         query.reshape(qk_shape),
         key.reshape(qk_shape),
-        qkv.reshape(1, 1, 1, s_local, width),
+        v_arg,
         float(scale),
     )
     return out.reshape(1, s_local, heads * head_dim)
