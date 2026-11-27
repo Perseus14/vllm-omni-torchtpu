@@ -38,7 +38,7 @@ import threading
 import weakref
 from collections import OrderedDict
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import torch
@@ -69,6 +69,9 @@ class _CacheEntry:
     meta: tuple[torch.Size, torch.dtype, torch.device]
     embedded_text: torch.Tensor
     kv_by_attn: dict[int, tuple[torch.Tensor, torch.Tensor]]
+    kv_hm_by_attn: dict[int, tuple[torch.Tensor, torch.Tensor]] = field(
+        default_factory=dict
+    )
 
 
 @dataclass(frozen=True)
@@ -77,6 +80,9 @@ class _ActiveCrossKVContext:
     raw_text: torch.Tensor
     embedded_text: torch.Tensor
     kv_by_attn: dict[int, tuple[torch.Tensor, torch.Tensor]]
+    kv_hm_by_attn: dict[int, tuple[torch.Tensor, torch.Tensor]] = field(
+        default_factory=dict
+    )
 
 
 _ACTIVE_STATE = threading.local()
@@ -114,9 +120,22 @@ def _extract_transformer_inputs(
 def _precompute_cross_kv(
     model: Any,
     raw_encoder_hidden_states: torch.Tensor,
-) -> tuple[torch.Tensor, dict[int, tuple[torch.Tensor, torch.Tensor]]]:
+) -> tuple[
+    torch.Tensor,
+    dict[int, tuple[torch.Tensor, torch.Tensor]],
+    dict[int, tuple[torch.Tensor, torch.Tensor]],
+]:
+    from vllm_omni_torchtpu.wan_fused_cross_attn import (
+        is_wan_fused_cross_attn_enabled,
+    )
+
     embedded = model.condition_embedder.text_embedder(raw_encoder_hidden_states)
     kv_by_attn: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+    kv_hm_by_attn: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+    precompute_hm = (
+        is_wan_fused_cross_attn_enabled()
+        and raw_encoder_hidden_states.device.type == "tpu"
+    )
     blocks = getattr(model, "blocks", ())
     start = getattr(model, "start_layer", 0)
     end = getattr(model, "end_layer", len(blocks))
@@ -130,13 +149,28 @@ def _precompute_cross_kv(
         k = k.unflatten(2, (attn2.num_heads, attn2.head_dim))
         v = v.unflatten(2, (attn2.num_heads, attn2.head_dim))
         kv_by_attn[id(attn2)] = (k, v)
+        if (
+            precompute_hm
+            and k.dtype == torch.bfloat16
+            and v.dtype == torch.bfloat16
+            and 8 <= k.shape[1] <= 512
+            and k.shape[1] % 8 == 0
+            and k.shape[3] == 128
+        ):
+            kv_hm_by_attn[id(attn2)] = (
+                k.permute(0, 2, 1, 3).contiguous(),
+                v.permute(0, 2, 1, 3).contiguous(),
+            )
     if raw_encoder_hidden_states.device.type == "tpu" and kv_by_attn:
         to_sync = [embedded]
         for k, v in kv_by_attn.values():
             to_sync.append(k)
             to_sync.append(v)
+        for k_hm, v_hm in kv_hm_by_attn.values():
+            to_sync.append(k_hm)
+            to_sync.append(v_hm)
         synchronize_tensors(to_sync, wait=False)
-    return embedded, kv_by_attn
+    return embedded, kv_by_attn, kv_hm_by_attn
 
 
 def _get_or_compute_entry(
@@ -169,13 +203,16 @@ def _get_or_compute_entry(
     ):
         cache.move_to_end(key)
         return entry
-    embedded, kv_by_attn = _precompute_cross_kv(model, raw_encoder_hidden_states)
+    embedded, kv_by_attn, kv_hm_by_attn = _precompute_cross_kv(
+        model, raw_encoder_hidden_states
+    )
     entry = _CacheEntry(
         ref=weakref.ref(raw_encoder_hidden_states),
         version=version,
         meta=meta,
         embedded_text=embedded,
         kv_by_attn=kv_by_attn,
+        kv_hm_by_attn=kv_hm_by_attn,
     )
     cache[key] = entry
     cache.move_to_end(key)
@@ -261,10 +298,26 @@ def patch_wan_cross_attn_kv_cache() -> None:
                 return orig_cross_forward(
                     self, hidden_states, encoder_hidden_states, attn_metadata
                 )
+            from vllm_omni_torchtpu.wan_fused_cross_attn import (
+                maybe_run_fused_wan_cross_attn_with_kv,
+            )
+
+            key, value = kv
+            kv_hm = ctx.kv_hm_by_attn.get(id(self))
+            fused_key, fused_val = kv_hm if kv_hm is not None else (key, value)
+            fused_out = maybe_run_fused_wan_cross_attn_with_kv(
+                self,
+                hidden_states,
+                fused_key,
+                fused_val,
+                attn_metadata,
+                kv_head_major=kv_hm is not None,
+            )
+            if fused_out is not None:
+                return fused_out
             query = self.to_q(hidden_states)
             query = self.norm_q(query)
             query = query.unflatten(2, (self.num_heads, self.head_dim))
-            key, value = kv
             hidden_states = self.attn(query, key, value, attn_metadata)
             hidden_states = hidden_states.flatten(2, 3)
             hidden_states = hidden_states.type_as(query)
@@ -299,6 +352,7 @@ def patch_wan_cross_attn_kv_cache() -> None:
                 raw_text=raw_enc,
                 embedded_text=entry.embedded_text,
                 kv_by_attn=entry.kv_by_attn,
+                kv_hm_by_attn=entry.kv_hm_by_attn,
             )
             with _activate_cross_kv(ctx):
                 return orig_model_forward(self, *args, **kwargs)
