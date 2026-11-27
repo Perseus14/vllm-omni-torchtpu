@@ -37,6 +37,7 @@ from vllm_torchtpu.utils import synchronize_tensors
 
 from vllm_omni_torchtpu.patches.ipc import (
     _patch_diffusion_ipc_cpu_pack,
+    _patch_diffusion_ipc_pooled_unpack,
 )
 from vllm_omni_torchtpu.patches.ltx2 import (
     _SPLIT_ROPE_PATCHED as _SPLIT_ROPE_PATCHED,
@@ -93,6 +94,7 @@ def apply_omni_tpu_patches() -> None:
     import os
 
     os.environ.setdefault("VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT", "1800.0")
+    _patch_diffusion_ipc_pooled_unpack()
     logger.info("Applied TPU patch: extended VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT to 1800s.")
 
 
