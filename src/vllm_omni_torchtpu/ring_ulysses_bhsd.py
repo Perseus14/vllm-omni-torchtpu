@@ -733,7 +733,7 @@ def _qkv_norm_rope(
     """QKV projection + fused q/k RMSNorm + RoPE (matches ``rope.py``)."""
     from vllm_omni_torchtpu import rope as rope_mod
 
-    _repeat_pairs = rope_mod._repeat_pairs
+    _table_3d = rope_mod._table_3d
     op_for = getattr(rope_mod, "qk_norm_rope_op_for", None)
     qk_op = op_for(attn) if op_for is not None else rope_mod._qk_norm_rope_op()
 
@@ -742,7 +742,7 @@ def _qkv_norm_rope(
     cos, sin = rotary_emb
 
     def _table(t: torch.Tensor) -> torch.Tensor:
-        t = _repeat_pairs(t.reshape(t.shape[0], seq, -1))
+        t = _table_3d(t, seq, attn.head_dim)
         return t.expand(batch, seq, attn.head_dim).reshape(batch * seq, -1)
 
     query, key = qk_op(

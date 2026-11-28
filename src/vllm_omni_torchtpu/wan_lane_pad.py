@@ -151,7 +151,12 @@ def patch_wan_lane_pad() -> None:
             padded_shard = torch.cat(
                 [ring_shard, ring_shard.new_zeros(pad_shape)], dim=dim
             )
-            return padded_shard.chunk(uly_size, dim=dim)[get_ulysses_parallel_rank()]
+            shard = padded_shard.chunk(uly_size, dim=dim)[get_ulysses_parallel_rank()]
+            from vllm_omni_torchtpu.patches.wan_hlo_glue import (
+                wan_lane_pad_contiguous_enabled,
+            )
+
+            return shard.contiguous() if wan_lane_pad_contiguous_enabled() else shard
 
         setattr(_lane_padded_shard, _PATCHED, True)
         split_cls._shard_with_auto_pad = _lane_padded_shard
