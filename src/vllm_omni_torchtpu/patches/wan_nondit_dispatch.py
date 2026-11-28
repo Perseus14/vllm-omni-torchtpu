@@ -222,6 +222,17 @@ def _is_cpu_generator_spec(generator: Any) -> bool:
     return False
 
 
+def _same_generator_spec(a: Any, b: Any) -> bool:
+    """Compare generator specs by underlying ``Generator`` object identity."""
+    if a is b:
+        return True
+    if isinstance(a, list) and isinstance(b, list) and len(a) == len(b):
+        return all(x is y for x, y in zip(a, b, strict=True))
+    if isinstance(a, list) and len(a) == 1 and a[0] is b:
+        return True
+    return isinstance(b, list) and len(b) == 1 and b[0] is a
+
+
 def _expected_t2v_latent_shape(
     pipeline: Any, req: Any
 ) -> tuple[tuple[int, int, int, int, int], Any] | None:
@@ -317,17 +328,16 @@ def _patch_async_prepare_latents() -> bool:
                 int(height) // self.vae_scale_factor_spatial,
                 int(width) // self.vae_scale_factor_spatial,
             )
-            if (
-                state is not None
-                and state.get("future") is not None
-                and latents is None
-                and dtype == torch.float32
-                and tuple(state["shape"]) == expected_shape
-                and state["generator"] is generator
-            ):
+            if state is not None and state.get("future") is not None:
                 fut: Future[torch.Tensor] = state.pop("future")
                 latents_cpu = fut.result()
-                return latents_cpu.to(device=device, dtype=dtype)
+                if (
+                    latents is None
+                    and dtype == torch.float32
+                    and tuple(state["shape"]) == expected_shape
+                    and _same_generator_spec(state["generator"], generator)
+                ):
+                    return latents_cpu.to(device=device, dtype=dtype)
             return orig_prepare(
                 self,
                 batch_size,
