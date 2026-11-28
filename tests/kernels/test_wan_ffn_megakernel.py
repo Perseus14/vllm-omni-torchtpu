@@ -667,6 +667,143 @@ def test_nouter_cfg_smart_defaults(monkeypatch: pytest.MonkeyPatch):
     assert cfg_256.prefetch_w_dn is False
     assert cfg_256.lp_scheduler is True
 
+    monkeypatch.delenv("VLLM_OMNI_TPU_WAN_MK_FFN_BM_DN")
+    monkeypatch.delenv("VLLM_OMNI_TPU_WAN_MK_FFN_BN_DN")
+    monkeypatch.delenv("VLLM_OMNI_TPU_WAN_MK_FFN_LP")
+    cfg_mo = mod._nouter_cfg(hybrid_xla_up=False, fuse_norm=True)
+    assert cfg_mo.fuse_norm is True
+    assert cfg_mo.hybrid_xla_up is False
+    assert cfg_mo.sub_n_up == 512
+    assert cfg_mo.norm_rows == 8
+    assert cfg_mo.ep_rows_up == 64
+    assert cfg_mo.gelu_impl == "logistic"
+    assert cfg_mo.f32_bias_up is True
+    assert cfg_mo.snake_up is True
+    assert cfg_mo.prefetch_w_dn is True
+    assert cfg_mo.lp_scheduler is False
+
+
+@pytest.mark.parametrize("snake_up", [False, True])
+@pytest.mark.parametrize("f32_bias_up", [False, True])
+def test_wan_ffn_up_v2_mouter_fused_norm_exact(snake_up: bool, f32_bias_up: bool):
+    from jax.experimental.pallas import tpu as pltpu
+
+    rng = np.random.default_rng(77 + int(snake_up) + 2 * int(f32_bias_up))
+    seq_len, dim, ffn_dim = 768, 256, 512  # n_m=3, n_c=2 (tests even & odd snake)
+    cfg = ffn_nouter_v2.FfnNOuterV2Config(
+        bm_up=256,
+        bn_up=256,
+        bk_up=128,
+        bm_dn=256,
+        bn_dn=256,
+        bk_dn=128,
+        ep_rows_up=64,
+        gelu_impl="logistic",
+        fuse_norm=True,
+        sub_n_up=256,
+        norm_rows=8,
+        snake_up=snake_up,
+        f32_bias_up=f32_bias_up,
+        lp_scheduler=False,
+        hybrid_xla_up=False,
+    )
+    x = _bf16_jax(rng, (1, seq_len, dim), scale=1.5)
+    scale = _bf16_jax(rng, (1, 1, dim), scale=0.2)
+    shift = _bf16_jax(rng, (1, 1, dim), scale=0.2)
+    wu_nk = _bf16_jax(rng, (ffn_dim, dim), scale=1.0 / np.sqrt(dim))
+    bu = _bf16_jax(rng, (ffn_dim,), scale=0.1)
+    wu_ck = wan_kn_tile_pack.pack_kn_chunks(wu_nk, cfg.bn_up, chunk_axis="n")
+    wu_kn = wan_kn_tile_pack.pack_kn(wu_nk)
+
+    out = ffn_nouter_v2.wan_ffn_up_v2(
+        x,
+        scale,
+        shift,
+        wu_ck,
+        bu,
+        eps=1e-6,
+        cfg=cfg,
+        interpret=pltpu.InterpretParams(detect_races=True),
+    )
+    assert out.shape == (1, seq_len, ffn_dim)
+    assert out.dtype == jnp.bfloat16
+    assert bool(jnp.all(jnp.isfinite(out)))
+
+    @jax.jit
+    def _jit_ref(xi, sc, sh, w, b):
+        xf = xi.astype(jnp.float32)
+        mean = jnp.sum(xf, axis=-1, keepdims=True) * jnp.float32(1.0 / dim)
+        diff = xf - mean
+        var = jnp.sum(diff * diff, axis=-1, keepdims=True) * jnp.float32(1.0 / dim)
+        xn = (
+            diff
+            * lax.rsqrt(var + jnp.float32(1e-6))
+            * (jnp.float32(1.0) + sc.astype(jnp.float32))
+            + sh.astype(jnp.float32)
+        ).astype(jnp.bfloat16)
+        acc = _tiled_dot_f32(xn, w, cfg.bk_up)
+        h = (
+            acc + b.astype(jnp.float32)
+            if f32_bias_up
+            else (acc.astype(jnp.bfloat16) + b).astype(jnp.float32)
+        )
+        return ffn_nouter_v2.exact_gelu_f32(h, "logistic").astype(jnp.bfloat16)
+
+    ref = _jit_ref(x, scale, shift, wu_kn, bu)
+    # 8-row vs full-S CPU sum reduction can flip ~5-130 / 393k BF16 rounding ties.
+    out_f = np.asarray(out, dtype=np.float64)
+    ref_f = np.asarray(ref, dtype=np.float64)
+    assert float(np.abs(out_f - ref_f).mean()) < 1e-6
+    cos = float(
+        np.dot(out_f.ravel(), ref_f.ravel())
+        / (np.linalg.norm(out_f) * np.linalg.norm(ref_f))
+    )
+    assert cos > 0.99999999
+
+    if snake_up:
+        cfg_nosnake = ffn_nouter_v2.FfnNOuterV2Config(
+            **{**cfg.__dict__, "snake_up": False}
+        )
+        out_ns = ffn_nouter_v2.wan_ffn_up_v2(
+            x, scale, shift, wu_ck, bu, eps=1e-6, cfg=cfg_nosnake, interpret=True
+        )
+        assert bool(jnp.array_equal(out, out_ns))
+
+
+def test_check_cfg_fuse_norm_validation():
+    with pytest.raises(ValueError, match="norm_rows"):
+        ffn_nouter_v2._check_cfg(
+            256,
+            256,
+            256,
+            ffn_nouter_v2.FfnNOuterV2Config(
+                bm_up=256,
+                bn_up=256,
+                bk_up=128,
+                bm_dn=256,
+                bn_dn=256,
+                bk_dn=128,
+                fuse_norm=True,
+                norm_rows=12,
+            ),
+        )
+    with pytest.raises(ValueError, match="sub_n_up"):
+        ffn_nouter_v2._check_cfg(
+            256,
+            256,
+            256,
+            ffn_nouter_v2.FfnNOuterV2Config(
+                bm_up=256,
+                bn_up=256,
+                bk_up=128,
+                bm_dn=256,
+                bn_dn=256,
+                bk_dn=128,
+                fuse_norm=True,
+                sub_n_up=512,
+            ),
+        )
+
 
 # ---------------------------------------------------------------------------
 # wan_ffn_megakernel hooks

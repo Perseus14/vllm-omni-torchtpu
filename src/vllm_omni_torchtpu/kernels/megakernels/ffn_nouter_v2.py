@@ -51,6 +51,8 @@ from vllm_omni_torchtpu.kernels.wan_norm_adaln import wan_layer_norm_adaln
 _SUB_M = 256
 _SUB_N = 256
 _NEG_2_LOG2E = -2.0 * math.log2(math.e)
+_GELU_2_SQRT_2_OVER_PI = 2.0 * _GELU_SQRT_2_OVER_PI
+_GELU_2_SQRT_2_OVER_PI_X_C = 2.0 * _GELU_SQRT_2_OVER_PI_X_C
 
 
 @dataclasses.dataclass(frozen=True)
@@ -77,8 +79,12 @@ class FfnNOuterV2Config:
     vmem_limit_bytes: int = 59 * 1024 * 1024
     lp_scheduler: bool = True
     gelu_impl: str = "tanh"  # "tanh" | "logistic" | "exp2"
-    # Optional: fuse LN3+AdaLN3 into W_up or keep standalone wan_layer_norm_adaln
+    # Optional: fuse LN3+AdaLN3 into M-outer W_up (single x read, zero xn HBM).
     fuse_norm: bool = False
+    sub_n_up: int = 256  # inner dot N tile for fused M-outer W_up (256 or 512)
+    norm_rows: int = 8  # rows per VREG group in fused LN3 (8 = 40 VREGs, 0 spill)
+    snake_up: bool = True  # reverse ci on odd mi to reuse edge weight chunk
+    f32_bias_up: bool = False  # add b_up directly in FP32 (skips bf16 round-trip)
     # Optional: use XLA (K, N) for W_up+GELU and Pallas N-outer for W_dn+gate+res
     hybrid_xla_up: bool = False
 
@@ -88,10 +94,14 @@ DEFAULT_NOUTER_V2_CONFIG = FfnNOuterV2Config()
 
 def exact_gelu_f32(y: jax.Array, impl: str = "tanh") -> jax.Array:
     """100% exact FP32 tanh-GELU ``0.5 * y * (1 + tanh(u))``."""
-    u = y * (F32(_GELU_SQRT_2_OVER_PI) + F32(_GELU_SQRT_2_OVER_PI_X_C) * (y * y))
     if impl == "logistic":
-        # Exact identity: 0.5 * (1 + tanh(u)) == 1 / (1 + exp(-2u)) == sigmoid(2u)
-        return y * lax.logistic(F32(2.0) * u)
+        # Exact identity: 0.5 * (1 + tanh(u)) == sigmoid(2u), folding exact
+        # power-of-2 factor 2 into C0/C1 (zero extra rounding, -1 VALU op).
+        u2 = y * (
+            F32(_GELU_2_SQRT_2_OVER_PI) + F32(_GELU_2_SQRT_2_OVER_PI_X_C) * (y * y)
+        )
+        return y * lax.logistic(u2)
+    u = y * (F32(_GELU_SQRT_2_OVER_PI) + F32(_GELU_SQRT_2_OVER_PI_X_C) * (y * y))
     if impl == "exp2":
         # Exact identity using v7x native EUP exp2:
         # clamp exponent input to avoid +inf*0 edge if |y| is huge, though for
@@ -138,6 +148,70 @@ def _up_kernel(
                 g_ref[r_sl, sn : sn + _SUB_N] = exact_gelu_f32(h, gelu_impl).astype(
                     BF16
                 )
+
+
+def _mouter_norm_up_kernel(
+    x_ref: Any,  # (bm, D) BF16
+    w_ref: Any,  # (D, bn) BF16
+    b_ref: Any,  # (8, bn) FP32
+    sc_ref: Any,  # (8, D) FP32
+    sh_ref: Any,  # (8, D) FP32
+    g_ref: Any,  # (bm, bn) BF16
+    xn_vmem: Any,  # (bm, D) BF16 scratch VMEM (reused across all n_c chunks)
+    *,
+    bm: int,
+    bn: int,
+    dim: int,
+    bk: int,
+    sub_n: int,
+    ep_rows: int,
+    norm_rows: int,
+    eps: float,
+    gelu_impl: str,
+    f32_bias: bool,
+) -> None:
+    """M-outer fused ``LN3 + AdaLN3 -> W_up -> exact FP32 GELU`` (1x x read)."""
+    ci = pl.program_id(1)
+    inv_d = 1.0 / dim
+
+    @pl.when(ci == 0)
+    def _do_norm() -> None:
+        one_plus_sc = F32(1.0) + sc_ref[0:1, :]
+        sh_f = sh_ref[0:1, :]
+        for r0 in range(0, bm, norm_rows):
+            sl = slice(r0, r0 + norm_rows)
+            xf = x_ref[sl, :].astype(F32)
+            mean = jnp.sum(xf, axis=1, keepdims=True) * F32(inv_d)
+            diff = xf - mean
+            var = jnp.sum(diff * diff, axis=1, keepdims=True) * F32(inv_d)
+            rstd = lax.rsqrt(var + F32(eps))
+            xn_vmem[sl, :] = (diff * rstd * one_plus_sc + sh_f).astype(BF16)
+
+    n_k = dim // bk
+    for sn in range(0, bn, sub_n):
+        b_row = b_ref[0:1, sn : sn + sub_n]
+        if not f32_bias:
+            b_row = b_row.astype(BF16)
+        acc = lax.dot(
+            xn_vmem[:, 0:bk],
+            w_ref[0:bk, sn : sn + sub_n],
+            preferred_element_type=F32,
+        )
+        for ki in range(1, n_k):
+            k_sl = slice(ki * bk, (ki + 1) * bk)
+            acc = acc + lax.dot(
+                xn_vmem[:, k_sl],
+                w_ref[k_sl, sn : sn + sub_n],
+                preferred_element_type=F32,
+            )
+        for r0 in range(0, bm, ep_rows):
+            sl = slice(r0, r0 + ep_rows)
+            h = (
+                acc[sl, :] + b_row
+                if f32_bias
+                else (acc[sl, :].astype(BF16) + b_row).astype(F32)
+            )
+            g_ref[sl, sn : sn + sub_n] = exact_gelu_f32(h, gelu_impl).astype(BF16)
 
 
 def _emit_dn_epilogue(
@@ -364,17 +438,36 @@ def _cparams(
 def _check_cfg(seq_len: int, dim: int, ffn_dim: int, cfg: FfnNOuterV2Config) -> None:
     checks: list[tuple[bool, str]] = []
     if not cfg.hybrid_xla_up:
+        ep_up_base = cfg.bm_up if cfg.fuse_norm else _SUB_M
         checks.extend(
             (
                 (seq_len % cfg.bm_up == 0 and cfg.bm_up % _SUB_M == 0, "bm_up"),
                 (ffn_dim % cfg.bn_up == 0 and cfg.bn_up % _SUB_N == 0, "bn_up"),
                 (dim % cfg.bk_up == 0 and cfg.bk_up % NUM_LANES == 0, "bk_up"),
                 (
-                    _SUB_M % cfg.ep_rows_up == 0 and cfg.ep_rows_up % NUM_SUBLANES == 0,
+                    ep_up_base % cfg.ep_rows_up == 0
+                    and cfg.ep_rows_up % NUM_SUBLANES == 0,
                     "ep_up",
                 ),
             )
         )
+        if cfg.fuse_norm:
+            checks.extend(
+                (
+                    (
+                        cfg.sub_n_up >= _SUB_N
+                        and cfg.sub_n_up % _SUB_N == 0
+                        and cfg.bn_up % cfg.sub_n_up == 0,
+                        "sub_n_up",
+                    ),
+                    (
+                        cfg.norm_rows >= NUM_SUBLANES
+                        and cfg.norm_rows % NUM_SUBLANES == 0
+                        and cfg.bm_up % cfg.norm_rows == 0,
+                        "norm_rows",
+                    ),
+                )
+            )
     checks.extend(
         (
             (seq_len % cfg.bm_dn == 0 and cfg.bm_dn % _SUB_M == 0, "bm_dn"),
@@ -424,6 +517,87 @@ def wan_ffn_up_v2(
 
     if not interpret:
         x = with_layout_constraint(x, Layout((0, 1, 2)))
+
+    if cfg.fuse_norm and not cfg.hybrid_xla_up:
+        chunk_packed = w_up.ndim == 3
+        n_chunks = ffn_dim // cfg.bn_up
+        n_m = seq_len // cfg.bm_up
+        b_up_8 = jnp.broadcast_to(
+            b_up.reshape(1, ffn_dim).astype(F32), (NUM_SUBLANES, ffn_dim)
+        )
+        scale_b = _pack_vec(scale, dim)
+        shift_b = _pack_vec(shift, dim)
+        w_mode = pl.Buffered(cfg.w_buf_up)
+
+        def _ci_map(mi: Any, ci: Any) -> Any:
+            if not cfg.snake_up:
+                return ci
+            return jnp.where((mi & 1) == 0, ci, (n_chunks - 1) - ci)
+
+        if chunk_packed:
+            w_spec = pl.BlockSpec(
+                (None, dim, cfg.bn_up),
+                lambda mi, ci: (_ci_map(mi, ci), 0, 0),
+                pipeline_mode=w_mode,
+            )
+        else:
+            w_spec = pl.BlockSpec(
+                (dim, cfg.bn_up),
+                lambda mi, ci: (0, _ci_map(mi, ci)),
+                pipeline_mode=w_mode,
+            )
+        cparams = _cparams(
+            cfg, interpret, dimension_semantics=("arbitrary", "arbitrary")
+        )
+
+        def _run_fused(
+            x_2d: jax.Array, sc_2d: jax.Array, sh_2d: jax.Array
+        ) -> jax.Array:
+            return pl.pallas_call(
+                functools.partial(
+                    _mouter_norm_up_kernel,
+                    bm=cfg.bm_up,
+                    bn=cfg.bn_up,
+                    dim=dim,
+                    bk=cfg.bk_up,
+                    sub_n=cfg.sub_n_up,
+                    ep_rows=cfg.ep_rows_up,
+                    norm_rows=cfg.norm_rows,
+                    eps=eps,
+                    gelu_impl=cfg.gelu_impl,
+                    f32_bias=cfg.f32_bias_up,
+                ),
+                out_shape=jax.ShapeDtypeStruct((seq_len, ffn_dim), x.dtype),
+                grid=(n_m, n_chunks),
+                in_specs=[
+                    pl.BlockSpec((cfg.bm_up, dim), lambda mi, ci: (mi, 0)),
+                    w_spec,
+                    pl.BlockSpec(
+                        (NUM_SUBLANES, cfg.bn_up),
+                        lambda mi, ci: (0, _ci_map(mi, ci)),
+                    ),
+                    pl.BlockSpec((NUM_SUBLANES, dim), lambda mi, ci: (0, 0)),
+                    pl.BlockSpec((NUM_SUBLANES, dim), lambda mi, ci: (0, 0)),
+                ],
+                out_specs=pl.BlockSpec(
+                    (cfg.bm_up, cfg.bn_up),
+                    lambda mi, ci: (mi, _ci_map(mi, ci)),
+                ),
+                scratch_shapes=[pltpu.VMEM((cfg.bm_up, dim), x.dtype)],
+                compiler_params=cparams,
+                interpret=interpret,
+                name="wan_ffn_mouter_norm_up_v2",
+            )(x_2d, w_up, b_up_8, sc_2d, sh_2d)
+
+        if batch == 1:
+            g = _run_fused(x[0], scale_b[0], shift_b[0])[None]
+        else:
+            sc_in = jnp.broadcast_to(scale_b, (batch, NUM_SUBLANES, dim))
+            sh_in = jnp.broadcast_to(shift_b, (batch, NUM_SUBLANES, dim))
+            g = jax.vmap(_run_fused)(x, sc_in, sh_in)
+        if not interpret:
+            g = with_layout_constraint(g, Layout((0, 1, 2)))
+        return g
 
     xn = wan_layer_norm_adaln(
         x,
@@ -676,11 +850,17 @@ def wan_ffn_nouter_v2_op(
         )
 
     tag = "ck" if chunk_packed else "kn"
+    fn_tag = (
+        f"_fn1_su{cfg.sub_n_up}_nr{cfg.norm_rows}"
+        f"_sn{int(cfg.snake_up)}_fb{int(cfg.f32_bias_up)}"
+        if cfg.fuse_norm
+        else ""
+    )
     name = (
         f"pallas::wan_ffn_v2_{tag}_u{cfg.bm_up}x{cfg.bn_up}x{cfg.bk_up}b{cfg.w_buf_up}"
         f"_d{cfg.bm_dn}x{cfg.bn_dn}x{cfg.bk_dn}b{cfg.w_buf_dn}"
         f"_s{cfg.sub_m_dn}x{cfg.sub_n_dn}_pf{int(cfg.prefetch_w_dn)}"
-        f"_lp{int(cfg.lp_scheduler)}_{cfg.gelu_impl}_hx{int(cfg.hybrid_xla_up)}"
+        f"_lp{int(cfg.lp_scheduler)}_{cfg.gelu_impl}_hx{int(cfg.hybrid_xla_up)}{fn_tag}"
     )
     op = pallas.jax_op(name, _fn)
     op.register_fake(lambda x, *_: x.new_empty(x.shape))
