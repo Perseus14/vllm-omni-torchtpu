@@ -108,7 +108,7 @@ def _metrics(got: np.ndarray, ref: np.ndarray) -> tuple[float, float, float]:
     return mae, max_abs, cos
 
 
-@pytest.mark.parametrize("version", ["v3", "v4", "v5"])
+@pytest.mark.parametrize("version", ["v3", "v4", "v5", "v6"])
 @pytest.mark.parametrize(
     ("seq_local", "valid_len", "block_rows"),
     [
@@ -174,6 +174,7 @@ def test_qkv_rope_d2d_cpu_interpret_parity(
         n_sub=256,
         use_v4=version == "v4",
         use_v5=version == "v5",
+        use_v6=version == "v6",
         interpret=True,
     )
 
@@ -290,7 +291,7 @@ def test_ring_ulysses_already_exchanged_boundary_parity(monkeypatch) -> None:
     np.testing.assert_allclose(diff, 0.0, atol=0.0, rtol=0.0)
 
 
-@pytest.mark.parametrize("version", ["v3", "v4", "v5"])
+@pytest.mark.parametrize("version", ["v3", "v4", "v5", "v6"])
 def test_qkv_rope_d2d_tpu_stablehlo_export(version: str) -> None:
     """Export production 18944x5120 shape for TPU; verify zero partition_id and zero all_to_all."""
     devs = jax.devices()
@@ -299,6 +300,7 @@ def test_qkv_rope_d2d_tpu_stablehlo_export(version: str) -> None:
     mesh = Mesh(np.array(devs[:8]).reshape(2, 2, 2), ("batch", "ring", "uly"))
     use_v4 = version == "v4"
     use_v5 = version == "v5"
+    use_v6 = version == "v6"
 
     fn_tpu = jax.shard_map(
         lambda x, sc, sh, w, b, wq, wk, c, s, vl: qkv_rope_d2d_jax(
@@ -319,6 +321,7 @@ def test_qkv_rope_d2d_tpu_stablehlo_export(version: str) -> None:
             n_sub=512,
             use_v4=use_v4,
             use_v5=use_v5,
+            use_v6=use_v6,
         ),
         mesh=mesh,
         in_specs=(PartitionSpec(),) * 10,
