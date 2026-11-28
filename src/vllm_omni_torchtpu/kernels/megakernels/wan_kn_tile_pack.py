@@ -34,6 +34,7 @@ from __future__ import annotations
 from typing import Any
 
 _PACKED_ATTR = "_tpu_weight_kn"
+_PACKED_SUB_ATTR = "_tpu_weight_kn_sub"
 _PACKED_2D_ATTR = "_tpu_weight_kn_2d"
 
 
@@ -145,4 +146,44 @@ def packed_weight(
     key_weight = _maybe_sync_and_release(linear, weight, packed, replace)
     # Plain attribute, not a buffer: it must not show up in state_dict.
     object.__setattr__(linear, _PACKED_ATTR, (key_weight, key, packed))
+    return packed
+
+
+def pack_kn_subchunks(weight: Any, chunk: int, sub_chunk: int) -> Any:
+    """Packs ``(N, K)`` into contiguous ``(N/chunk, chunk/sub_chunk, K, sub_chunk)``.
+
+    Pure bit-exact permutation enabling contiguous per-slice async rolling
+    weight prefetch in N-outer Pallas kernels (same total byte size as 2D).
+    """
+    if weight.ndim != 2:
+        raise ValueError(
+            f"pack_kn_subchunks expects a 2D (N, K) weight, got {weight.shape}."
+        )
+    n, k = weight.shape
+    if n % chunk:
+        raise ValueError(f"chunk={chunk} must divide N={n}.")
+    if chunk % sub_chunk:
+        raise ValueError(f"sub_chunk={sub_chunk} must divide chunk={chunk}.")
+    is_torch = hasattr(weight, "contiguous")
+    if is_torch:
+        weight = weight.detach()
+    reshaped = weight.reshape(n // chunk, chunk // sub_chunk, sub_chunk, k)
+    packed = (
+        reshaped.permute(0, 1, 3, 2) if is_torch else reshaped.transpose(0, 1, 3, 2)
+    )
+    return packed.contiguous() if is_torch else packed.copy()
+
+
+def packed_weight_subchunks(
+    linear: Any, chunk: int, sub_chunk: int, *, replace: bool = False
+) -> Any:
+    """Returns cached 4D sub-chunk pack ``(n_c, n_s, K, sub_chunk)``, packing once."""
+    weight = linear.weight
+    key = (chunk, sub_chunk)
+    cached = getattr(linear, _PACKED_SUB_ATTR, None)
+    if cached is not None and cached[0] is weight and cached[1] == key:
+        return cached[2]
+    packed = pack_kn_subchunks(weight, chunk, sub_chunk)
+    key_weight = _maybe_sync_and_release(linear, weight, packed, replace)
+    object.__setattr__(linear, _PACKED_SUB_ATTR, (key_weight, key, packed))
     return packed

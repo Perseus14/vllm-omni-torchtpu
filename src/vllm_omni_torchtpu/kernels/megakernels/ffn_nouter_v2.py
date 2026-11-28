@@ -69,6 +69,11 @@ class FfnNOuterV2Config:
     w_buf_dn: int = 1
     ep_rows_up: int = 32
     ep_rows_dn: int = 64
+    sub_m_dn: int = 256  # inner dot M tile (256 or 512; must divide bm_dn)
+    sub_n_dn: int = 256  # inner dot N tile (256 or 512; must divide bn_dn)
+    # Peeled contiguous 4D (n_c, n_s, F, sub_n_dn) rolling in-place weight prefetch
+    # hiding inter-chunk weight DMAs inside mi == n_m - 1 (0 extra VMEM).
+    prefetch_w_dn: bool = False
     vmem_limit_bytes: int = 59 * 1024 * 1024
     lp_scheduler: bool = True
     gelu_impl: str = "tanh"  # "tanh" | "logistic" | "exp2"
@@ -135,6 +140,36 @@ def _up_kernel(
                 )
 
 
+def _emit_dn_epilogue(
+    acc: jax.Array,
+    b_row: jax.Array,
+    g_row: jax.Array,
+    x_ref: Any,
+    out_ref: Any,
+    *,
+    sm: int,
+    sn: int,
+    sub_m: int,
+    sub_n: int,
+    ep_rows: int,
+    gate_is_bf16: bool,
+) -> None:
+    for r_off in range(0, sub_m, ep_rows):
+        r_acc = slice(r_off, r_off + ep_rows)
+        r_sl = slice(sm + r_off, sm + r_off + ep_rows)
+        # Match TorchTPU F.linear rounding: bf16(acc) + bf16(bias).
+        lin = acc[r_acc, :].astype(BF16) + b_row
+        if gate_is_bf16:
+            # Match native BF16 TorchTPU graph (bf16 mul -> bf16 add).
+            out_ref[r_sl, sn : sn + sub_n] = x_ref[r_sl, sn : sn + sub_n] + lin * g_row
+        else:
+            # Match FP32 gate promotion (f32 mul -> f32 add -> bf16).
+            o = lin.astype(F32) * g_row
+            out_ref[r_sl, sn : sn + sub_n] = (
+                x_ref[r_sl, sn : sn + sub_n].astype(F32) + o
+            ).astype(BF16)
+
+
 def _dn_kernel(
     g_ref: Any,  # (bm, F) BF16
     w_ref: Any,  # (F, bn) BF16
@@ -148,43 +183,154 @@ def _dn_kernel(
     ffn_dim: int,
     bk: int,
     ep_rows: int,
+    sub_m: int = _SUB_M,
+    sub_n: int = _SUB_N,
     gate_is_bf16: bool = False,
 ) -> None:
     n_k = ffn_dim // bk
-    for sn in range(0, bn, _SUB_N):
-        b_row = b_ref[0:1, sn : sn + _SUB_N].astype(BF16)
-        g_row = gate_ref[0:1, sn : sn + _SUB_N]
+    for sn in range(0, bn, sub_n):
+        b_row = b_ref[0:1, sn : sn + sub_n].astype(BF16)
+        g_row = gate_ref[0:1, sn : sn + sub_n]
         if gate_is_bf16:
             g_row = g_row.astype(BF16)
-        for sm in range(0, bm, _SUB_M):
+        for sm in range(0, bm, sub_m):
             acc = lax.dot(
-                g_ref[sm : sm + _SUB_M, 0:bk],
-                w_ref[0:bk, sn : sn + _SUB_N],
+                g_ref[sm : sm + sub_m, 0:bk],
+                w_ref[0:bk, sn : sn + sub_n],
                 preferred_element_type=F32,
             )
             for ki in range(1, n_k):
                 k_sl = slice(ki * bk, (ki + 1) * bk)
                 acc = acc + lax.dot(
-                    g_ref[sm : sm + _SUB_M, k_sl],
-                    w_ref[k_sl, sn : sn + _SUB_N],
+                    g_ref[sm : sm + sub_m, k_sl],
+                    w_ref[k_sl, sn : sn + sub_n],
                     preferred_element_type=F32,
                 )
-            for r_off in range(0, _SUB_M, ep_rows):
-                r_acc = slice(r_off, r_off + ep_rows)
-                r_sl = slice(sm + r_off, sm + r_off + ep_rows)
-                # Match TorchTPU F.linear rounding: bf16(acc) + bf16(bias).
-                lin = acc[r_acc, :].astype(BF16) + b_row
-                if gate_is_bf16:
-                    # Match native BF16 TorchTPU graph (bf16 mul -> bf16 add).
-                    out_ref[r_sl, sn : sn + _SUB_N] = (
-                        x_ref[r_sl, sn : sn + _SUB_N] + lin * g_row
-                    )
-                else:
-                    # Match FP32 gate promotion (f32 mul -> f32 add -> bf16).
-                    o = lin.astype(F32) * g_row
-                    out_ref[r_sl, sn : sn + _SUB_N] = (
-                        x_ref[r_sl, sn : sn + _SUB_N].astype(F32) + o
-                    ).astype(BF16)
+            _emit_dn_epilogue(
+                acc,
+                b_row,
+                g_row,
+                x_ref,
+                out_ref,
+                sm=sm,
+                sn=sn,
+                sub_m=sub_m,
+                sub_n=sub_n,
+                ep_rows=ep_rows,
+                gate_is_bf16=gate_is_bf16,
+            )
+
+
+def _dn_kernel_peeled_prefetch(
+    g_ref: Any,  # (bm, F) BF16
+    w_hbm: Any,  # (n_c, n_s, F, sub_n) BF16 in HBM
+    b_ref: Any,  # (8, bn) FP32
+    gate_ref: Any,  # (8, bn) FP32
+    x_ref: Any,  # (bm, bn) BF16
+    out_ref: Any,  # (bm, bn) BF16
+    w_vmem: Any,  # (n_s, F, sub_n) BF16 scratch VMEM (0 extra VMEM vs w_ref)
+    w_sems: Any,  # (n_s,) DMA semaphores
+    *,
+    bm: int,
+    bn: int,
+    ffn_dim: int,
+    bk: int,
+    ep_rows: int,
+    sub_m: int,
+    sub_n: int,
+    n_c: int,
+    n_m: int,
+    gate_is_bf16: bool,
+) -> None:
+    """Peeled N-outer ``W_dn`` with zero-extra-VMEM rolling in-place weight prefetch.
+
+    Peels ``mi == 0`` (lazy per-slice DMA wait) and ``mi == n_m - 1`` (async
+    in-place overwrite of each finished slice with ``w[ci + 1, si]``) so the
+    steady-state row tiles ``0 < mi < n_m - 1`` compile as one branch-free body.
+    """
+    n_k = ffn_dim // bk
+    n_s = bn // sub_n
+    ci = pl.program_id(0)
+    mi = pl.program_id(1)
+    is_first = mi == 0
+
+    def _run_slice(si: int) -> None:
+        sn = si * sub_n
+        b_row = b_ref[0:1, sn : sn + sub_n].astype(BF16)
+        g_row = gate_ref[0:1, sn : sn + sub_n]
+        if gate_is_bf16:
+            g_row = g_row.astype(BF16)
+        for sm in range(0, bm, sub_m):
+            acc = lax.dot(
+                g_ref[sm : sm + sub_m, 0:bk],
+                w_vmem[si, 0:bk, :],
+                preferred_element_type=F32,
+            )
+            for ki in range(1, n_k):
+                k_sl = slice(ki * bk, (ki + 1) * bk)
+                acc = acc + lax.dot(
+                    g_ref[sm : sm + sub_m, k_sl],
+                    w_vmem[si, k_sl, :],
+                    preferred_element_type=F32,
+                )
+            _emit_dn_epilogue(
+                acc,
+                b_row,
+                g_row,
+                x_ref,
+                out_ref,
+                sm=sm,
+                sn=sn,
+                sub_m=sub_m,
+                sub_n=sub_n,
+                ep_rows=ep_rows,
+                gate_is_bf16=gate_is_bf16,
+            )
+
+    @pl.when((ci == 0) & is_first)
+    def _kick0() -> None:
+        for si in range(n_s):
+            pltpu.make_async_copy(w_hbm.at[0, si], w_vmem.at[si], w_sems.at[si]).start()
+
+    if n_m == 1:
+        has_next = ci < n_c - 1
+        for si in range(n_s):
+            pltpu.make_async_copy(w_hbm.at[ci, si], w_vmem.at[si], w_sems.at[si]).wait()
+            _run_slice(si)
+
+            @pl.when(has_next)
+            def _pf_single(_si: int = si) -> None:
+                pltpu.make_async_copy(
+                    w_hbm.at[ci + 1, _si], w_vmem.at[_si], w_sems.at[_si]
+                ).start()
+
+        return
+
+    is_last = mi == n_m - 1
+    is_steady = (~is_first) & (~is_last)
+
+    @pl.when(is_steady)
+    def _steady() -> None:
+        for si in range(n_s):
+            _run_slice(si)
+
+    @pl.when(is_first)
+    def _first() -> None:
+        for si in range(n_s):
+            pltpu.make_async_copy(w_hbm.at[ci, si], w_vmem.at[si], w_sems.at[si]).wait()
+            _run_slice(si)
+
+    @pl.when(is_last)
+    def _last() -> None:
+        has_next = ci < n_c - 1
+        for si in range(n_s):
+            _run_slice(si)
+
+            @pl.when(has_next)
+            def _pf(_si: int = si) -> None:
+                pltpu.make_async_copy(
+                    w_hbm.at[ci + 1, _si], w_vmem.at[_si], w_sems.at[_si]
+                ).start()
 
 
 def _pack_vec(v: jax.Array, dim: int) -> jax.Array:
@@ -197,9 +343,14 @@ def _pack_vec(v: jax.Array, dim: int) -> jax.Array:
     return jnp.broadcast_to(v.astype(F32), (v.shape[0], NUM_SUBLANES, dim))
 
 
-def _cparams(cfg: FfnNOuterV2Config, interpret: bool) -> pltpu.CompilerParams:
+def _cparams(
+    cfg: FfnNOuterV2Config,
+    interpret: bool,
+    *,
+    dimension_semantics: tuple[str, str] = ("parallel", "parallel"),
+) -> pltpu.CompilerParams:
     kw: dict[str, Any] = {
-        "dimension_semantics": ("parallel", "parallel"),
+        "dimension_semantics": dimension_semantics,
     }
     if not interpret:
         kw["vmem_limit_bytes"] = cfg.vmem_limit_bytes
@@ -211,16 +362,43 @@ def _cparams(cfg: FfnNOuterV2Config, interpret: bool) -> pltpu.CompilerParams:
 
 
 def _check_cfg(seq_len: int, dim: int, ffn_dim: int, cfg: FfnNOuterV2Config) -> None:
-    checks = (
-        (seq_len % cfg.bm_up == 0 and cfg.bm_up % _SUB_M == 0, "bm_up"),
-        (ffn_dim % cfg.bn_up == 0 and cfg.bn_up % _SUB_N == 0, "bn_up"),
-        (dim % cfg.bk_up == 0 and cfg.bk_up % NUM_LANES == 0, "bk_up"),
-        (seq_len % cfg.bm_dn == 0 and cfg.bm_dn % _SUB_M == 0, "bm_dn"),
-        (dim % cfg.bn_dn == 0 and cfg.bn_dn % _SUB_N == 0, "bn_dn"),
-        (ffn_dim % cfg.bk_dn == 0 and cfg.bk_dn % NUM_LANES == 0, "bk_dn"),
-        (_SUB_M % cfg.ep_rows_up == 0 and cfg.ep_rows_up % NUM_SUBLANES == 0, "ep_up"),
-        (_SUB_M % cfg.ep_rows_dn == 0 and cfg.ep_rows_dn % NUM_SUBLANES == 0, "ep_dn"),
-        (cfg.gelu_impl in ("tanh", "logistic", "exp2"), "gelu_impl"),
+    checks: list[tuple[bool, str]] = []
+    if not cfg.hybrid_xla_up:
+        checks.extend(
+            (
+                (seq_len % cfg.bm_up == 0 and cfg.bm_up % _SUB_M == 0, "bm_up"),
+                (ffn_dim % cfg.bn_up == 0 and cfg.bn_up % _SUB_N == 0, "bn_up"),
+                (dim % cfg.bk_up == 0 and cfg.bk_up % NUM_LANES == 0, "bk_up"),
+                (
+                    _SUB_M % cfg.ep_rows_up == 0 and cfg.ep_rows_up % NUM_SUBLANES == 0,
+                    "ep_up",
+                ),
+            )
+        )
+    checks.extend(
+        (
+            (seq_len % cfg.bm_dn == 0 and cfg.bm_dn % _SUB_M == 0, "bm_dn"),
+            (dim % cfg.bn_dn == 0 and cfg.bn_dn % _SUB_N == 0, "bn_dn"),
+            (ffn_dim % cfg.bk_dn == 0 and cfg.bk_dn % NUM_LANES == 0, "bk_dn"),
+            (
+                cfg.sub_m_dn >= _SUB_M
+                and cfg.sub_m_dn % _SUB_M == 0
+                and cfg.bm_dn % cfg.sub_m_dn == 0,
+                "sub_m_dn",
+            ),
+            (
+                cfg.sub_n_dn >= _SUB_N
+                and cfg.sub_n_dn % _SUB_N == 0
+                and cfg.bn_dn % cfg.sub_n_dn == 0,
+                "sub_n_dn",
+            ),
+            (
+                cfg.sub_m_dn % cfg.ep_rows_dn == 0
+                and cfg.ep_rows_dn % NUM_SUBLANES == 0,
+                "ep_dn",
+            ),
+            (cfg.gelu_impl in ("tanh", "logistic", "exp2"), "gelu_impl"),
+        )
     )
     for ok, name in checks:
         if not ok:
@@ -340,50 +518,107 @@ def wan_ffn_dn_v2(
         g = with_layout_constraint(g, Layout((0, 1, 2)))
         x_res = with_layout_constraint(x_res, Layout((0, 1, 2)))
 
+    use_prefetch = cfg.prefetch_w_dn and w_dn.ndim == 4
     chunk_packed = w_dn.ndim == 3
+    if cfg.prefetch_w_dn and w_dn.ndim != 4:
+        raise ValueError(
+            f"wan_ffn_dn_v2: prefetch_w_dn=True requires 4D (n_c, n_s, F, sub_n) "
+            f"weight, got shape {w_dn.shape}."
+        )
     n_chunks = dim // cfg.bn_dn
     n_m = seq_len // cfg.bm_dn
     # Inspect dtype before _pack_vec widens gate to F32 for the (8, bn) BlockSpec.
     gate_is_bf16 = gate.dtype == BF16
     gate_b = _pack_vec(gate, dim)
     b_dn_8 = jnp.broadcast_to(b_dn.reshape(1, dim).astype(F32), (NUM_SUBLANES, dim))
-    w_mode = pl.Buffered(cfg.w_buf_dn)
-    if chunk_packed:
-        w_spec = pl.BlockSpec(
-            (None, ffn_dim, cfg.bn_dn), lambda ci, mi: (ci, 0, 0), pipeline_mode=w_mode
+
+    if use_prefetch:
+        n_s = cfg.bn_dn // cfg.sub_n_dn
+        expected_shape = (n_chunks, n_s, ffn_dim, cfg.sub_n_dn)
+        if w_dn.shape != expected_shape:
+            raise ValueError(
+                f"wan_ffn_dn_v2: prefetch_w_dn=True expected weight shape "
+                f"{expected_shape}, got {w_dn.shape}."
+            )
+        cparams = _cparams(
+            cfg, interpret, dimension_semantics=("arbitrary", "arbitrary")
         )
+
+        def _run_one(g_2d: jax.Array, x_2d: jax.Array, gate_2d: jax.Array) -> jax.Array:
+            return pl.pallas_call(
+                functools.partial(
+                    _dn_kernel_peeled_prefetch,
+                    bm=cfg.bm_dn,
+                    bn=cfg.bn_dn,
+                    ffn_dim=ffn_dim,
+                    bk=cfg.bk_dn,
+                    ep_rows=cfg.ep_rows_dn,
+                    sub_m=cfg.sub_m_dn,
+                    sub_n=cfg.sub_n_dn,
+                    n_c=n_chunks,
+                    n_m=n_m,
+                    gate_is_bf16=gate_is_bf16,
+                ),
+                out_shape=jax.ShapeDtypeStruct((seq_len, dim), x_res.dtype),
+                grid=(n_chunks, n_m),
+                in_specs=[
+                    pl.BlockSpec((cfg.bm_dn, ffn_dim), lambda ci, mi: (mi, 0)),
+                    pl.BlockSpec(memory_space=pltpu.HBM),
+                    pl.BlockSpec((NUM_SUBLANES, cfg.bn_dn), lambda ci, mi: (0, ci)),
+                    pl.BlockSpec((NUM_SUBLANES, cfg.bn_dn), lambda ci, mi: (0, ci)),
+                    pl.BlockSpec((cfg.bm_dn, cfg.bn_dn), lambda ci, mi: (mi, ci)),
+                ],
+                out_specs=pl.BlockSpec((cfg.bm_dn, cfg.bn_dn), lambda ci, mi: (mi, ci)),
+                scratch_shapes=[
+                    pltpu.VMEM((n_s, ffn_dim, cfg.sub_n_dn), w_dn.dtype),
+                    pltpu.SemaphoreType.DMA((n_s,)),
+                ],
+                compiler_params=cparams,
+                interpret=interpret,
+                name="wan_ffn_dn_v2_pf",
+            )(g_2d, w_dn, b_dn_8, gate_2d, x_2d)
+
     else:
-        w_spec = pl.BlockSpec(
-            (ffn_dim, cfg.bn_dn), lambda ci, mi: (0, ci), pipeline_mode=w_mode
-        )
+        w_mode = pl.Buffered(cfg.w_buf_dn)
+        if chunk_packed:
+            w_spec = pl.BlockSpec(
+                (None, ffn_dim, cfg.bn_dn),
+                lambda ci, mi: (ci, 0, 0),
+                pipeline_mode=w_mode,
+            )
+        else:
+            w_spec = pl.BlockSpec(
+                (ffn_dim, cfg.bn_dn), lambda ci, mi: (0, ci), pipeline_mode=w_mode
+            )
+        cparams = _cparams(cfg, interpret)
 
-    cparams = _cparams(cfg, interpret)
-
-    def _run_one(g_2d: jax.Array, x_2d: jax.Array, gate_2d: jax.Array) -> jax.Array:
-        return pl.pallas_call(
-            functools.partial(
-                _dn_kernel,
-                bm=cfg.bm_dn,
-                bn=cfg.bn_dn,
-                ffn_dim=ffn_dim,
-                bk=cfg.bk_dn,
-                ep_rows=cfg.ep_rows_dn,
-                gate_is_bf16=gate_is_bf16,
-            ),
-            out_shape=jax.ShapeDtypeStruct((seq_len, dim), x_res.dtype),
-            grid=(n_chunks, n_m),
-            in_specs=[
-                pl.BlockSpec((cfg.bm_dn, ffn_dim), lambda ci, mi: (mi, 0)),
-                w_spec,
-                pl.BlockSpec((NUM_SUBLANES, cfg.bn_dn), lambda ci, mi: (0, ci)),
-                pl.BlockSpec((NUM_SUBLANES, cfg.bn_dn), lambda ci, mi: (0, ci)),
-                pl.BlockSpec((cfg.bm_dn, cfg.bn_dn), lambda ci, mi: (mi, ci)),
-            ],
-            out_specs=pl.BlockSpec((cfg.bm_dn, cfg.bn_dn), lambda ci, mi: (mi, ci)),
-            compiler_params=cparams,
-            interpret=interpret,
-            name="wan_ffn_dn_v2",
-        )(g_2d, w_dn, b_dn_8, gate_2d, x_2d)
+        def _run_one(g_2d: jax.Array, x_2d: jax.Array, gate_2d: jax.Array) -> jax.Array:
+            return pl.pallas_call(
+                functools.partial(
+                    _dn_kernel,
+                    bm=cfg.bm_dn,
+                    bn=cfg.bn_dn,
+                    ffn_dim=ffn_dim,
+                    bk=cfg.bk_dn,
+                    ep_rows=cfg.ep_rows_dn,
+                    sub_m=cfg.sub_m_dn,
+                    sub_n=cfg.sub_n_dn,
+                    gate_is_bf16=gate_is_bf16,
+                ),
+                out_shape=jax.ShapeDtypeStruct((seq_len, dim), x_res.dtype),
+                grid=(n_chunks, n_m),
+                in_specs=[
+                    pl.BlockSpec((cfg.bm_dn, ffn_dim), lambda ci, mi: (mi, 0)),
+                    w_spec,
+                    pl.BlockSpec((NUM_SUBLANES, cfg.bn_dn), lambda ci, mi: (0, ci)),
+                    pl.BlockSpec((NUM_SUBLANES, cfg.bn_dn), lambda ci, mi: (0, ci)),
+                    pl.BlockSpec((cfg.bm_dn, cfg.bn_dn), lambda ci, mi: (mi, ci)),
+                ],
+                out_specs=pl.BlockSpec((cfg.bm_dn, cfg.bn_dn), lambda ci, mi: (mi, ci)),
+                compiler_params=cparams,
+                interpret=interpret,
+                name="wan_ffn_dn_v2",
+            )(g_2d, w_dn, b_dn_8, gate_2d, x_2d)
 
     if batch == 1:
         out = _run_one(g[0], x_res[0], gate_b[0])[None]
@@ -443,8 +678,9 @@ def wan_ffn_nouter_v2_op(
     tag = "ck" if chunk_packed else "kn"
     name = (
         f"pallas::wan_ffn_v2_{tag}_u{cfg.bm_up}x{cfg.bn_up}x{cfg.bk_up}b{cfg.w_buf_up}"
-        f"_d{cfg.bm_dn}x{cfg.bn_dn}x{cfg.bk_dn}b{cfg.w_buf_dn}_{cfg.gelu_impl}"
-        f"_hx{int(cfg.hybrid_xla_up)}"
+        f"_d{cfg.bm_dn}x{cfg.bn_dn}x{cfg.bk_dn}b{cfg.w_buf_dn}"
+        f"_s{cfg.sub_m_dn}x{cfg.sub_n_dn}_pf{int(cfg.prefetch_w_dn)}"
+        f"_lp{int(cfg.lp_scheduler)}_{cfg.gelu_impl}_hx{int(cfg.hybrid_xla_up)}"
     )
     op = pallas.jax_op(name, _fn)
     op.register_fake(lambda x, *_: x.new_empty(x.shape))

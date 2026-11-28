@@ -188,6 +188,42 @@ def test_packed_kn_2d_and_packed_weight_cache_and_reload():
     assert set(lin.state_dict().keys()) == {"weight"}
 
 
+def test_pack_kn_subchunks_and_cache():
+    n, k, chunk, sub = 32, 16, 16, 8
+    arr = np.arange(n * k, dtype=np.float32).reshape(n, k)
+
+    t_nk = torch.from_numpy(arr).to(torch.bfloat16)
+    t_sub = wan_kn_tile_pack.pack_kn_subchunks(t_nk, chunk, sub)
+    assert t_sub.shape == (n // chunk, chunk // sub, k, sub)
+    assert t_sub.is_contiguous()
+    reconstructed_t = t_sub.permute(2, 0, 1, 3).reshape(k, n)
+    assert torch.equal(reconstructed_t, t_nk.t())
+
+    j_nk = jnp.asarray(arr, dtype=jnp.bfloat16)
+    j_sub = wan_kn_tile_pack.pack_kn_subchunks(j_nk, chunk, sub)
+    assert j_sub.shape == (n // chunk, chunk // sub, k, sub)
+    reconstructed_j = jnp.transpose(j_sub, (2, 0, 1, 3)).reshape(k, n)
+    assert bool(jnp.array_equal(reconstructed_j, j_nk.T))
+
+    with pytest.raises(ValueError, match="2D"):
+        wan_kn_tile_pack.pack_kn_subchunks(torch.zeros(2, 4, 8), 4, 2)
+    with pytest.raises(ValueError, match="must divide N"):
+        wan_kn_tile_pack.pack_kn_subchunks(t_nk, 12, 4)
+    with pytest.raises(ValueError, match="must divide chunk"):
+        wan_kn_tile_pack.pack_kn_subchunks(t_nk, 16, 6)
+
+    lin = torch.nn.Linear(k, n, bias=False, dtype=torch.bfloat16)
+    s1 = wan_kn_tile_pack.packed_weight_subchunks(lin, 16, 8)
+    s2 = wan_kn_tile_pack.packed_weight_subchunks(lin, 16, 8)
+    s3 = wan_kn_tile_pack.packed_weight_subchunks(lin, 16, 4)
+    assert s1 is s2
+    assert s3.shape == (2, 4, k, 4)
+    lin.weight = torch.nn.Parameter(torch.randn(n, k, dtype=torch.bfloat16))
+    s4 = wan_kn_tile_pack.packed_weight_subchunks(lin, 16, 8)
+    assert s4 is not s1
+    assert set(lin.state_dict().keys()) == {"weight"}
+
+
 # ---------------------------------------------------------------------------
 # ffn_nouter_v2 (CPU interpret=True)
 # ---------------------------------------------------------------------------
@@ -444,6 +480,192 @@ def test_check_cfg_rejects_bad_values():
         )
     with pytest.raises(ValueError, match="gelu_impl"):
         ffn_nouter_v2._check_cfg(256, 256, 256, _small_cfg(gelu_impl="approx"))
+    with pytest.raises(ValueError, match="sub_m_dn"):
+        ffn_nouter_v2._check_cfg(
+            256,
+            256,
+            256,
+            ffn_nouter_v2.FfnNOuterV2Config(
+                bm_dn=256,
+                bn_dn=256,
+                bk_dn=128,
+                sub_m_dn=512,
+                hybrid_xla_up=True,
+            ),
+        )
+    with pytest.raises(ValueError, match="sub_n_dn"):
+        ffn_nouter_v2._check_cfg(
+            256,
+            256,
+            256,
+            ffn_nouter_v2.FfnNOuterV2Config(
+                bm_dn=256,
+                bn_dn=256,
+                bk_dn=128,
+                sub_n_dn=128,
+                hybrid_xla_up=True,
+            ),
+        )
+    # hybrid_xla_up=True must skip up-kernel divisibility checks (e.g. dummy S=256).
+    ffn_nouter_v2._check_cfg(
+        256,
+        256,
+        256,
+        ffn_nouter_v2.FfnNOuterV2Config(
+            bm_up=512,
+            bn_up=1536,
+            bk_up=1024,
+            bm_dn=256,
+            bn_dn=256,
+            bk_dn=128,
+            hybrid_xla_up=True,
+        ),
+    )
+
+
+@pytest.mark.parametrize("n_m", [1, 3])
+@pytest.mark.parametrize("gate_dtype", [jnp.bfloat16, jnp.float32])
+def test_wan_ffn_dn_v2_peeled_prefetch_bit_exact(n_m: int, gate_dtype: Any):
+    from jax.experimental.pallas import tpu as pltpu
+
+    rng = np.random.default_rng(100 + n_m)
+    bm_dn, bn_dn, sub_n = 256, 512, 256
+    seq_len, dim, ffn_dim = n_m * bm_dn, 1024, 256
+    cfg = ffn_nouter_v2.FfnNOuterV2Config(
+        bm_dn=bm_dn,
+        bn_dn=bn_dn,
+        bk_dn=128,
+        sub_m_dn=256,
+        sub_n_dn=sub_n,
+        prefetch_w_dn=True,
+        ep_rows_dn=64,
+        lp_scheduler=False,
+        hybrid_xla_up=True,
+    )
+    g = _bf16_jax(rng, (1, seq_len, ffn_dim), scale=1.5)
+    x_res = _bf16_jax(rng, (1, seq_len, dim), scale=3.0)
+    w_nk = _bf16_jax(rng, (dim, ffn_dim), scale=1.0 / np.sqrt(ffn_dim))
+    b_dn = _bf16_jax(rng, (dim,), scale=0.3)
+    gate = jnp.asarray(
+        rng.standard_normal((1, 1, dim), dtype=np.float32) * 0.7, dtype=gate_dtype
+    )
+    w_kn = wan_kn_tile_pack.pack_kn(w_nk)
+    w_sub = wan_kn_tile_pack.pack_kn_subchunks(w_nk, bn_dn, sub_n)
+    interp = pltpu.InterpretParams(detect_races=True)
+
+    out = ffn_nouter_v2.wan_ffn_dn_v2(
+        g, x_res, gate, w_sub, b_dn, cfg=cfg, interpret=interp
+    )
+    if gate_dtype == jnp.bfloat16:
+        acc_f32 = _tiled_dot_f32(g, w_kn, cfg.bk_dn)
+        lin_bf16 = acc_f32.astype(jnp.bfloat16) + b_dn[None, None, :]
+        ref = x_res + lin_bf16 * gate
+    else:
+
+        @jax.jit
+        def _jit_ref(a, x, gt, w, b):
+            acc = _tiled_dot_f32(a, w, cfg.bk_dn)
+            lin = acc.astype(jnp.bfloat16) + b[None, None, :]
+            return (x.astype(jnp.float32) + lin.astype(jnp.float32) * gt).astype(
+                jnp.bfloat16
+            )
+
+        ref = _jit_ref(g, x_res, gate, w_kn, b_dn)
+    assert out.dtype == jnp.bfloat16
+    assert bool(jnp.array_equal(out, ref))
+
+
+def test_wan_ffn_dn_v2_prefetch_rejects_bad_weight_shape():
+    cfg = ffn_nouter_v2.FfnNOuterV2Config(
+        bm_dn=256,
+        bn_dn=512,
+        bk_dn=128,
+        sub_m_dn=256,
+        sub_n_dn=256,
+        prefetch_w_dn=True,
+        hybrid_xla_up=True,
+    )
+    g = jnp.zeros((1, 256, 256), dtype=jnp.bfloat16)
+    x = jnp.zeros((1, 256, 512), dtype=jnp.bfloat16)
+    gate = jnp.zeros((1, 1, 512), dtype=jnp.bfloat16)
+    b = jnp.zeros((512,), dtype=jnp.bfloat16)
+    with pytest.raises(ValueError, match="4D"):
+        ffn_nouter_v2.wan_ffn_dn_v2(
+            g,
+            x,
+            gate,
+            jnp.zeros((1, 256, 512), dtype=jnp.bfloat16),
+            b,
+            cfg=cfg,
+            interpret=True,
+        )
+    with pytest.raises(ValueError, match="expected weight shape"):
+        ffn_nouter_v2.wan_ffn_dn_v2(
+            g,
+            x,
+            gate,
+            jnp.zeros((1, 1, 256, 512), dtype=jnp.bfloat16),
+            b,
+            cfg=cfg,
+            interpret=True,
+        )
+
+
+def test_wan_ffn_dn_v2_sub512_tiling_bit_exact():
+    rng = np.random.default_rng(17)
+    seq_len, dim, ffn_dim = 512, 512, 256
+    cfg = ffn_nouter_v2.FfnNOuterV2Config(
+        bm_dn=512,
+        bn_dn=512,
+        bk_dn=128,
+        sub_m_dn=512,
+        sub_n_dn=512,
+        prefetch_w_dn=False,
+        lp_scheduler=False,
+        hybrid_xla_up=True,
+    )
+    g = _bf16_jax(rng, (1, seq_len, ffn_dim), scale=1.2)
+    x_res = _bf16_jax(rng, (1, seq_len, dim), scale=2.0)
+    w_nk = _bf16_jax(rng, (dim, ffn_dim), scale=1.0 / np.sqrt(ffn_dim))
+    b_dn = _bf16_jax(rng, (dim,), scale=0.2)
+    gate = _bf16_jax(rng, (1, 1, dim), scale=0.6)
+    w_kn = wan_kn_tile_pack.pack_kn(w_nk)
+    w_ck = wan_kn_tile_pack.pack_kn_chunks(w_nk, cfg.bn_dn, chunk_axis="n")
+    out = ffn_nouter_v2.wan_ffn_dn_v2(
+        g, x_res, gate, w_ck, b_dn, cfg=cfg, interpret=True
+    )
+    lin = _tiled_dot_f32(g, w_kn, cfg.bk_dn).astype(jnp.bfloat16) + b_dn[None, None, :]
+    assert bool(jnp.array_equal(out, x_res + lin * gate))
+
+
+def test_nouter_cfg_smart_defaults(monkeypatch: pytest.MonkeyPatch):
+    mod = _import_wan_ffn_megakernel()
+    for suffix in ("BM_DN", "BN_DN", "SUB_M_DN", "SUB_N_DN", "PREFETCH_W_DN", "LP"):
+        monkeypatch.delenv(f"VLLM_OMNI_TPU_WAN_MK_FFN_{suffix}", raising=False)
+
+    cfg = mod._nouter_cfg(hybrid_xla_up=True)
+    assert (cfg.bm_dn, cfg.bn_dn, cfg.sub_m_dn, cfg.sub_n_dn) == (512, 1024, 512, 512)
+    assert cfg.prefetch_w_dn is True
+    assert cfg.lp_scheduler is False
+
+    monkeypatch.setenv("VLLM_OMNI_TPU_WAN_MK_FFN_PREFETCH_W_DN", "0")
+    cfg_nopf = mod._nouter_cfg(hybrid_xla_up=True)
+    assert (cfg_nopf.sub_m_dn, cfg_nopf.sub_n_dn) == (512, 512)
+    assert cfg_nopf.prefetch_w_dn is False
+    monkeypatch.delenv("VLLM_OMNI_TPU_WAN_MK_FFN_PREFETCH_W_DN")
+
+    monkeypatch.setenv("VLLM_OMNI_TPU_WAN_MK_FFN_SUB_N_DN", "256")
+    cfg_s256 = mod._nouter_cfg(hybrid_xla_up=True)
+    assert cfg_s256.prefetch_w_dn is False
+    monkeypatch.delenv("VLLM_OMNI_TPU_WAN_MK_FFN_SUB_N_DN")
+
+    monkeypatch.setenv("VLLM_OMNI_TPU_WAN_MK_FFN_BM_DN", "256")
+    monkeypatch.setenv("VLLM_OMNI_TPU_WAN_MK_FFN_BN_DN", "1280")
+    monkeypatch.setenv("VLLM_OMNI_TPU_WAN_MK_FFN_LP", "1")
+    cfg_256 = mod._nouter_cfg(hybrid_xla_up=True)
+    assert (cfg_256.sub_m_dn, cfg_256.sub_n_dn) == (256, 256)
+    assert cfg_256.prefetch_w_dn is False
+    assert cfg_256.lp_scheduler is True
 
 
 # ---------------------------------------------------------------------------
