@@ -857,8 +857,8 @@ def _oproj_reva2a_kernel(
             lax.cond(mi + 1 < n_m, _prefetch_peer_next, lambda: None)
 
             for sn in range(0, n_half_dim, sub_n):
-                b_row = b_o_vmem[0:1, sn : sn + sub_n].astype(jnp.float32)
-                g_row = gate_vmem[0:1, sn : sn + sub_n].astype(jnp.float32)
+                b_row_bf16 = b_o_vmem[0:1, sn : sn + sub_n].astype(jnp.bfloat16)
+                g_row_bf16 = gate_vmem[0:1, sn : sn + sub_n].astype(jnp.bfloat16)
                 for sm in range(0, bm, sub_m):
                     acc = jnp.zeros((sub_m, sub_n), dtype=jnp.float32)
                     for ki in range(n_k_half):
@@ -894,13 +894,11 @@ def _oproj_reva2a_kernel(
                     for r_off in range(0, sub_m, sub_rows):
                         r_acc = slice(r_off, r_off + sub_rows)
                         r_sl = slice(sm + r_off, sm + r_off + sub_rows)
-                        o_bf16 = acc[r_acc, :].astype(jnp.bfloat16) + b_row.astype(
-                            jnp.bfloat16
-                        )
+                        o_bf16 = acc[r_acc, :].astype(jnp.bfloat16) + b_row_bf16
+                        gated_bf16 = o_bf16 * g_row_bf16
                         out_ref[r_sl, sn : sn + sub_n] = (
-                            x_ref[r_sl, sn : sn + sub_n].astype(jnp.float32)
-                            + o_bf16.astype(jnp.float32) * g_row
-                        ).astype(jnp.bfloat16)
+                            x_ref[r_sl, sn : sn + sub_n] + gated_bf16
+                        )
 
         pltpu.emit_pipeline(
             _half0_body,
@@ -931,12 +929,12 @@ def _oproj_reva2a_kernel(
         ) -> None:
             del step
             for sn in range(0, n_half_dim, sub_n):
-                b_row = b_o_vmem[0:1, n_half_dim + sn : n_half_dim + sn + sub_n].astype(
-                    jnp.float32
-                )
-                g_row = gate_vmem[
+                b_row_bf16 = b_o_vmem[
                     0:1, n_half_dim + sn : n_half_dim + sn + sub_n
-                ].astype(jnp.float32)
+                ].astype(jnp.bfloat16)
+                g_row_bf16 = gate_vmem[
+                    0:1, n_half_dim + sn : n_half_dim + sn + sub_n
+                ].astype(jnp.bfloat16)
                 for sm in range(0, bm, sub_m):
                     acc = jnp.zeros((sub_m, sub_n), dtype=jnp.float32)
                     for ki in range(n_k_half):
@@ -972,13 +970,11 @@ def _oproj_reva2a_kernel(
                     for r_off in range(0, sub_m, sub_rows):
                         r_acc = slice(r_off, r_off + sub_rows)
                         r_sl = slice(sm + r_off, sm + r_off + sub_rows)
-                        o_bf16 = acc[r_acc, :].astype(jnp.bfloat16) + b_row.astype(
-                            jnp.bfloat16
-                        )
+                        o_bf16 = acc[r_acc, :].astype(jnp.bfloat16) + b_row_bf16
+                        gated_bf16 = o_bf16 * g_row_bf16
                         out_ref[r_sl, sn : sn + sub_n] = (
-                            x_ref[r_sl, sn : sn + sub_n].astype(jnp.float32)
-                            + o_bf16.astype(jnp.float32) * g_row
-                        ).astype(jnp.bfloat16)
+                            x_ref[r_sl, sn : sn + sub_n] + gated_bf16
+                        )
 
         pltpu.emit_pipeline(
             _half1_body,
