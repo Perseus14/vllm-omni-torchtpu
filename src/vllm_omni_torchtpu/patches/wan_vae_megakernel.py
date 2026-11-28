@@ -405,7 +405,7 @@ _WEIGHT_KEYS = _canonical_weight_keys()
 # PyTorch's operator dispatcher caps schema argument count at 64. Stack only
 # identical-shape 1D gamma/bias vectors and tiny (2, 192, 96) border taps
 # (~350 KiB total) so every Conv/Linear/Pallas weight stays an unstacked
-# top-level parameter while keeping total jax_op inputs at 54 (<= 64).
+# top-level parameter while keeping total jax_op inputs at 55 (<= 64).
 _SMALL_WEIGHT_STACK_GROUPS: tuple[tuple[str, ...], ...] = (
     (
         "m0.g1",
@@ -1979,7 +1979,7 @@ def _make_whole_decode_shard_fn(t_lat: int, vmem_limit_bytes: int) -> Any:
 
         return lax.map(_one_frame, (qb_all, kb_all, vb_all))
 
-    def _mid_attn(x: Any, wd: dict[str, Any]) -> Any:
+    def _mid_attn(x: Any, wd: dict[str, Any], rid: Any) -> Any:
         _, t_cur, hl, wl, ch = x.shape
         g8 = lax.all_gather(x[0], "sp", axis=0, tiled=False)
         xf = (
@@ -2006,7 +2006,6 @@ def _make_whole_decode_shard_fn(t_lat: int, vmem_limit_bytes: int) -> Any:
                 + wd["ma.bproj"]
             )
 
-        rid = lax.axis_index("sp")
         if t_cur > 1:
             pt = (-t_cur) % _WORLD_SIZE
             xp = jnp.pad(xf, ((0, pt), (0, 0), (0, 0), (0, 0))) if pt else xf
@@ -2021,7 +2020,8 @@ def _make_whole_decode_shard_fn(t_lat: int, vmem_limit_bytes: int) -> Any:
         )
         return x + ol[None]
 
-    def _shard_body(z_sh_loc: Any, *weight_args: Any) -> Any:
+    def _shard_body(z_sh_loc: Any, rank_sh: Any, *weight_args: Any) -> Any:
+        rid = rank_sh[0]
         wd = _unpack_weight_groups(weight_args)
         # Unpack lightweight f0/border views from packed w_nk (no duplicate HBM).
         sl_u1 = {}
@@ -2059,7 +2059,7 @@ def _make_whole_decode_shard_fn(t_lat: int, vmem_limit_bytes: int) -> Any:
             f0_c[f"m{ri}.2"] = xn
             x0 = _conv2d_f0(xn, wd[f"m{ri}.w2"][2], wd[f"m{ri}.b2"]) + h
             if ri == 0:
-                x0 = _mid_attn(x0, wd)
+                x0 = _mid_attn(x0, wd, rid)
 
         # up_blocks.0 (f0)
         for ri in range(3):
@@ -2152,7 +2152,7 @@ def _make_whole_decode_shard_fn(t_lat: int, vmem_limit_bytes: int) -> Any:
                 + h
             )
             if ri == 0:
-                x = _mid_attn(x, wd)
+                x = _mid_attn(x, wd, rid)
 
         # up_blocks.0 (small: 20x45x40)
         for ri in range(3):
@@ -2369,25 +2369,29 @@ def _build_whole_vae_jax_op(t_lat: int, vmem_limit_bytes: int) -> Any:
 
     mesh = pallas.get_pallas_mesh(axis_names=("sp",), mesh_shape=(_WORLD_SIZE,))
     spec_z = PartitionSpec("sp", None, None, None, None, None)
+    spec_rank = PartitionSpec("sp")
     spec_rep = PartitionSpec()
     spec_out = PartitionSpec("sp", None, None, None, None)
     n_weights = len(_WEIGHT_GROUPS)
-    in_specs = (spec_z,) + (spec_rep,) * n_weights
+    in_specs = (spec_z, spec_rank) + (spec_rep,) * n_weights
     body = _make_whole_decode_shard_fn(t_lat, vmem_limit_bytes)
 
-    def _fn(z_loc: jax.Array, *weights: jax.Array) -> jax.Array:
+    def _fn(z_loc: jax.Array, rank_sh: jax.Array, *weights: jax.Array) -> jax.Array:
         return jax.shard_map(
             body,
             mesh=mesh,
             in_specs=in_specs,
             out_specs=spec_out,
             check_vma=False,
-        )(z_loc, *weights)
+        )(z_loc, rank_sh, *weights)
 
     params = [
         inspect.Parameter(
             "z_loc", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=jax.Array
-        )
+        ),
+        inspect.Parameter(
+            "rank_sh", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=jax.Array
+        ),
     ] + [
         inspect.Parameter(
             f"w{i}", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=jax.Array
@@ -2406,14 +2410,21 @@ def _build_whole_vae_jax_op(t_lat: int, vmem_limit_bytes: int) -> Any:
 
     t_out = 1 + (t_lat - 1) * 4
 
-    def _fake(z_loc: torch.Tensor, *weights: torch.Tensor) -> torch.Tensor:
-        del weights
+    def _fake(
+        z_loc: torch.Tensor, rank_sh: torch.Tensor, *weights: torch.Tensor
+    ) -> torch.Tensor:
+        del rank_sh, weights
         return z_loc.new_empty((1, 3, t_out, 720, 1280))
 
     fake_params = [
         inspect.Parameter(
             "z_loc", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=torch.Tensor
-        )
+        ),
+        inspect.Parameter(
+            "rank_sh",
+            inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            annotation=torch.Tensor,
+        ),
     ] + [
         inspect.Parameter(
             f"w{i}", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=torch.Tensor
@@ -2552,17 +2563,30 @@ def patch_wan_vae_jax_whole() -> None:
             .unsqueeze(0)
         )
         op = _build_whole_vae_jax_op(int(z.shape[2]), vmem_limit_bytes)
-
+        rank_cache: dict[tuple[int, str], torch.Tensor] = getattr(
+            vae, "_tpu_wan_vae_jax_whole_rank_cache", None
+        )
+        if rank_cache is None:
+            rank_cache = {}
+            vae._tpu_wan_vae_jax_whole_rank_cache = rank_cache
+        rank_key = (rank, str(z.device))
+        rank_sh = rank_cache.get(rank_key)
         custom_opts, sync_fn = _get_tpu_compiler_helpers()
+        if rank_sh is None:
+            rank_sh = torch.tensor([rank], dtype=torch.int32, device=z.device)
+            if sync_fn is not None:
+                sync_fn([rank_sh], wait=False)
+            rank_cache[rank_key] = rank_sh
+
         if custom_opts is not None:
             if sync_fn is not None:
                 sync_fn([z_loc], wait=False)
             with custom_opts(compiler_opts):
-                out_full = op(z_loc, *weights)
+                out_full = op(z_loc, rank_sh, *weights)
                 if sync_fn is not None:
                     sync_fn([out_full], wait=False)
         else:
-            out_full = op(z_loc, *weights)
+            out_full = op(z_loc, rank_sh, *weights)
 
         if rank == 0:
             out = out_full

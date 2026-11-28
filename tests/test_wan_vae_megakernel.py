@@ -251,8 +251,9 @@ def test_weight_keys_unique_and_complete() -> None:
     flat_grouped = [k for grp in wvm._WEIGHT_GROUPS for k in grp]
     assert len(flat_grouped) == len(keys)
     assert set(flat_grouped) == set(keys)
-    # PyTorch operator dispatcher enforces <= 64 schema arguments (z_loc + weights).
-    assert 1 + len(wvm._WEIGHT_GROUPS) <= 64
+    # PyTorch operator dispatcher enforces <= 64 schema arguments
+    # (z_loc + rank_sh + stacked weights = 55 <= 64).
+    assert 2 + len(wvm._WEIGHT_GROUPS) <= 64
     # Verify exact round-trip pack/unpack across all singleton and stacked groups.
     tmap = {}
     for i, grp in enumerate(wvm._WEIGHT_GROUPS):
