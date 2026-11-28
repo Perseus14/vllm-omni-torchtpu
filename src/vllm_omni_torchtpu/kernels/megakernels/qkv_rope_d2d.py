@@ -922,6 +922,7 @@ def qkv_rope_d2d_jax(
     interpret: bool = False,
     use_v4: bool | None = None,
     use_v5: bool | None = None,
+    use_v6: bool | None = None,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """Run fused LN1+AdaLN1+to_qkv+QKNorm+RoPE+stats+D2D A2A on one shard."""
     del k_chunk, n_sub  # Derived directly per d_model / head_dim in N-outer path.
@@ -979,9 +980,14 @@ def qkv_rope_d2d_jax(
     wk_p_arr = jnp.broadcast_to(wk_norm.reshape(2, 1, n_part), (2, 8, n_part))
     pair_swap = jnp.asarray(_pair_swap_np(head_dim), dtype=jnp.bfloat16)
     vlen_arr = jnp.atleast_1d(valid_local_len).astype(jnp.int32)
+    eff_use_v6 = wan_mk_qkv_v6_enabled() if use_v6 is None else bool(use_v6)
     eff_use_v5 = wan_mk_qkv_v5_enabled() if use_v5 is None else bool(use_v5)
     eff_use_v4 = wan_mk_qkv_v4_enabled() if use_v4 is None else bool(use_v4)
-    if eff_use_v5:
+    if eff_use_v6:
+        from .qkv_rope_d2d_v6 import _run_qkv_rope_d2d_pallas_v6
+
+        launcher = _run_qkv_rope_d2d_pallas_v6
+    elif eff_use_v5:
         from .qkv_rope_d2d_v5 import _run_qkv_rope_d2d_pallas_v5
 
         launcher = _run_qkv_rope_d2d_pallas_v5
@@ -1038,6 +1044,7 @@ def get_qkv_rope_d2d_op(
     weights_kn: bool = False,
     use_v4: bool = False,
     use_v5: bool = False,
+    use_v6: bool = False,
 ) -> Any:
     """Build cached ``torch.tpu.pallas.jax_op`` for Track C fused QKV+RoPE+D2D."""
     from torch.tpu import pallas
@@ -1103,6 +1110,7 @@ def get_qkv_rope_d2d_op(
                 weights_kn=weights_kn,
                 use_v4=use_v4,
                 use_v5=use_v5,
+                use_v6=use_v6,
             )
             return (
                 q_u[None, None, None],
@@ -1146,7 +1154,7 @@ def get_qkv_rope_d2d_op(
             valid_local_len,
         )
 
-    ver_tag = "v5" if use_v5 else ("v4" if use_v4 else "v3")
+    ver_tag = "v6" if use_v6 else ("v5" if use_v5 else ("v4" if use_v4 else "v3"))
     name = (
         f"pallas::wan_mk_qkv_d2d_{ver_tag}_{outer_size}_{ring_size}_{uly_size}"
         f"_{head_dim}_{block_rows}_{m_sub}_{'kn' if weights_kn else 'nk'}"
@@ -1236,6 +1244,7 @@ _logger = _init_mk_logger()
 WAN_MK_QKV_ENV = "VLLM_OMNI_TPU_WAN_MK_QKV"
 WAN_MK_QKV_V4_ENV = "VLLM_OMNI_TPU_WAN_MK_QKV_V4"
 WAN_MK_QKV_V5_ENV = "VLLM_OMNI_TPU_WAN_MK_QKV_V5"
+WAN_MK_QKV_V6_ENV = "VLLM_OMNI_TPU_WAN_MK_QKV_V6"
 WAN_MK_QKV_BLOCK_ROWS_ENV = "VLLM_OMNI_TPU_WAN_MK_QKV_BLOCK_ROWS"
 WAN_MK_QKV_K_CHUNK_ENV = "VLLM_OMNI_TPU_WAN_MK_QKV_K_CHUNK"
 WAN_MK_QKV_N_SUB_ENV = "VLLM_OMNI_TPU_WAN_MK_QKV_N_SUB"
@@ -1289,6 +1298,11 @@ def wan_mk_qkv_v4_enabled() -> bool:
 def wan_mk_qkv_v5_enabled() -> bool:
     """Whether Track C v5 balanced cross-stage Q->K->V overlapped kernel is enabled."""
     return _env_flag(WAN_MK_QKV_V5_ENV, False)
+
+
+def wan_mk_qkv_v6_enabled() -> bool:
+    """Whether Track C v6 LLO-tuned balanced cross-stage Q->K->V kernel is enabled."""
+    return _env_flag(WAN_MK_QKV_V6_ENV, False)
 
 
 def _mk_qkv_tiling() -> tuple[int, int, int, int, str]:
@@ -1438,18 +1452,20 @@ def wan_self_attention_mk_qkv(
     rope._set_qk_prescaled_flag(attn, prescale)
     block_rows, m_sub, k_chunk, n_sub, weight_layout = _mk_qkv_tiling()
     weights_kn = bool(_resolve_to_qkv_kn(attn.to_qkv, dim))
+    use_v6 = wan_mk_qkv_v6_enabled()
     use_v5 = wan_mk_qkv_v5_enabled()
     use_v4 = wan_mk_qkv_v4_enabled()
     if not _LOGGED_MK_QKV_ACTIVE:
         _LOGGED_MK_QKV_ACTIVE = True
         _logger.info(
             "Track C wan_self_attention_mk_qkv ACTIVE: shape=%s layout=%s "
-            "weights_kn=%s v4=%s v5=%s tiling=%s",
+            "weights_kn=%s v4=%s v5=%s v6=%s tiling=%s",
             tuple(hidden_states.shape),
             layout,
             weights_kn,
             use_v4,
             use_v5,
+            use_v6,
             (block_rows, m_sub, k_chunk, n_sub, weight_layout),
         )
 
@@ -1472,6 +1488,7 @@ def wan_self_attention_mk_qkv(
         weights_kn=weights_kn,
         use_v4=use_v4,
         use_v5=use_v5,
+        use_v6=use_v6,
     )
     q_u, k_u, v_u, stats_u = op(
         hidden_states.reshape(1, 1, 1, batch, seq_local, dim),
