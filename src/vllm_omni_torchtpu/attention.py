@@ -25,7 +25,7 @@ import functools
 import math
 from contextlib import nullcontext
 from functools import cache as run_once
-from typing import Any
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -37,7 +37,7 @@ from torch_tpu._internal import pallas
 from torch_tpu._internal.utils import hardware
 from vllm_omni.diffusion.attention.backends.sdpa import SDPABackend, SDPAImpl
 from vllm_omni.diffusion.forward_context import get_ulysses_mode
-from vllm_torchtpu.envs import env_bool
+from vllm_torchtpu.envs import env_bool, env_positive_int_or_none
 from vllm_torchtpu.logger import init_logger
 
 from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
@@ -45,6 +45,8 @@ from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
     ring_ulysses_flash_attention_bshd,
 )
 from vllm_omni_torchtpu.kernels.diffusion_attention.ring_kernel import (
+    _emit_fixedm_stats,
+    get_fixed_m_constants,
     ring_attention_sharded,
 )
 
@@ -336,14 +338,78 @@ def _ici_ring_kernel_hw_supported() -> bool:
     return supported
 
 
+class _RingOptConfig(NamedTuple):
+    """Environment-gated Phase 4 options for ICI-DMA ring attention."""
+
+    uniform_fixed_m: bool = False
+    use_dynamic_c: bool = False
+    use_k_centering: bool = False
+    fuse_score_scale: bool = False
+    skip_device_barrier: bool = False
+    log_fixedm_stats: bool = False
+    block_q: int | None = None
+    block_kv: int | None = None
+    block_kv_compute: int | None = None
+    block_q_sub: int | None = None
+    block_kv_compute_in: int | None = None
+
+
+def _ring_opt_config() -> _RingOptConfig:
+    return _RingOptConfig(
+        uniform_fixed_m=env_bool("VLLM_OMNI_RING_UNIFORM", False)(),
+        use_dynamic_c=env_bool("VLLM_OMNI_RING_DYNAMIC_C", False)(),
+        use_k_centering=env_bool("VLLM_OMNI_RING_K_CENTER", False)(),
+        fuse_score_scale=env_bool("VLLM_OMNI_RING_FUSE_SCALE", False)(),
+        skip_device_barrier=env_bool("VLLM_OMNI_RING_SKIP_BARRIER", False)(),
+        log_fixedm_stats=env_bool("VLLM_OMNI_RING_FIXEDM_STATS", False)(),
+        block_q=env_positive_int_or_none("VLLM_OMNI_RING_BQ")(),
+        block_kv=env_positive_int_or_none("VLLM_OMNI_RING_BKV")(),
+        block_kv_compute=env_positive_int_or_none("VLLM_OMNI_RING_BKVC")(),
+        block_q_sub=(
+            env_positive_int_or_none("VLLM_OMNI_RING_BQC")()
+            or env_positive_int_or_none("VLLM_OMNI_RING_BQ_SUB")()
+        ),
+        block_kv_compute_in=env_positive_int_or_none("VLLM_OMNI_RING_BKVC_IN")(),
+    )
+
+
+def _ring_opt_suffix(cfg: _RingOptConfig) -> str:
+    if cfg == _RingOptConfig():
+        return ""
+    parts: list[str] = []
+    if cfg.uniform_fixed_m:
+        parts.append("u1")
+    if cfg.use_dynamic_c:
+        parts.append("dc1")
+    if cfg.use_k_centering:
+        parts.append("kc1")
+    if cfg.fuse_score_scale:
+        parts.append("fs1")
+    if cfg.skip_device_barrier:
+        parts.append("sb1")
+    if cfg.log_fixedm_stats:
+        parts.append("st1")
+    for tag, val in (
+        ("bq", cfg.block_q),
+        ("bkv", cfg.block_kv),
+        ("bkvc", cfg.block_kv_compute),
+        ("bqc", cfg.block_q_sub),
+        ("bi", cfg.block_kv_compute_in),
+    ):
+        if val is not None:
+            parts.append(f"{tag}{val}")
+    return "_" + "_".join(parts)
+
+
 @functools.cache
-def _pallas_ring_attention_op(
+def _build_pallas_ring_attention_op(
     outer_size: int,
     ring_size: int,
     uly_size: int,
     fuse_ulysses: bool,
     scale: float,
     use_fixed_m: bool,
+    opt_cfg: _RingOptConfig,
 ):
     """Builds the torch custom op for ICI-DMA Pallas ring attention."""
     validate_ring_mesh_groups(outer_size, ring_size, uly_size)
@@ -354,8 +420,33 @@ def _pallas_ring_attention_op(
     )
     spec = PartitionSpec("batch", "ring", "uly", None, None, None, None)
     do_fuse = bool(fuse_ulysses and uly_size > 1)
+    # pallas.jax_op uses jax.export.export, which does not serialize
+    # jax.debug.callback; use tensor-returning return_fixedm_stats instead.
+    emit_stats = bool(opt_cfg.log_fixedm_stats)
+    stats_spec = PartitionSpec("batch", "ring", "uly", None)
+    pinned_raw = {
+        "block_q": opt_cfg.block_q,
+        "block_kv": opt_cfg.block_kv,
+        "block_kv_compute": opt_cfg.block_kv_compute,
+        "block_q_sub": opt_cfg.block_q_sub,
+        "block_kv_compute_in": opt_cfg.block_kv_compute_in,
+    }
+    pinned = {k: v for k, v in pinned_raw.items() if v is not None} or None
+    ring_kwargs: dict[str, Any] = {
+        "ring_axis": "ring",
+        "axis_names": axis_names,
+        "scale": scale,
+        "use_fixed_m": use_fixed_m,
+        "uniform_fixed_m": opt_cfg.uniform_fixed_m,
+        "use_dynamic_c": opt_cfg.use_dynamic_c,
+        "use_k_centering": opt_cfg.use_k_centering,
+        "fuse_score_scale": opt_cfg.fuse_score_scale,
+        "skip_device_barrier": opt_cfg.skip_device_barrier,
+        "return_fixedm_stats": emit_stats,
+        "pinned": pinned,
+    }
 
-    def _body(q: jax.Array, k: jax.Array, v: jax.Array) -> jax.Array:
+    def _body(q: jax.Array, k: jax.Array, v: jax.Array) -> Any:
         if do_fuse:
             lead = (0, 1, 2)
             q_u = jax.lax.all_to_all(
@@ -379,15 +470,16 @@ def _pallas_ring_attention_op(
                 concat_axis=1,
                 tiled=True,
             )
-            out_u = ring_attention_sharded(
+            res = ring_attention_sharded(
                 jnp.expand_dims(q_u, axis=lead),
                 jnp.expand_dims(k_u, axis=lead),
                 jnp.expand_dims(v_u, axis=lead),
-                ring_axis="ring",
-                axis_names=axis_names,
-                scale=scale,
-                use_fixed_m=use_fixed_m,
+                **ring_kwargs,
             )
+            if emit_stats:
+                out_u, raw_b, kc_s = res
+            else:
+                out_u = res
             out_s = jax.lax.all_to_all(
                 jnp.squeeze(out_u, axis=lead),
                 "uly",
@@ -395,33 +487,52 @@ def _pallas_ring_attention_op(
                 concat_axis=2,
                 tiled=True,
             )
-            return jnp.expand_dims(out_s, axis=lead)
-        return ring_attention_sharded(
-            q,
-            k,
-            v,
-            ring_axis="ring",
-            axis_names=axis_names,
-            scale=scale,
-            use_fixed_m=use_fixed_m,
-        )
+            out_7d = jnp.expand_dims(out_s, axis=lead)
+            return (
+                (out_7d, raw_b[None, None, None, :], kc_s[None, None, None, :])
+                if emit_stats
+                else out_7d
+            )
+        res = ring_attention_sharded(q, k, v, **ring_kwargs)
+        if emit_stats:
+            out_s, raw_b, kc_s = res
+            return out_s, raw_b[None, None, None, :], kc_s[None, None, None, :]
+        return res
 
-    def _fn(q: jax.Array, k: jax.Array, v: jax.Array) -> jax.Array:
-        return jax.shard_map(
-            _body,
-            mesh=mesh,
-            in_specs=(spec, spec, spec),
-            out_specs=spec,
-            check_vma=False,
-        )(q, k, v)
+    out_specs = (spec, stats_spec, stats_spec) if emit_stats else spec
+
+    if emit_stats:
+
+        def _fn(
+            q: jax.Array, k: jax.Array, v: jax.Array
+        ) -> tuple[jax.Array, jax.Array, jax.Array]:
+            return jax.shard_map(
+                _body,
+                mesh=mesh,
+                in_specs=(spec, spec, spec),
+                out_specs=out_specs,
+                check_vma=False,
+            )(q, k, v)
+    else:
+
+        def _fn(q: jax.Array, k: jax.Array, v: jax.Array) -> jax.Array:
+            return jax.shard_map(
+                _body,
+                mesh=mesh,
+                in_specs=(spec, spec, spec),
+                out_specs=out_specs,
+                check_vma=False,
+            )(q, k, v)
 
     scale_hex = f"{int(np.float64(scale).view(np.uint64)):016x}"
     fm_tag = "fm1" if use_fixed_m else "fm0"
     mode = "ring_ulysses_ici" if do_fuse else "ring_ici"
+    suffix = _ring_opt_suffix(opt_cfg)
     op_name = (
         f"pallas::diffusion_{mode}_attn_"
-        f"{outer_size}_{ring_size}_{uly_size}_{fm_tag}_{scale_hex}"
+        f"{outer_size}_{ring_size}_{uly_size}_{fm_tag}_{scale_hex}{suffix}"
     )
+    out_pspecs = (spec, stats_spec, stats_spec) if emit_stats else (spec,)
     # jax_op's stub types partition specs as tuple[tuple[str, ...], ...].
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
@@ -429,10 +540,48 @@ def _pallas_ring_attention_op(
         _fn,
         mesh=mesh,
         input_partition_specs=(spec, spec, spec),
-        output_partition_specs=(spec,),
+        output_partition_specs=out_pspecs,
     )
-    op.register_fake(lambda q, k, v: q.new_empty(q.shape))
+    if emit_stats:
+        op.register_fake(
+            lambda q, k, v: (
+                q.new_empty(q.shape),
+                q.new_empty(
+                    (1, 1, 1, q.shape[5] // uly_size if do_fuse else q.shape[5]),
+                    dtype=torch.float32,
+                ),
+                q.new_empty(
+                    (1, 1, 1, q.shape[5] // uly_size if do_fuse else q.shape[5]),
+                    dtype=torch.float32,
+                ),
+            )
+        )
+    else:
+        op.register_fake(lambda q, k, v: q.new_empty(q.shape))
     return op
+
+
+def _pallas_ring_attention_op(
+    outer_size: int,
+    ring_size: int,
+    uly_size: int,
+    fuse_ulysses: bool,
+    scale: float,
+    use_fixed_m: bool,
+):
+    """Builds the env-configured torch custom op for ICI-DMA Pallas ring attention."""
+    return _build_pallas_ring_attention_op(
+        outer_size,
+        ring_size,
+        uly_size,
+        fuse_ulysses,
+        scale,
+        use_fixed_m,
+        _ring_opt_config(),
+    )
+
+
+_pallas_ring_attention_op.cache_clear = _build_pallas_ring_attention_op.cache_clear  # type: ignore[attr-defined]
 
 
 @functools.cache
@@ -586,7 +735,39 @@ def tpu_ring_flash_attention(
             float(scale),
             env_bool("VLLM_OMNI_RING_FIXED_M", True)(),
         )
-        return ring_op(q, k, v).reshape(*query.shape[:3], value.shape[-1])
+        res = ring_op(q, k, v)
+        if isinstance(res, tuple):
+            out_t, raw_b, kc_s = res
+            if not query.is_meta and not torch.compiler.is_compiling():
+                raw_np = raw_b.detach().float().cpu().numpy().reshape(-1)
+                kc_np = kc_s.detach().float().cpu().numpy().reshape(-1)
+                ring_idx = (
+                    0
+                    if not torch.distributed.is_initialized()
+                    or torch.distributed.get_rank() == 0
+                    else 1
+                )
+                if ring_idx == 0:
+                    shard_len_eff = int(query.shape[1]) * (uly_size if fuse else 1)
+                    num_q_eff = int(query.shape[2]) // (uly_size if fuse else 1)
+                    num_kv_eff = int(key.shape[2]) // (uly_size if fuse else 1)
+                    recenter, safe_bound = get_fixed_m_constants(
+                        shard_len_eff * ring_size
+                    )
+                    _emit_fixedm_stats(
+                        raw_np,
+                        kc_np,
+                        ring_idx,
+                        shard_len=shard_len_eff,
+                        ring_size=ring_size,
+                        num_q_heads=num_q_eff,
+                        num_kv_heads=num_kv_eff,
+                        recenter=recenter,
+                        safe_bound=safe_bound,
+                        log_fn=logger.warning,
+                    )
+            return out_t.reshape(*query.shape[:3], value.shape[-1])
+        return res.reshape(*query.shape[:3], value.shape[-1])
 
     op = _ring_ulysses_attention_op(outer_size, ring_size, uly_size, fuse)
     out = op(q, k, v, float(scale))

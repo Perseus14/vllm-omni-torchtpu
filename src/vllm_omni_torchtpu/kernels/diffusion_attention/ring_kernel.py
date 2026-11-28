@@ -18,6 +18,7 @@
 """TPU Pallas diffusion ring attention with ICI DMA hops and hybrid fixed-m."""
 
 import functools
+import logging
 import math
 from collections.abc import Mapping
 from typing import Any, NamedTuple
@@ -29,10 +30,13 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+logger = logging.getLogger(__name__)
+
 LOG2_E = 1.44269504
 FIXED_M_RECENTER = 88.0
 FIXED_M_SAFE_BOUND = 213.0
 FIXED_M_RING_SAFE_BOUND = FIXED_M_SAFE_BOUND / 2.0
+DEFAULT_MAX_V_BOUND = 256.0
 
 DEFAULT_MASK_VALUE = -0.7 * float(np.finfo(np.float32).max)
 NUM_SUBLANES = 8
@@ -122,14 +126,15 @@ def estimate_vmem_bytes(
     *,
     single_buffered_q: bool = True,
     head_dim: int = 128,
+    uniform_fixed_m: bool = False,
 ) -> int:
     """Estimate scoped-VMEM usage in bytes on TPU v7x."""
     if block_kv_compute is None:
         block_kv_compute = block_kv
     scale = head_dim / 128.0
-    ml_bytes_per_row = 2.0 * NUM_SUBLANES * 4.0
+    ml_bytes_per_row = (1.0 if uniform_fixed_m else 2.0) * NUM_SUBLANES * 4.0
     per_row_128 = 1128.8 if single_buffered_q else 1661.9
-    per_row = ml_bytes_per_row + (per_row_128 - ml_bytes_per_row) * scale
+    per_row = ml_bytes_per_row + (per_row_128 - 2.0 * NUM_SUBLANES * 4.0) * scale
     est = (
         per_row * block_q
         + 4.28 * block_q_sub * block_kv_compute
@@ -318,20 +323,64 @@ def _pad_seq(tensor: Any, multiple: int, axis: int) -> Any:
 
 def max_row_norm_per_head(x: Any, *, seq_axis: int = 2) -> Any:
     """Max L2 row norm per head over batch and sequence."""
-    return jnp.sqrt((x.astype(jnp.float32) ** 2).sum(axis=-1)).max(axis=(0, seq_axis))
+    return jnp.sqrt((x.astype(jnp.float32) ** 2).sum(axis=-1).max(axis=(0, seq_axis)))
 
 
-def ring_fixed_m_operands(qn_max: Any, mk_h: Any) -> Any:
-    """Build the (2, heads) scalar-prefetch array for hybrid fixed-m ring attention."""
+def get_fixed_m_constants(
+    kv_seq_len: int,
+    v_max_bound: float = DEFAULT_MAX_V_BOUND,
+) -> tuple[float, float]:
+    """Return exact ``(recenter_C, safe_bound)`` for total KV length ``kv_seq_len``."""
+    if kv_seq_len <= 0:
+        raise ValueError(f"kv_seq_len must be positive, got {kv_seq_len}")
+    if v_max_bound <= 0.0:
+        raise ValueError(f"v_max_bound must be positive, got {v_max_bound}")
+    output_headroom_bits = float(max(0, math.ceil(math.log2(float(v_max_bound)))))
+    max_accumulation_bits = float(math.ceil(math.log2(float(kv_seq_len))))
+    recenter = 128.0 - max_accumulation_bits - output_headroom_bits - 1.0
+    safe_window = recenter + 125.0
+    safe_bound = float(int(safe_window // 2))
+    return recenter, safe_bound
+
+
+def ring_fixed_m_operands(
+    qn_max: Any,
+    mk_h: Any,
+    *,
+    safe_bound: float | None = None,
+    k_mean_norm: Any | None = None,
+    recenter: float | None = None,
+) -> Any:
+    """Build the (2, heads) scalar-prefetch array for hybrid/uniform fixed-m."""
+    if safe_bound is None and k_mean_norm is None and recenter is None:
+        bound = qn_max * mk_h
+        # Keep row 0 constant so scalar prefetch stays off Mosaic's critical path.
+        m = jnp.full_like(bound, float(math.floor(FIXED_M_RING_SAFE_BOUND)))
+        return jnp.stack([m, (bound <= FIXED_M_RING_SAFE_BOUND).astype(jnp.float32)])
+
+    if k_mean_norm is not None:
+        upper = qn_max * (mk_h + k_mean_norm)
+        shift = qn_max * (mk_h + 2.0 * k_mean_norm)
+        eff_recenter = FIXED_M_RECENTER if recenter is None else recenter
+        gate = eff_recenter + 125.0
+        return jnp.stack([jnp.ceil(upper), (shift <= gate).astype(jnp.float32)])
+
     bound = qn_max * mk_h
-    # Keep row 0 constant so scalar prefetch stays off Mosaic's critical path.
-    m = jnp.full_like(bound, float(math.floor(FIXED_M_RING_SAFE_BOUND)))
-    return jnp.stack([m, (bound <= FIXED_M_RING_SAFE_BOUND).astype(jnp.float32)])
+    if safe_bound is not None:
+        eff_safe = safe_bound
+    elif recenter is not None:
+        eff_safe = float(int((recenter + 125.0) // 2))
+    else:
+        eff_safe = FIXED_M_RING_SAFE_BOUND
+    return jnp.stack([jnp.ceil(bound), (bound <= eff_safe).astype(jnp.float32)])
 
 
-def fixed_m_update(qk: Any, v: Any, m: Any) -> tuple[Any, Any]:
+def fixed_m_update(
+    qk: Any, v: Any, m: Any, *, score_scale: float = 1.0
+) -> tuple[Any, Any]:
     """Compute one KV sub-block's softmax sum and output at a pinned m."""
-    s_curr = jnp.exp2(qk - m)
+    scaled_qk = qk * score_scale if score_scale != 1.0 else qk
+    s_curr = jnp.exp2(scaled_qk - m)
     s_cast = s_curr.astype(jnp.bfloat16)
     l_curr = s_curr.sum(axis=0, keepdims=True).astype(jnp.float32)
     o_curr = lax.dot_general(
@@ -432,20 +481,34 @@ class Blocks(NamedTuple):
         ring_size: int,
         axis_names: tuple[str, ...],
         use_fixed_m: bool = False,
+        uniform_fixed_m: bool = False,
         mk: Any = None,
+        score_scale: float = 1.0,
+        fixed_m_recenter: float = FIXED_M_RECENTER,
+        skip_device_barrier: bool = False,
+        enable_cost_estimate: bool | None = None,
+        seq_len: int | None = None,
         interpret: Any = False,
     ) -> Any:
-        shard_len = q.shape[2]
-        q = _pad_seq(q, self.block_q, axis=2)
+        shard_len = q.shape[2] if seq_len is None else seq_len
+        if seq_len is None:
+            q = _pad_seq(q, self.block_q, axis=2)
+            k = _pad_seq(k, self.block_kv, axis=2)
+            v = _pad_seq(v, self.block_kv, axis=2)
         q_sub = self.block_q_sub or auto_block_q_sub(self.block_q)
-        if self.block_q % q_sub:
+        if (
+            q_sub % _LANE != 0
+            or (self.block_q % q_sub) % _LANE != 0
+            or q_sub > self.block_q
+        ):
             raise ValueError(
-                f"block_q ({self.block_q}) must be a multiple of block_q_sub ({q_sub})"
+                f"block_q_sub ({q_sub}) must be a lane-aligned ({_LANE}) divisor "
+                f"or leave a lane-aligned tail of block_q ({self.block_q})"
             )
         return ring_attention_forward(
             q,
-            _pad_seq(k, self.block_kv, axis=2),
-            _pad_seq(v, self.block_kv, axis=2),
+            k,
+            v,
             block_q=self.block_q,
             block_kv=self.block_kv,
             block_kv_compute=self.block_kv_compute,
@@ -457,7 +520,12 @@ class Blocks(NamedTuple):
             ring_size=ring_size,
             axis_names=axis_names,
             use_fixed_m=use_fixed_m,
+            uniform_fixed_m=uniform_fixed_m,
             mk=mk,
+            score_scale=score_scale,
+            fixed_m_recenter=fixed_m_recenter,
+            skip_device_barrier=skip_device_barrier,
+            enable_cost_estimate=enable_cost_estimate,
             interpret=interpret,
         )
 
@@ -477,16 +545,7 @@ def _ring_attention_kernel(
     k_hbm: Any,
     v_hbm: Any,
     o_ref: Any,
-    k_buf: Any,
-    v_buf: Any,
-    m_scratch_ref: Any,
-    l_scratch_ref: Any,
-    o_scratch_ref: Any,
-    local_sem: Any,
-    send_sem: Any,
-    recv_sem: Any,
-    credit_sem: Any,
-    *,
+    *scratch_refs: Any,
     mask_value: float,
     grid_width: int,
     ring_size: int,
@@ -498,11 +557,39 @@ def _ring_attention_kernel(
     q_heads_per_kv_head: int,
     num_kv_heads: int,
     use_fixed_m: bool,
+    uniform_fixed_m: bool = False,
+    score_scale: float = 1.0,
+    fixed_m_recenter: float = FIXED_M_RECENTER,
     q_sub: int,
     axis_names: tuple[str, ...],
     ring_axis: str,
 ) -> None:
     float32 = jnp.float32
+    fixed_only = use_fixed_m and uniform_fixed_m
+    if fixed_only:
+        (
+            k_buf,
+            v_buf,
+            l_scratch_ref,
+            o_scratch_ref,
+            local_sem,
+            send_sem,
+            recv_sem,
+            credit_sem,
+        ) = scratch_refs
+        m_scratch_ref = None
+    else:
+        (
+            k_buf,
+            v_buf,
+            m_scratch_ref,
+            l_scratch_ref,
+            o_scratch_ref,
+            local_sem,
+            send_sem,
+            recv_sem,
+            credit_sem,
+        ) = scratch_refs
     head_dim_v_repeats, rem = divmod(head_dim_v, NUM_SUBLANES)
     if rem != 0:
         raise NotImplementedError(
@@ -611,54 +698,60 @@ def _ring_attention_kernel(
             for dma in _local_load(nslot, load_hk, load_j):
                 dma.start()
 
-    is_fixed: Any = mk_ref[1, h] > 0.5 if use_fixed_m else None
+    is_fixed: Any = mk_ref[1, h] > 0.5 if (use_fixed_m and not fixed_only) else None
 
     def _m_fixed() -> Any:
-        return mk_ref[0, h] - FIXED_M_RECENTER
+        return mk_ref[0, h] - fixed_m_recenter
 
     n_q = q_ref.shape[0] // q_sub
-    two_body_last = n_q > 1 or grid_width == 1
+    q_rem = q_ref.shape[0] % q_sub
+    two_body_last = (not fixed_only) and (n_q > 1 or q_rem > 0 or grid_width == 1)
 
     def _for_each_q_chunk(fn: Any) -> None:
         if n_q > 1:
 
             def _qbody(c: Any, carry: Any) -> Any:
-                fn(pl.multiple_of(c * q_sub, _LANE))
+                fn(pl.multiple_of(c * q_sub, _LANE), q_sub)
                 return carry
 
             lax.fori_loop(0, n_q, _qbody, None)
-        else:
-            for qs in range(0, q_ref.shape[0], q_sub):
-                fn(qs)
+        elif n_q == 1:
+            fn(0, q_sub)
+        if q_rem > 0:
+            fn(n_q * q_sub, q_rem)
 
-    def _init_fixed_chunk(qs: Any) -> None:
-        qsl = pl.ds(qs, q_sub)
+    def _init_fixed_chunk(qs: Any, q_len: int) -> None:
+        qsl = pl.ds(qs, q_len)
         o_scratch_ref[:, qsl] = jnp.zeros(
-            (o_scratch_ref.shape[0], q_sub), o_scratch_ref.dtype
+            (o_scratch_ref.shape[0], q_len), o_scratch_ref.dtype
         )
         l_scratch_ref[:, qsl] = jnp.zeros(
-            (l_scratch_ref.shape[0], q_sub), l_scratch_ref.dtype
+            (l_scratch_ref.shape[0], q_len), l_scratch_ref.dtype
         )
-        if not two_body_last:
+        if not fixed_only and not two_body_last:
+            assert m_scratch_ref is not None
             m_scratch_ref[:, qsl] = jnp.full(
-                (m_scratch_ref.shape[0], q_sub), _m_fixed(), m_scratch_ref.dtype
+                (m_scratch_ref.shape[0], q_len), _m_fixed(), m_scratch_ref.dtype
             )
 
-    def _init_online_chunk(qs: Any) -> None:
-        qsl = pl.ds(qs, q_sub)
+    def _init_online_chunk(qs: Any, q_len: int) -> None:
+        assert m_scratch_ref is not None
+        qsl = pl.ds(qs, q_len)
         o_scratch_ref[:, qsl] = jnp.zeros(
-            (o_scratch_ref.shape[0], q_sub), o_scratch_ref.dtype
+            (o_scratch_ref.shape[0], q_len), o_scratch_ref.dtype
         )
         l_scratch_ref[:, qsl] = jnp.zeros(
-            (l_scratch_ref.shape[0], q_sub), l_scratch_ref.dtype
+            (l_scratch_ref.shape[0], q_len), l_scratch_ref.dtype
         )
         m_scratch_ref[:, qsl] = jnp.full(
-            (m_scratch_ref.shape[0], q_sub), mask_value, m_scratch_ref.dtype
+            (m_scratch_ref.shape[0], q_len), mask_value, m_scratch_ref.dtype
         )
 
     @pl.when(is_first_hop)
     def _init() -> None:
-        if use_fixed_m:
+        if fixed_only:
+            _for_each_q_chunk(_init_fixed_chunk)
+        elif use_fixed_m:
             assert is_fixed is not None
 
             @pl.when(is_fixed)
@@ -672,59 +765,64 @@ def _ring_attention_kernel(
         else:
             _for_each_q_chunk(_init_online_chunk)
 
-    def _online_inner(
-        qk: Any, v_chunk: Any, m_prev: Any, l_prev: Any, o_prev: Any
-    ) -> tuple[Any, Any, Any]:
+    def _online_inner(qk: Any, v_chunk: Any, qsl: Any) -> tuple[Any, Any, Any]:
+        assert m_scratch_ref is not None
         step = bkv_compute_in
+        m_prev = m_scratch_ref[:, qsl]
+        l_prev: Any = None
+        o_prev: Any = None
         for c in range(0, qk.shape[0], step):
             m_next, alpha, l_curr, o_curr = online_update(
                 qk[c : c + step], v_chunk[c : c + step], m_prev
             )
+            if o_prev is None:
+                o_prev = o_scratch_ref[:, qsl]
+                l_prev = l_scratch_ref[:, qsl]
             o_prev = alpha[0:1, ...] * o_prev + o_curr
             m_prev, l_prev = m_next, l_curr + alpha * l_prev
+        assert l_prev is not None and o_prev is not None
         return m_prev, l_prev, o_prev
 
-    def _fixed_inner(
-        qk: Any, v_chunk: Any, m_fix: Any, l_prev: Any, o_prev: Any
-    ) -> tuple[Any, Any]:
+    def _fixed_inner(qk: Any, v_chunk: Any, m_fix: Any) -> tuple[Any, Any]:
         step = bkv_compute_in
+        l_acc: Any = None
+        o_acc: Any = None
         for c in range(0, qk.shape[0], step):
             l_curr, o_curr = fixed_m_update(
-                qk[c : c + step], v_chunk[c : c + step], m_fix
+                qk[c : c + step],
+                v_chunk[c : c + step],
+                m_fix,
+                score_scale=score_scale,
             )
-            l_prev, o_prev = l_prev + l_curr, o_prev + o_curr
-        return l_prev, o_prev
+            if l_acc is None:
+                l_acc, o_acc = l_curr, o_curr
+            else:
+                l_acc, o_acc = l_acc + l_curr, o_acc + o_curr
+        assert l_acc is not None and o_acc is not None
+        return l_acc, o_acc
 
     def _step(offset: Any, length: int, fixed: bool) -> None:
         sl = pl.ds(offset, length)
         k_blk = k_buf[slot, sl, :]
         v_chunk = v_buf[slot, sl, :]
 
-        def _one_q_chunk(qs: Any) -> None:
-            qsl = pl.ds(qs, q_sub)
+        def _one_q_chunk(qs: Any, q_len: int) -> None:
+            qsl = pl.ds(qs, q_len)
             qk = lax.dot_general(
                 k_blk, q_ref[qsl, :], NT_DIM_NUMBERS, preferred_element_type=float32
             )
             if fixed:
-                l_prev, o_prev = _fixed_inner(
-                    qk,
-                    v_chunk,
-                    _m_fixed(),
-                    l_scratch_ref[:, qsl],
-                    o_scratch_ref[:, qsl],
-                )
-                l_scratch_ref[:, qsl] = l_prev
+                l_curr, o_curr = _fixed_inner(qk, v_chunk, _m_fixed())
+                l_scratch_ref[:, qsl] = l_scratch_ref[:, qsl] + l_curr
+                o_scratch_ref[:, qsl] = o_scratch_ref[:, qsl] + o_curr
             else:
-                m_prev, l_prev, o_prev = _online_inner(
-                    qk,
-                    v_chunk,
-                    m_scratch_ref[:, qsl],
-                    l_scratch_ref[:, qsl],
-                    o_scratch_ref[:, qsl],
-                )
+                assert m_scratch_ref is not None
+                if score_scale != 1.0:
+                    qk = qk * score_scale
+                m_prev, l_prev, o_prev = _online_inner(qk, v_chunk, qsl)
                 m_scratch_ref[:, qsl] = m_prev
                 l_scratch_ref[:, qsl] = l_prev
-            o_scratch_ref[:, qsl] = o_prev
+                o_scratch_ref[:, qsl] = o_prev
 
         _for_each_q_chunk(_one_q_chunk)
 
@@ -735,24 +833,44 @@ def _ring_attention_kernel(
         _step(kv_compute_index * bkv_compute, bkv_compute, False)
 
     def _run_full(fixed: bool) -> None:
-        body = compute_body_fixed if fixed else compute_body_online
-        lax.fori_loop(0, bkv // bkv_compute, body, None)
+        n_iters = bkv // bkv_compute
+        if n_iters == 1:
+            _step(0, bkv_compute, fixed)
+        else:
+            body = compute_body_fixed if fixed else compute_body_online
+            lax.fori_loop(0, n_iters, body, None)
 
     def _run_tail(fixed: bool) -> None:
-        body = compute_body_fixed if fixed else compute_body_online
         if kv_seq_len % bkv == 0:
-            lax.fori_loop(0, bkv // bkv_compute, body, None)
+            _run_full(fixed)
             return
         remain = kv_seq_len % bkv
         iter_num = (remain + bkv_compute - 1) // bkv_compute
+        body = compute_body_fixed if fixed else compute_body_online
         if remain % bkv_compute == 0:
-            lax.fori_loop(0, iter_num, body, None)
+            if iter_num == 1:
+                _step(0, bkv_compute, fixed)
+            else:
+                lax.fori_loop(0, iter_num, body, None)
         else:
-            if iter_num > 1:
+            if iter_num == 2:
+                _step(0, bkv_compute, fixed)
+            elif iter_num > 2:
                 lax.fori_loop(0, iter_num - 1, body, None)
             _step((iter_num - 1) * bkv_compute, remain % bkv_compute, fixed)
 
-    if not use_fixed_m:
+    if fixed_only:
+        if grid_width > 1:
+
+            @pl.when(j != grid_width - 1)
+            def _body_uniform_fixed() -> None:
+                _run_full(True)
+
+        @pl.when(j == grid_width - 1)
+        def _last_body_uniform_fixed() -> None:
+            _run_tail(True)
+
+    elif not use_fixed_m:
         if grid_width > 1:
 
             @pl.when(j != grid_width - 1)
@@ -793,8 +911,8 @@ def _ring_attention_kernel(
 
     @pl.when(is_last_hop)
     def _write_out() -> None:
-        def _write_out_chunk(qs: Any) -> None:
-            qsl = pl.ds(qs, q_sub)
+        def _write_out_chunk(qs: Any, q_len: int) -> None:
+            qsl = pl.ds(qs, q_len)
             l_val = l_scratch_ref[:, qsl]
             l_inv = jnp.tile(1.0 / l_val, (head_dim_v_repeats, 1))
             o_ref[:, qsl] = (o_scratch_ref[:, qsl] * l_inv).astype(o_ref.dtype)
@@ -818,12 +936,23 @@ def ring_attention_forward(
     ring_size: int,
     axis_names: tuple[str, ...],
     use_fixed_m: bool = False,
+    uniform_fixed_m: bool = False,
     mk: Any = None,
+    score_scale: float = 1.0,
+    fixed_m_recenter: float = FIXED_M_RECENTER,
     vmem_limit_bytes: int | None = VMEM_LIMIT_BYTES,
     mask_value: float = DEFAULT_MASK_VALUE,
+    skip_device_barrier: bool = False,
+    enable_cost_estimate: bool | None = None,
     interpret: Any = False,
 ) -> Any:
     """Launch single-call Pallas ring attention over [B, H, S, D] shards."""
+    if uniform_fixed_m and not use_fixed_m:
+        raise ValueError("uniform_fixed_m requires use_fixed_m")
+    fixed_only = bool(use_fixed_m and uniform_fixed_m)
+    if enable_cost_estimate is None:
+        enable_cost_estimate = fixed_only
+
     batch, num_q_heads, _, head_dim_qk = q.shape
     num_kv_heads = k.shape[1]
     kv_pad = k.shape[2]
@@ -832,10 +961,10 @@ def ring_attention_forward(
 
     bq, bkv = block_q, block_kv
     q_sub = q_sub_block
-    if bq % q_sub != 0 or q_sub % _LANE != 0:
+    if q_sub % _LANE != 0 or (bq % q_sub) % _LANE != 0 or q_sub > bq:
         raise ValueError(
             f"q_sub_block ({q_sub}) must be a multiple of {_LANE} "
-            f"dividing block_q ({bq})"
+            f"with a lane-aligned remainder of block_q ({bq})"
         )
     if bkv % block_kv_compute != 0:
         raise ValueError(
@@ -873,17 +1002,54 @@ def ring_attention_forward(
     out_shape = jax.ShapeDtypeStruct(
         (batch, num_q_heads, head_dim_v, q_seq_len), q.dtype
     )
-    scratch_shapes = [
+    scratch_shapes: list[Any] = [
         pltpu.VMEM((2, bkv, head_dim_qk), k.dtype),
         pltpu.VMEM((2, bkv, head_dim_v), v.dtype),
-        pltpu.VMEM((NUM_SUBLANES, bq), jnp.float32),
-        pltpu.VMEM((NUM_SUBLANES, bq), jnp.float32),
-        pltpu.VMEM((head_dim_v, bq), jnp.float32),
-        pltpu.SemaphoreType.DMA((2,)),
-        pltpu.SemaphoreType.DMA((2,)),
-        pltpu.SemaphoreType.DMA((2,)),
-        pltpu.SemaphoreType.REGULAR,
     ]
+    if not fixed_only:
+        scratch_shapes.append(pltpu.VMEM((NUM_SUBLANES, bq), jnp.float32))
+    scratch_shapes.extend(
+        [
+            pltpu.VMEM((NUM_SUBLANES, bq), jnp.float32),
+            pltpu.VMEM((head_dim_v, bq), jnp.float32),
+            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.SemaphoreType.REGULAR,
+        ]
+    )
+
+    compiler_kwargs: dict[str, Any] = {
+        "dimension_semantics": ("arbitrary",) * 5,
+        "flags": {"XLA_TPU_FORCE_LP_LLO_SCHEDULER": True},
+        "disable_bounds_checks": True,
+        "vmem_limit_bytes": vmem_limit_bytes,
+        "collective_id": _COLLECTIVE_ID,
+        "has_side_effects": False,
+    }
+    if skip_device_barrier:
+        compiler_kwargs["skip_device_barrier"] = True
+
+    pallas_kwargs: dict[str, Any] = {}
+    if enable_cost_estimate and not interpret:
+        total_kv_len = kv_seq_len * ring_size
+        scores = batch * num_q_heads * q_seq_len * total_kv_len
+        flops = 2 * scores * (head_dim_qk + head_dim_v)
+        q_bytes = jnp.dtype(q.dtype).itemsize
+        k_bytes = jnp.dtype(k.dtype).itemsize
+        v_bytes = jnp.dtype(v.dtype).itemsize
+        active_q = grid_height * bq
+        active_kv = grid_width * bkv
+        bytes_accessed = batch * num_q_heads * active_q * (
+            head_dim_qk * q_bytes + head_dim_v * v_bytes
+        ) + batch * grid_height * num_q_heads * active_kv * (
+            head_dim_qk * k_bytes + head_dim_v * v_bytes
+        )
+        pallas_kwargs["cost_estimate"] = pl.CostEstimate(
+            flops=int(flops),
+            transcendentals=int(scores),
+            bytes_accessed=int(bytes_accessed),
+        )
 
     out = pl.pallas_call(
         functools.partial(
@@ -899,6 +1065,9 @@ def ring_attention_forward(
             q_heads_per_kv_head=q_heads_per_kv_head,
             num_kv_heads=num_kv_heads,
             use_fixed_m=use_fixed_m,
+            uniform_fixed_m=fixed_only,
+            score_scale=score_scale,
+            fixed_m_recenter=fixed_m_recenter,
             q_sub=q_sub,
             axis_names=tuple(axis_names),
             ring_axis=ring_axis,
@@ -910,17 +1079,15 @@ def ring_attention_forward(
             grid=grid,
             scratch_shapes=scratch_shapes,
         ),
-        compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("arbitrary",) * 5,
-            flags={"XLA_TPU_FORCE_LP_LLO_SCHEDULER": True},
-            disable_bounds_checks=True,
-            vmem_limit_bytes=vmem_limit_bytes,
-            collective_id=_COLLECTIVE_ID,
-            has_side_effects=False,
-        ),
+        compiler_params=pltpu.CompilerParams(**compiler_kwargs),
         out_shape=out_shape,
         interpret=interpret,
-        name="diffusion_ring_attention",
+        name=(
+            "diffusion_ring_attention_uniform"
+            if fixed_only
+            else "diffusion_ring_attention"
+        ),
+        **pallas_kwargs,
     )(
         mk,
         q,
@@ -929,6 +1096,107 @@ def ring_attention_forward(
     )
     assert isinstance(out, jax.Array)
     return jnp.swapaxes(out, 2, 3)
+
+
+_FIXEDM_STATS_MILESTONES = frozenset({1, 40, 400, 800, 1600})
+_FIXEDM_STATS_ACCUM: dict[tuple[int, ...], dict[str, Any]] = {}
+
+
+def _reset_fixedm_stats_accum() -> None:
+    """Clear accumulated fixed-m telemetry counters (for unit tests)."""
+    _FIXEDM_STATS_ACCUM.clear()
+
+
+def _emit_fixedm_stats(
+    raw_bound: Any,
+    kcent_shift: Any,
+    ring_idx: Any,
+    *,
+    shard_len: int,
+    ring_size: int,
+    num_q_heads: int,
+    num_kv_heads: int,
+    recenter: float,
+    safe_bound: float,
+    milestones: frozenset[int] | set[int] = _FIXEDM_STATS_MILESTONES,
+    log_fn: Any = None,
+) -> None:
+    """Host callback accumulating per-shape fixed-m telemetry and logging milestones."""
+    if int(ring_idx) != 0:
+        return
+    key = (shard_len, ring_size, num_q_heads, num_kv_heads)
+    rb = np.asarray(raw_bound, dtype=np.float32)
+    ks = np.asarray(kcent_shift, dtype=np.float32)
+    n_heads = int(rb.size)
+    p_1065 = int(np.sum(rb <= FIXED_M_RING_SAFE_BOUND))
+    p_dyn = int(np.sum(rb <= safe_bound))
+    kcent_gate = recenter + 125.0
+    p_kcent = int(np.sum(ks <= kcent_gate))
+
+    acc = _FIXEDM_STATS_ACCUM.get(key)
+    if acc is None:
+        acc = {
+            "calls": 0,
+            "total_heads": 0,
+            "pass_1065": 0,
+            "pass_dyn": 0,
+            "pass_kcent": 0,
+            "all_1065": 0,
+            "all_dyn": 0,
+            "all_kcent": 0,
+            "worst_raw_max": 0.0,
+            "worst_kcent_max": 0.0,
+        }
+        _FIXEDM_STATS_ACCUM[key] = acc
+
+    acc["calls"] += 1
+    acc["total_heads"] += n_heads
+    acc["pass_1065"] += p_1065
+    acc["pass_dyn"] += p_dyn
+    acc["pass_kcent"] += p_kcent
+    acc["all_1065"] += int(p_1065 == n_heads)
+    acc["all_dyn"] += int(p_dyn == n_heads)
+    acc["all_kcent"] += int(p_kcent == n_heads)
+    acc["worst_raw_max"] = max(acc["worst_raw_max"], float(rb.max()))
+    acc["worst_kcent_max"] = max(acc["worst_kcent_max"], float(ks.max()))
+
+    calls = int(acc["calls"])
+    if calls not in milestones:
+        return
+    tot_h = max(1, int(acc["total_heads"]))
+    emit = logger.warning if log_fn is None else log_fn
+    emit(
+        "ring_fixedm_stats calls=%d shard=%d ring=%d heads=%d/%d C=%.1f: "
+        "raw<=106.5: %d/%d heads (%.1f%%, all_fixed=%d/%d); "
+        "raw<=%.1f: %d/%d heads (%.1f%%, all_fixed=%d/%d); "
+        "kcent<=%.1f: %d/%d heads (%.1f%%, all_fixed=%d/%d); "
+        "worst_raw_max=%.2f, worst_kcent_max=%.2f",
+        calls,
+        shard_len,
+        ring_size,
+        num_q_heads,
+        num_kv_heads,
+        recenter,
+        acc["pass_1065"],
+        tot_h,
+        100.0 * acc["pass_1065"] / tot_h,
+        acc["all_1065"],
+        calls,
+        safe_bound,
+        acc["pass_dyn"],
+        tot_h,
+        100.0 * acc["pass_dyn"] / tot_h,
+        acc["all_dyn"],
+        calls,
+        kcent_gate,
+        acc["pass_kcent"],
+        tot_h,
+        100.0 * acc["pass_kcent"] / tot_h,
+        acc["all_kcent"],
+        calls,
+        acc["worst_raw_max"],
+        acc["worst_kcent_max"],
+    )
 
 
 def ring_attention_sharded(
@@ -940,6 +1208,13 @@ def ring_attention_sharded(
     axis_names: tuple[str, ...],
     scale: float,
     use_fixed_m: bool = True,
+    uniform_fixed_m: bool = False,
+    use_dynamic_c: bool = False,
+    use_k_centering: bool = False,
+    fuse_score_scale: bool = False,
+    skip_device_barrier: bool = False,
+    log_fixedm_stats: bool = False,
+    return_fixedm_stats: bool = False,
     pinned: Mapping[str, Any] | None = None,
     interpret: Any = False,
 ) -> Any:
@@ -953,18 +1228,82 @@ def ring_attention_sharded(
     ring_size = jax.lax.axis_size(ring_axis)
     shard_len = q_s.shape[1]
     head_dim = q_s.shape[-1]
-    q_s = (q_s * (scale * LOG2_E)).astype(q_s.dtype)
+    full_score_scale = float(scale) * LOG2_E
+    kernel_score_scale = full_score_scale if fuse_score_scale else 1.0
+
+    dyn_recenter, dyn_safe_bound = get_fixed_m_constants(shard_len * ring_size)
+    use_dyn = use_dynamic_c or use_k_centering
+    recenter = dyn_recenter if use_dyn else FIXED_M_RECENTER
 
     mk = None
-    if use_fixed_m:
-        # Prevent XLA from duplicating Q/K producers into the norm reductions.
-        q_s, k_s = jax.lax.optimization_barrier((q_s, k_s))
-        qn_max = max_row_norm_per_head(q_s, seq_axis=1)
-        mk_h = max_row_norm_per_head(k_s, seq_axis=1)
-        if q_s.shape[2] != k_s.shape[2]:
-            mk_h = jnp.repeat(mk_h, q_s.shape[2] // k_s.shape[2], axis=0)
-        qn_max, mk_h = jax.lax.pmax((qn_max, mk_h), ring_axis)
-        mk = ring_fixed_m_operands(qn_max, mk_h)
+    stats_raw_bound = None
+    stats_kcent_shift = None
+    if use_fixed_m or log_fixedm_stats or return_fixedm_stats:
+        qn_max = max_row_norm_per_head(q_s, seq_axis=1) * full_score_scale
+
+        want_kcent = use_k_centering or log_fixedm_stats or return_fixedm_stats
+        if want_kcent:
+            k32 = k_s.astype(jnp.float32)
+            k_mean = jax.lax.pmean(k32.mean(axis=1, keepdims=True), ring_axis)
+            k_cent_max = max_row_norm_per_head(k32 - k_mean, seq_axis=1)
+            k_mean_norm = jnp.sqrt((k_mean**2).sum(axis=-1)).max(axis=(0, 1))
+            if q_s.shape[2] != k_s.shape[2]:
+                rep = q_s.shape[2] // k_s.shape[2]
+                k_cent_max = jnp.repeat(k_cent_max, rep, axis=0)
+                k_mean_norm = jnp.repeat(k_mean_norm, rep, axis=0)
+            if log_fixedm_stats or return_fixedm_stats:
+                raw_mk_h = max_row_norm_per_head(k_s, seq_axis=1)
+                if q_s.shape[2] != k_s.shape[2]:
+                    rep_raw = q_s.shape[2] // k_s.shape[2]
+                    raw_mk_h = jnp.repeat(raw_mk_h, rep_raw, axis=0)
+                qn_max, k_cent_max, raw_mk_h = jax.lax.pmax(
+                    (qn_max, k_cent_max, raw_mk_h), ring_axis
+                )
+                stats_raw_bound = qn_max * raw_mk_h
+                stats_kcent_shift = qn_max * (k_cent_max + 2.0 * k_mean_norm)
+                if log_fixedm_stats:
+                    jax.debug.callback(
+                        functools.partial(
+                            _emit_fixedm_stats,
+                            shard_len=shard_len,
+                            ring_size=ring_size,
+                            num_q_heads=q_s.shape[2],
+                            num_kv_heads=k_s.shape[2],
+                            recenter=dyn_recenter,
+                            safe_bound=dyn_safe_bound,
+                        ),
+                        stats_raw_bound,
+                        stats_kcent_shift,
+                        jax.lax.axis_index(ring_axis),
+                    )
+            else:
+                qn_max, k_cent_max = jax.lax.pmax((qn_max, k_cent_max), ring_axis)
+
+        if use_fixed_m:
+            if use_k_centering:
+                mk = ring_fixed_m_operands(
+                    qn_max,
+                    k_cent_max,
+                    k_mean_norm=k_mean_norm,
+                    recenter=recenter,
+                )
+            else:
+                if not want_kcent:
+                    mk_h = max_row_norm_per_head(k_s, seq_axis=1)
+                    if q_s.shape[2] != k_s.shape[2]:
+                        mk_h = jnp.repeat(mk_h, q_s.shape[2] // k_s.shape[2], axis=0)
+                    qn_max, mk_h = jax.lax.pmax((qn_max, mk_h), ring_axis)
+                else:
+                    mk_h = raw_mk_h
+                if use_dynamic_c:
+                    mk = ring_fixed_m_operands(
+                        qn_max,
+                        mk_h,
+                        safe_bound=dyn_safe_bound,
+                        recenter=recenter,
+                    )
+                else:
+                    mk = ring_fixed_m_operands(qn_max, mk_h)
 
     blocks = Blocks.for_shard(
         shard_len,
@@ -973,15 +1312,43 @@ def ring_attention_sharded(
         head_dim=head_dim,
         use_fixed_m=use_fixed_m,
     )
-    out = blocks.apply(
-        jnp.swapaxes(q_s, 1, 2),
-        jnp.swapaxes(k_s, 1, 2),
-        jnp.swapaxes(v_s, 1, 2),
-        ring_axis=ring_axis,
-        ring_size=ring_size,
-        axis_names=axis_names,
-        use_fixed_m=use_fixed_m,
-        mk=mk,
-        interpret=interpret,
-    )
-    return jnp.expand_dims(jnp.swapaxes(out, 1, 2), axis=lead_axes)
+    q_scaled = q_s if fuse_score_scale else (q_s * full_score_scale).astype(q_s.dtype)
+    q_b = _pad_seq(jnp.swapaxes(q_scaled, 1, 2), blocks.block_q, axis=2)
+    k_b = _pad_seq(jnp.swapaxes(k_s, 1, 2), blocks.block_kv, axis=2)
+    v_b = _pad_seq(jnp.swapaxes(v_s, 1, 2), blocks.block_kv, axis=2)
+
+    def _launch(mk_in: Any, *, uniform: bool) -> Any:
+        out_b = blocks.apply(
+            q_b,
+            k_b,
+            v_b,
+            ring_axis=ring_axis,
+            ring_size=ring_size,
+            axis_names=axis_names,
+            use_fixed_m=use_fixed_m,
+            uniform_fixed_m=uniform,
+            mk=mk_in,
+            score_scale=kernel_score_scale,
+            fixed_m_recenter=recenter,
+            skip_device_barrier=skip_device_barrier,
+            seq_len=shard_len,
+            interpret=interpret,
+        )
+        return jnp.expand_dims(jnp.swapaxes(out_b, 1, 2), axis=lead_axes)
+
+    if use_fixed_m and uniform_fixed_m:
+        assert mk is not None
+        all_fixed = jnp.all(mk[1] > 0.5)
+        out_res = jax.lax.cond(
+            all_fixed,
+            lambda mk_in: _launch(mk_in, uniform=True),
+            lambda mk_in: _launch(mk_in, uniform=False),
+            mk,
+        )
+    else:
+        out_res = _launch(mk, uniform=False)
+
+    if return_fixedm_stats:
+        assert stats_raw_bound is not None and stats_kcent_shift is not None
+        return out_res, stats_raw_bound, stats_kcent_shift
+    return out_res

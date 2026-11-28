@@ -333,3 +333,343 @@ def test_sharded_ring_on_device_matches_fp32_reference(
         assert np.all(np.isfinite(out))
         rel_l2 = float(np.linalg.norm(out - ref) / np.linalg.norm(ref))
         assert rel_l2 < 7e-3
+
+
+def test_dynamic_fixed_m_constants_and_k_centering() -> None:
+    import jax.numpy as jnp
+
+    recenter, safe_bound = ring_kernel.get_fixed_m_constants(75600)
+    assert recenter == 102.0
+    assert safe_bound == 113.0
+
+    qn = jnp.array([5.0, 11.2, 11.4], dtype=jnp.float32)
+    kn = jnp.array([10.0, 10.0, 10.0], dtype=jnp.float32)
+    mk_dyn = np.asarray(
+        ring_kernel.ring_fixed_m_operands(
+            qn, kn, safe_bound=safe_bound, recenter=recenter
+        )
+    )
+    np.testing.assert_allclose(mk_dyn[0], [50.0, 112.0, 114.0])
+    np.testing.assert_allclose(mk_dyn[1], [1.0, 1.0, 0.0])
+
+    k_cent = jnp.array([10.0, 15.0, 25.0], dtype=jnp.float32)
+    k_mean = jnp.array([1.0, 1.0, 1.0], dtype=jnp.float32)
+    mk_kc = np.asarray(
+        ring_kernel.ring_fixed_m_operands(
+            qn, k_cent, k_mean_norm=k_mean, recenter=recenter
+        )
+    )
+    # Head 0: upper = 55, shift = 60 <= 227 -> eligible.
+    # Head 1: raw 11.2 * 16 = 179.2 > 113, but K-centered shift = 11.2 * 17
+    # = 190.4 <= 227 -> eligible; upper = 11.2 * 16 = 179.2 -> ceil 180.
+    # Head 2: shift = 11.4 * 27 = 307.8 > 227 -> ineligible; ceil 297.
+    np.testing.assert_allclose(mk_kc[0], [55.0, 180.0, 297.0])
+    np.testing.assert_allclose(mk_kc[1], [1.0, 1.0, 0.0])
+
+    vmem_hybrid = ring_kernel.estimate_vmem_bytes(
+        18944, 4736, 2176, 2176, uniform_fixed_m=False
+    )
+    vmem_uniform = ring_kernel.estimate_vmem_bytes(
+        18944, 4736, 2176, 2176, uniform_fixed_m=True
+    )
+    assert vmem_uniform < vmem_hybrid < ring_kernel.VMEM_LIMIT_BYTES
+
+
+def test_ring4_interpret_uniform_fixed_m_kcenter_fuse_scale_qtail() -> None:
+    import jax
+
+    cpu_devices = jax.devices("cpu")
+    if len(cpu_devices) < 4:
+        xla_flags = " ".join(
+            tok
+            for tok in os.environ.get("XLA_FLAGS", "").split()
+            if not tok.startswith("--xla_force_host_platform_device_count=")
+        )
+        env = {
+            **os.environ,
+            "JAX_PLATFORMS": "cpu",
+            "XLA_FLAGS": (
+                f"{xla_flags} --xla_force_host_platform_device_count=8".strip()
+            ),
+        }
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "--noconftest",
+                (
+                    f"{os.path.abspath(__file__)}"
+                    "::test_ring4_interpret_uniform_fixed_m_kcenter_fuse_scale_qtail"
+                ),
+                "-q",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+        return
+
+    import jax.numpy as jnp
+    from jax._src.pallas.mosaic.interpret import interpret_pallas_call as ipc
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    rng = np.random.default_rng(7)
+    ring_size = 4
+    shard_len = 310
+    batch = 2
+    seq_len = ring_size * shard_len
+    head_dim = 128
+    scale = head_dim**-0.5
+
+    axis_names = ("batch", "ring", "uly")
+    mesh = Mesh(
+        np.asarray(cpu_devices[:ring_size]).reshape(1, ring_size, 1), axis_names
+    )
+    spec = PartitionSpec(*axis_names)
+    sharding = NamedSharding(mesh, spec)
+
+    def _put(x: object, heads: int) -> object:
+        reshaped = jnp.swapaxes(
+            jnp.asarray(x).reshape(batch, ring_size, shard_len, heads, head_dim), 0, 1
+        )
+        return jax.device_put(reshaped[None, :, None, :, :, :, :], sharding)
+
+    # Case 1 & 2: All-fixed-m with uniform_fixed_m=True, K-centering (with non-zero
+    # K mean), fused score_scale, and lane-aligned Q tail (block_q=384, q_sub=256).
+    # Case 3: Mixed heads (head 3 scaled 20x -> falls back to hybrid via lax.cond).
+    for case_name, q_mult, k_bias, pinned, use_kc, log_stats in [
+        (
+            "uniform_kcenter_fused_qtail",
+            1.0,
+            0.25,
+            {
+                "block_q": 384,
+                "block_kv": 128,
+                "block_kv_compute": 128,
+                "block_q_sub": 256,
+            },
+            True,
+            True,
+        ),
+        (
+            "lax_cond_hybrid_fallback",
+            20.0,
+            0.0,
+            {
+                "block_q": 256,
+                "block_kv": 128,
+                "block_kv_compute": 128,
+                "block_q_sub": 256,
+            },
+            False,
+            False,
+        ),
+    ]:
+        q_np = rng.standard_normal((batch, seq_len, 4, head_dim), dtype=np.float32)
+        if q_mult != 1.0:
+            q_np[:, :, 3, :] *= q_mult
+        k_np = rng.standard_normal((batch, seq_len, 2, head_dim), dtype=np.float32)
+        k_np = k_np + k_bias
+        v_np = rng.standard_normal((batch, seq_len, 2, head_dim), dtype=np.float32)
+
+        q_bf16 = jnp.asarray(q_np, dtype=jnp.bfloat16)
+        k_bf16 = jnp.asarray(k_np, dtype=jnp.bfloat16)
+        v_bf16 = jnp.asarray(v_np, dtype=jnp.bfloat16)
+        ref = _fp32_attention_reference(q_bf16, k_bf16, v_bf16, scale)
+        q_in, k_in, v_in = _put(q_bf16, 4), _put(k_bf16, 2), _put(v_bf16, 2)
+
+        pltpu.reset_tpu_interpret_mode_state()
+        base_fn = jax.jit(
+            jax.shard_map(
+                functools.partial(
+                    ring_kernel.ring_attention_sharded,
+                    ring_axis="ring",
+                    axis_names=axis_names,
+                    scale=scale,
+                    use_fixed_m=True,
+                    pinned=pinned,
+                    interpret=pltpu.InterpretParams(detect_races=True),
+                ),
+                mesh=mesh,
+                in_specs=(spec, spec, spec),
+                out_specs=spec,
+                check_vma=False,
+            )
+        )
+        base_sharded = np.asarray(base_fn(q_in, k_in, v_in), dtype=np.float32)[0, :, 0]
+        base_out = np.swapaxes(base_sharded, 0, 1).reshape(batch, seq_len, 4, head_dim)
+
+        pltpu.reset_tpu_interpret_mode_state()
+        unfused_fn = jax.jit(
+            jax.shard_map(
+                functools.partial(
+                    ring_kernel.ring_attention_sharded,
+                    ring_axis="ring",
+                    axis_names=axis_names,
+                    scale=scale,
+                    use_fixed_m=True,
+                    uniform_fixed_m=True,
+                    use_dynamic_c=True,
+                    use_k_centering=use_kc,
+                    fuse_score_scale=False,
+                    pinned=pinned,
+                    interpret=pltpu.InterpretParams(detect_races=True),
+                ),
+                mesh=mesh,
+                in_specs=(spec, spec, spec),
+                out_specs=spec,
+                check_vma=False,
+            )
+        )
+        unfused_sharded = np.asarray(unfused_fn(q_in, k_in, v_in), dtype=np.float32)[
+            0, :, 0
+        ]
+        unfused_out = np.swapaxes(unfused_sharded, 0, 1).reshape(
+            batch, seq_len, 4, head_dim
+        )
+
+        pltpu.reset_tpu_interpret_mode_state()
+        ring_kernel._reset_fixedm_stats_accum()
+        fn = jax.jit(
+            jax.shard_map(
+                functools.partial(
+                    ring_kernel.ring_attention_sharded,
+                    ring_axis="ring",
+                    axis_names=axis_names,
+                    scale=scale,
+                    use_fixed_m=True,
+                    uniform_fixed_m=True,
+                    use_dynamic_c=True,
+                    use_k_centering=use_kc,
+                    fuse_score_scale=True,
+                    log_fixedm_stats=log_stats,
+                    pinned=pinned,
+                    interpret=pltpu.InterpretParams(detect_races=True),
+                ),
+                mesh=mesh,
+                in_specs=(spec, spec, spec),
+                out_specs=spec,
+                check_vma=False,
+            )
+        )
+        out_sharded = np.asarray(fn(q_in, k_in, v_in), dtype=np.float32)[0, :, 0]
+        out = np.swapaxes(out_sharded, 0, 1).reshape(batch, seq_len, 4, head_dim)
+        assert not (ipc.races is not None and ipc.races.races_found), (
+            f"Interpret detected DMA/semaphore race ({case_name})"
+        )
+        assert np.all(np.isfinite(out)), f"Non-finite output ({case_name})"
+        rel_l2_fp32 = float(np.linalg.norm(out - ref) / np.linalg.norm(ref))
+        assert rel_l2_fp32 <= 3e-3, f"{case_name}: rel_l2_fp32={rel_l2_fp32:.6f} > 3e-3"
+        rel_l2_unfused = float(
+            np.linalg.norm(unfused_out - base_out) / np.linalg.norm(base_out)
+        )
+        assert rel_l2_unfused <= 2e-3, (
+            f"{case_name}: rel_l2_unfused={rel_l2_unfused:.6f} > 2e-3"
+        )
+
+
+def test_fixedm_stats_milestone_aggregation(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ring_kernel._reset_fixedm_stats_accum()
+    with caplog.at_level("WARNING"):
+        for call_idx in range(1, 41):
+            rb = np.full((40,), 50.0, dtype=np.float32)
+            ks = np.full((40,), 80.0, dtype=np.float32)
+            if call_idx == 20:
+                rb[3] = 115.0
+                ks[3] = 180.0
+            # Non-zero ring rank must be ignored.
+            ring_kernel._emit_fixedm_stats(
+                rb,
+                ks,
+                1,
+                shard_len=18900,
+                ring_size=4,
+                num_q_heads=40,
+                num_kv_heads=40,
+                recenter=102.0,
+                safe_bound=113.0,
+            )
+            ring_kernel._emit_fixedm_stats(
+                rb,
+                ks,
+                0,
+                shard_len=18900,
+                ring_size=4,
+                num_q_heads=40,
+                num_kv_heads=40,
+                recenter=102.0,
+                safe_bound=113.0,
+            )
+
+    acc = ring_kernel._FIXEDM_STATS_ACCUM[(18900, 4, 40, 40)]
+    assert acc["calls"] == 40
+    assert acc["total_heads"] == 1600
+    assert acc["all_1065"] == 39
+    assert acc["all_dyn"] == 39
+    assert acc["all_kcent"] == 40
+    assert acc["worst_raw_max"] == pytest.approx(115.0)
+    assert acc["worst_kcent_max"] == pytest.approx(180.0)
+    ring_logs = [r.message for r in caplog.records if "ring_fixedm_stats" in r.message]
+    assert len(ring_logs) == 2
+    assert "calls=1 " in ring_logs[0]
+    assert "calls=40 " in ring_logs[1]
+    assert "all_fixed=39/40" in ring_logs[1]
+    assert "all_fixed=40/40" in ring_logs[1]
+
+
+def test_ring_opt_config_and_suffix_env_vars() -> None:
+    code = """
+import os
+from unittest.mock import patch
+from vllm_omni_torchtpu import attention as omni_attn
+
+assert omni_attn._ring_opt_config() == omni_attn._RingOptConfig()
+assert omni_attn._ring_opt_suffix(omni_attn._RingOptConfig()) == ""
+
+env = {
+    "VLLM_OMNI_RING_UNIFORM": "1",
+    "VLLM_OMNI_RING_DYNAMIC_C": "1",
+    "VLLM_OMNI_RING_K_CENTER": "1",
+    "VLLM_OMNI_RING_FUSE_SCALE": "1",
+    "VLLM_OMNI_RING_SKIP_BARRIER": "1",
+    "VLLM_OMNI_RING_FIXEDM_STATS": "1",
+    "VLLM_OMNI_RING_BQ": "18944",
+    "VLLM_OMNI_RING_BKV": "2176",
+    "VLLM_OMNI_RING_BKVC": "2176",
+    "VLLM_OMNI_RING_BQC": "4736",
+    "VLLM_OMNI_RING_BKVC_IN": "256",
+}
+with patch.dict(os.environ, env):
+    cfg = omni_attn._ring_opt_config()
+    assert cfg.uniform_fixed_m is True
+    assert cfg.use_dynamic_c is True
+    assert cfg.use_k_centering is True
+    assert cfg.fuse_score_scale is True
+    assert cfg.skip_device_barrier is True
+    assert cfg.log_fixedm_stats is True
+    assert cfg.block_q == 18944
+    assert cfg.block_kv == 2176
+    assert cfg.block_kv_compute == 2176
+    assert cfg.block_q_sub == 4736
+    assert cfg.block_kv_compute_in == 256
+    suffix = omni_attn._ring_opt_suffix(cfg)
+    for tok in (
+        "u1", "dc1", "kc1", "fs1", "sb1", "st1",
+        "bq18944", "bkv2176", "bkvc2176", "bqc4736", "bi256",
+    ):
+        assert tok in suffix, f"missing {tok} in {suffix}"
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
