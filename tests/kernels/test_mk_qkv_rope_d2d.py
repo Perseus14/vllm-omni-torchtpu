@@ -108,7 +108,7 @@ def _metrics(got: np.ndarray, ref: np.ndarray) -> tuple[float, float, float]:
     return mae, max_abs, cos
 
 
-@pytest.mark.parametrize("use_v4", [False, True])
+@pytest.mark.parametrize("version", ["v3", "v4", "v5"])
 @pytest.mark.parametrize(
     ("seq_local", "valid_len", "block_rows"),
     [
@@ -117,7 +117,7 @@ def _metrics(got: np.ndarray, ref: np.ndarray) -> tuple[float, float, float]:
     ],
 )
 def test_qkv_rope_d2d_cpu_interpret_parity(
-    seq_local: int, valid_len: int, block_rows: int, use_v4: bool
+    seq_local: int, valid_len: int, block_rows: int, version: str
 ) -> None:
     batch, heads, head_dim = 1, 4, 128
     dim = heads * head_dim
@@ -172,7 +172,8 @@ def test_qkv_rope_d2d_cpu_interpret_parity(
         m_sub=256,
         k_chunk=256,
         n_sub=256,
-        use_v4=use_v4,
+        use_v4=version == "v4",
+        use_v5=version == "v5",
         interpret=True,
     )
 
@@ -289,13 +290,15 @@ def test_ring_ulysses_already_exchanged_boundary_parity(monkeypatch) -> None:
     np.testing.assert_allclose(diff, 0.0, atol=0.0, rtol=0.0)
 
 
-@pytest.mark.parametrize("use_v4", [False, True])
-def test_qkv_rope_d2d_tpu_stablehlo_export(use_v4: bool) -> None:
+@pytest.mark.parametrize("version", ["v3", "v4", "v5"])
+def test_qkv_rope_d2d_tpu_stablehlo_export(version: str) -> None:
     """Export production 18944x5120 shape for TPU; verify zero partition_id and zero all_to_all."""
     devs = jax.devices()
     if len(devs) < 8:
         pytest.skip(f"Need 8 JAX devices, found {len(devs)}")
     mesh = Mesh(np.array(devs[:8]).reshape(2, 2, 2), ("batch", "ring", "uly"))
+    use_v4 = version == "v4"
+    use_v5 = version == "v5"
 
     fn_tpu = jax.shard_map(
         lambda x, sc, sh, w, b, wq, wk, c, s, vl: qkv_rope_d2d_jax(
@@ -310,11 +313,12 @@ def test_qkv_rope_d2d_tpu_stablehlo_export(use_v4: bool) -> None:
             s,
             vl,
             uly_size=2,
-            block_rows=512 if not use_v4 else 256,
+            block_rows=512 if version == "v3" else 256,
             m_sub=256,
             k_chunk=1024,
             n_sub=512,
             use_v4=use_v4,
+            use_v5=use_v5,
         ),
         mesh=mesh,
         in_specs=(PartitionSpec(),) * 10,
