@@ -404,7 +404,7 @@ def _qkv_norm_rope(
     """
     from vllm_omni_torchtpu import rope as rope_mod
 
-    _repeat_pairs = rope_mod._repeat_pairs
+    _table_3d = rope_mod._table_3d
     # wan22/compile adds qk_norm_rope_op_for (pre-built op under torch.compile);
     # on the base this path is eager, where the @run_once builder is right.
     op_for = getattr(rope_mod, "qk_norm_rope_op_for", None)
@@ -415,7 +415,7 @@ def _qkv_norm_rope(
     cos, sin = rotary_emb
 
     def table(t: torch.Tensor) -> torch.Tensor:
-        t = _repeat_pairs(t.reshape(t.shape[0], seq, -1))
+        t = _table_3d(t, seq, attn.head_dim)
         return t.expand(batch, seq, attn.head_dim).reshape(batch * seq, -1)
 
     query, key = qk_op(

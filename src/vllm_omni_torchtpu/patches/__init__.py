@@ -179,12 +179,14 @@ def apply_omni_model_specific_patches() -> None:
     from vllm_omni_torchtpu.patches.wan_batch_text_encode import (
         patch_wan_batch_text_encode,
     )
+    from vllm_omni_torchtpu.patches.wan_hlo_glue import patch_wan_hlo_glue
     from vllm_omni_torchtpu.patches.wan_nondit_dispatch import (
         patch_wan_nondit_dispatch,
     )
 
     patch_wan_batch_text_encode()
     patch_wan_nondit_dispatch()
+    patch_wan_hlo_glue()
     patch_wan_cross_attn_subblock()
     patch_wan_scan_blocks()
     # Opt-in Track B1/B2/B3 (VLLM_OMNI_TPU_WAN_MK_FFN / WAN_KN_PACK); a no-op

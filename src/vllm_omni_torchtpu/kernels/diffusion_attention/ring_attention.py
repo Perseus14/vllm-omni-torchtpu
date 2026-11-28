@@ -212,12 +212,8 @@ def ring_fixed_m_operands(
             k_mean_local = k32.mean(axis=seq_axis, keepdims=True)
             k_sq = (k32 * k32).sum(axis=-1)
         k_mean_global = lax.pmean(k_mean_local, axis_name=ring_axis)
-        kn_max = jnp.sqrt(
-            lax.pmax(k_sq.max(axis=(0, seq_axis)), axis_name=ring_axis)
-        )
-        kn_mean_norm = jnp.sqrt((k_mean_global**2).sum(axis=-1)).max(
-            axis=(0, seq_axis)
-        )
+        kn_max = jnp.sqrt(lax.pmax(k_sq.max(axis=(0, seq_axis)), axis_name=ring_axis))
+        kn_mean_norm = jnp.sqrt((k_mean_global**2).sum(axis=-1)).max(axis=(0, seq_axis))
         rep = qn_max.shape[0] // kn_max.shape[0]
         if rep > 1:
             kn_max = jnp.repeat(kn_max, rep)
@@ -251,9 +247,7 @@ def ring_fixed_m_operands(
             k32 - k_mean_global, seq_axis=seq_axis
         )
         kn_cent_max = lax.pmax(kn_cent_max_local, axis_name=ring_axis)
-        kn_mean_norm = jnp.sqrt((k_mean_global**2).sum(axis=-1)).max(
-            axis=(0, seq_axis)
-        )
+        kn_mean_norm = jnp.sqrt((k_mean_global**2).sum(axis=-1)).max(axis=(0, seq_axis))
 
         # Each rank only evaluates its own local Q shard against all K shards.
         qn_max = max_row_norm_per_head(q_eff, seq_axis=seq_axis)
@@ -365,18 +359,46 @@ def ring_fixed_m_operands_from_stats(
     else:
         gathered = stats[:, None, :, :]
 
+    from vllm_omni_torchtpu.patches.wan_hlo_glue import (
+        wan_ring_packed_stats_ar_enabled,
+    )
+
     k_sum_ring = gathered[:, :, :, :head_dim].sum(axis=1)
     k_mean_local = k_sum_ring / float(kv_seq_len)
-    k_mean_global = lax.pmean(k_mean_local, axis_name=ring_axis)
-    kn_mean_norm = jnp.sqrt((k_mean_global**2).sum(axis=-1)).max(axis=0)
-
     q_sq_max = gathered[:, :, :, head_dim].max(axis=(0, 1))
     qn_max = jnp.sqrt(q_sq_max)
     if score_scale != 1.0:
         qn_max = qn_max * abs(score_scale)
-
     k_sq_max_local = gathered[:, :, :, head_dim + 1].max(axis=(0, 1))
     v_abs_max_local = gathered[:, :, :, head_dim + 2].max(axis=(0, 1))
+
+    if wan_ring_packed_stats_ar_enabled() and lax.axis_size(ring_axis) == 2:
+        k_flat = k_mean_local.reshape(-1)
+        n_k = k_flat.shape[0]
+        n_u = qn_max.shape[0]
+        packed = jnp.concatenate(
+            [k_flat, qn_max, k_sq_max_local, v_abs_max_local], axis=0
+        )
+        peer = lax.ppermute(packed, axis_name=ring_axis, perm=[(0, 1), (1, 0)])
+        peer_k_mean = peer[:n_k].reshape(k_mean_local.shape)
+        peer_qn = peer[n_k : n_k + n_u]
+        peer_k_sq = peer[n_k + n_u : n_k + 2 * n_u]
+        peer_v_abs = peer[n_k + 2 * n_u : n_k + 3 * n_u]
+        k_mean_global = 0.5 * (k_mean_local + peer_k_mean)
+        kn_mean_norm = jnp.sqrt((k_mean_global**2).sum(axis=-1)).max(axis=0)
+        kn_max = jnp.sqrt(jnp.maximum(k_sq_max_local, peer_k_sq))
+        v_ok = jnp.maximum(v_abs_max_local, peer_v_abs) <= v_max_bound
+        m_bound = qn_max * kn_max
+        gate_bound = qn_max * (kn_max + kn_mean_norm)
+        head_ok = (gate_bound <= gate) & v_ok
+        mk_arr = jnp.stack([jnp.ceil(m_bound), head_ok.astype(jnp.float32)])
+        qn_max_global = jnp.maximum(qn_max, peer_qn)
+        gate_bound_global = qn_max_global * (kn_max + kn_mean_norm)
+        all_fixed_global = jnp.all((gate_bound_global <= gate) & v_ok)
+        return mk_arr, all_fixed_global
+
+    k_mean_global = lax.pmean(k_mean_local, axis_name=ring_axis)
+    kn_mean_norm = jnp.sqrt((k_mean_global**2).sum(axis=-1)).max(axis=0)
     kv_max_global = lax.pmax(
         jnp.stack([k_sq_max_local, v_abs_max_local], axis=0),
         axis_name=ring_axis,

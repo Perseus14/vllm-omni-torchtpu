@@ -241,6 +241,13 @@ def can_use_fused_cross_attn_with_kv(
     )
 
 
+@functools.cache
+def _cached_f32_scalar(val: float, device: torch.device) -> torch.Tensor:
+    # Build on host and upload once so TorchTPU emits a constant f32 operand
+    # instead of runtime f64 -> X64SplitLow custom-calls per block.
+    return torch.tensor(float(val), dtype=torch.float32).to(device)
+
+
 def maybe_run_fused_wan_cross_attn_with_kv(
     cross_attn: Any,
     hidden_states: torch.Tensor,
@@ -261,6 +268,10 @@ def maybe_run_fused_wan_cross_attn_with_kv(
     ):
         return None
 
+    from vllm_omni_torchtpu.patches.wan_hlo_glue import (
+        wan_cross_attn_f32_scalars_enabled,
+    )
+
     norm_q = cross_attn.norm_q
     attn_layer = cross_attn.attn
     head_dim = cross_attn.head_dim
@@ -276,8 +287,23 @@ def maybe_run_fused_wan_cross_attn_with_kv(
 
     q_f32 = q_raw.to(torch.float32)
     mean_sq = (q_f32 * q_f32).mean(dim=-1)
-    inv_rms = torch.rsqrt(mean_sq + float(norm_q.variance_epsilon))
-    gamma_scale = norm_q.weight.to(torch.float32) * (softmax_scale * LOG2_E)
+    use_f32_scalars = (
+        wan_cross_attn_f32_scalars_enabled()
+        and type(q_raw) is torch.Tensor
+        and isinstance(q_raw.device, torch.device)
+        and q_raw.device.type == "tpu"
+        and not torch.compiler.is_compiling()
+    )
+    eps_val = float(norm_q.variance_epsilon)
+    scale_val = softmax_scale * LOG2_E
+    if use_f32_scalars:
+        eps_arg: float | torch.Tensor = _cached_f32_scalar(eps_val, q_raw.device)
+        scale_arg: float | torch.Tensor = _cached_f32_scalar(scale_val, q_raw.device)
+    else:
+        eps_arg = eps_val
+        scale_arg = scale_val
+    inv_rms = torch.rsqrt(mean_sq + eps_arg)
+    gamma_scale = norm_q.weight.to(torch.float32) * scale_arg
 
     attn_out = _cross_attn_op(kv_head_major=kv_head_major)(
         q_raw, key, value, gamma_scale, inv_rms

@@ -119,7 +119,7 @@ def _repeat_pairs(t: torch.Tensor) -> torch.Tensor:
 def apply_rotary_pair_swap(
     x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
 ) -> torch.Tensor:
-    """Interleaved RoPE of ``x`` (..., D) with half-dim ``cos``/``sin`` (..., D/2).
+    """Interleaved RoPE of ``x`` (..., D) with ``cos``/``sin`` (..., D/2 or D).
 
     In ``torch.bfloat16`` (the dtype Wan and LingBot-World pass after
     ``to(x.dtype)``), ``x @ P`` is bit-exact because each column of ``P``
@@ -127,20 +127,29 @@ def apply_rotary_pair_swap(
     to bf16 input rounding unless high precision is configured.
     """
     swapped = torch.matmul(x, _pair_swap_matrix(x.shape[-1], x.dtype, x.device))
-    return (x * _repeat_pairs(cos) + swapped * _repeat_pairs(sin)).to(x.dtype)
+    cos_full = cos if cos.shape[-1] == x.shape[-1] else _repeat_pairs(cos)
+    sin_full = sin if sin.shape[-1] == x.shape[-1] else _repeat_pairs(sin)
+    return (x * cos_full + swapped * sin_full).to(x.dtype)
 
 
 def rotary_embedding_wan_forward(
     self, x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor
 ) -> torch.Tensor:
-    """Drop-in ``RotaryEmbeddingWan.forward`` for bf16 interleaved half-dim tables."""
+    """Drop-in ``RotaryEmbeddingWan.forward`` for bf16 interleaved tables."""
     if not (self.interleaved and self.half_head_dim) or x.dtype != torch.bfloat16:
+        if cos.shape[-1] == x.shape[-1]:
+            cos = cos[..., 0::2]
+            sin = sin[..., 1::2]
         return self._forward_method(x, cos, sin)
     # vLLM-Omni 0.32 (vllm-omni#8112) lets callers such as LingBot-World pass
     # (tokens, D/2) tables; expand them to (1, S, 1, D/2) as forward_native does.
+    # Pre-expanded (1, S, D) tables expand to (1, S, 1, D).
     if cos.dim() == 2:
         cos = cos.unsqueeze(0).unsqueeze(2)
         sin = sin.unsqueeze(0).unsqueeze(2)
+    elif cos.dim() == 3 and cos.shape[-1] == x.shape[-1]:
+        cos = cos.unsqueeze(2)
+        sin = sin.unsqueeze(2)
     return apply_rotary_pair_swap(x, cos, sin)
 
 
