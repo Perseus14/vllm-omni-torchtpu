@@ -24,8 +24,8 @@ import jax
 import numpy as np
 import pytest
 import torch
-import torch.nn as nn
 from jax.sharding import Mesh, PartitionSpec
+from torch import nn
 from vllm_omni.diffusion.hooks import sequence_parallel as sp_hooks
 from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import Wan22Pipeline
 from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import (
@@ -484,3 +484,9 @@ def test_sp_frame_sliced_patch_embed_parity_and_fallback(
             wan_hlo_glue._PENDING_PATCH_EMBED.reset(tok_p)
             wan_hlo_glue._DEFER_MODEL.reset(tok_m)
         torch.testing.assert_close(actual_c3d, expected_c3d, atol=0.0, rtol=0.0)
+        assert actual_c3d.storage_offset() == 0
+        assert actual_c3d.is_contiguous()
+        assert (
+            actual_c3d.untyped_storage().size()
+            == actual_c3d.numel() * actual_c3d.element_size()
+        )

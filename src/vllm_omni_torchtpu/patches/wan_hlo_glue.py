@@ -35,8 +35,8 @@ import os
 from typing import Any
 
 import torch
-import torch.nn as nn
 import torch.nn.functional as F
+from torch import nn
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import synchronize_tensors
 
@@ -365,6 +365,11 @@ def _patch_sp_split_hook() -> None:
                 if pad_after > 0:
                     pad = sh.new_zeros((pending.batch, pad_after, pending.out_channels))
                     sh = torch.cat([sh, pad], dim=1)
+                else:
+                    # contiguous() is a no-op on batch=1 sequence slices;
+                    # clone so LazyTensor/XLA receives a zero-offset standalone
+                    # buffer instead of a sliced multi-frame backing tensor.
+                    sh = sh.clone(memory_format=torch.contiguous_format)
             return sh.contiguous() if wan_lane_pad_contiguous_enabled() else sh
         return orig_shard(self, x, dim, shard_group)
 
