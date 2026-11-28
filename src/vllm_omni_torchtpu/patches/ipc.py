@@ -21,6 +21,7 @@ import mmap
 import os
 import sys
 import threading
+import weakref
 from multiprocessing import shared_memory
 from typing import Any
 
@@ -58,10 +59,122 @@ _POOLED_SHM_KEY = "_tpu_pooled_shm"
 _IPC_CPU_PACK_PATCHED = "_tpu_ipc_cpu_pack_patched"
 _IPC_POOLED_UNPACK_PATCHED = "_tpu_ipc_pooled_unpack_patched"
 _IPC_POOLED_UNLINK_PATCHED = "_tpu_ipc_pooled_unlink_patched"
+_IPC_PREPARE_MEDIA_PATCHED = "_tpu_direct_planar_prepare_media_patched"
+_DIRECT_PLANAR_VIDEO_IPC_ENV = "VLLM_OMNI_TPU_DIRECT_PLANAR_VIDEO_IPC"
+_E2_GAPS_OPT_ENV = "VLLM_OMNI_TPU_WAN_E2_GAPS_OPT"
 
 
 _fast_u8_d2h_enabled = env_bool(_FAST_U8_D2H_ENV, False)
 _zero_copy_shm_ipc_enabled = env_bool(_ZERO_COPY_SHM_IPC_ENV, False)
+
+_PREPACKED_I32_LOCK = threading.Lock()
+_PREPACKED_I32_BY_U8_ID: dict[
+    int, tuple[weakref.ref[torch.Tensor], torch.Tensor, tuple[int, ...]]
+] = {}
+
+
+def _direct_planar_video_ipc_enabled() -> bool:
+    raw = os.environ.get(_DIRECT_PLANAR_VIDEO_IPC_ENV)
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() not in ("0", "false", "no", "off")
+    master = os.environ.get(_E2_GAPS_OPT_ENV)
+    if master is not None and master.strip() != "":
+        return master.strip().lower() not in ("0", "false", "no", "off")
+    return False
+
+
+def _maybe_sync_tensors(tensors: list[torch.Tensor], *, wait: bool = False) -> None:
+    if not tensors or tensors[0].device.type != "tpu":
+        return
+    try:
+        from vllm_torchtpu.utils import synchronize_tensors
+    except ImportError:
+        return
+    synchronize_tensors(tensors, wait=wait)
+
+
+def _register_prepacked_i32(
+    u8_tensor: torch.Tensor,
+    packed_i32: torch.Tensor,
+    bthwc_shape: tuple[int, ...],
+) -> None:
+    key = id(u8_tensor)
+
+    def _cleanup(dead_ref: weakref.ref[torch.Tensor]) -> None:
+        with _PREPACKED_I32_LOCK:
+            entry = _PREPACKED_I32_BY_U8_ID.get(key)
+            if entry is not None and entry[0] is dead_ref:
+                _PREPACKED_I32_BY_U8_ID.pop(key, None)
+
+    ref = weakref.ref(u8_tensor, _cleanup)
+    with _PREPACKED_I32_LOCK:
+        _PREPACKED_I32_BY_U8_ID[key] = (ref, packed_i32, bthwc_shape)
+
+
+def _pop_prepacked_i32(
+    val: torch.Tensor,
+) -> tuple[torch.Tensor, tuple[int, ...]] | None:
+    key = id(val)
+    with _PREPACKED_I32_LOCK:
+        entry = _PREPACKED_I32_BY_U8_ID.get(key)
+        if entry is None:
+            return None
+        ref, packed_i32, bthwc_shape = entry
+        if ref() is not val:
+            return None
+        _PREPACKED_I32_BY_U8_ID.pop(key, None)
+        return packed_i32, bthwc_shape
+
+
+def pack_bcthw_video_to_i32_for_d2h(
+    video: torch.Tensor,
+    *,
+    do_denormalize: bool = True,
+    min_bytes: int = _FAST_U8_D2H_MIN_BYTES,
+) -> tuple[torch.Tensor, tuple[int, ...]] | None:
+    """Directly pack a planar BCTHW float video into tile-aligned 2D ``int32``.
+
+    Produces the bit-exact same 2D ``int32`` word layout as converting
+    ``[1, 3, F, H, W]`` normalized float -> contiguous ``[1, F, H, W, 3]``
+    ``uint8`` -> ``pack_u8_to_i32_for_d2h``, while avoiding materializing the
+    intermediate ``uint8`` BTHWC permutation buffer on TPU.
+    """
+    if (
+        sys.byteorder != "little"
+        or not isinstance(video, torch.Tensor)
+        or video.ndim != 5
+        or video.shape[0] != 1
+        or video.shape[1] != 3
+        or video.dtype not in (torch.float16, torch.bfloat16, torch.float32)
+    ):
+        return None
+
+    batch, channels, frames, height, width = (int(d) for d in video.shape)
+    n_pixels = batch * frames * height * width
+    if n_pixels * channels < min_bytes:
+        return None
+
+    pack_shape = _choose_u8_pack_shape(n_pixels, channels)
+    if pack_shape is None:
+        return None
+    rows, pixels_per_row, cols = pack_shape
+    if pixels_per_row % 4 != 0:
+        return None
+    quads_per_row = pixels_per_row // 4
+
+    t = video.detach().to(torch.float32)
+    t = t.mul(0.5).add_(0.5).clamp_(0.0, 1.0) if do_denormalize else t.clamp(0.0, 1.0)
+    u8_planar = t.mul_(255.0).round_().clamp_(0.0, 255.0).to(torch.uint8)
+    u8_quads = (
+        u8_planar.contiguous().reshape(3, rows, quads_per_row, 4).to(torch.int32)
+    )
+    r, g, b = u8_quads[0], u8_quads[1], u8_quads[2]
+    w0 = r[..., 0] | (g[..., 0] << 8) | (b[..., 0] << 16) | (r[..., 1] << 24)
+    w1 = g[..., 1] | (b[..., 1] << 8) | (r[..., 2] << 16) | (g[..., 2] << 24)
+    w2 = b[..., 2] | (r[..., 3] << 8) | (g[..., 3] << 16) | (b[..., 3] << 24)
+    packed = torch.stack((w0, w1, w2), dim=-1).reshape(rows, cols)
+    bthwc_shape = (batch, frames, height, width, channels)
+    return packed, bthwc_shape
 
 
 def _zero_copy_shm_max_slots() -> int:
@@ -479,10 +592,14 @@ def _direct_tpu_tensor_to_shm(
     torch_dtype_view = False
     view_dtype: torch.dtype | None = None
 
-    if _fast_u8_d2h_enabled() and can_pack_u8_to_i32_for_d2h(
-        val, min_bytes=min_u8_pack_bytes
-    ):
-        packed = pack_u8_to_i32_for_d2h(val)
+    if _fast_u8_d2h_enabled():
+        prepacked = _pop_prepacked_i32(val)
+        if prepacked is not None and tuple(val.shape) == prepacked[1]:
+            packed = prepacked[0]
+        elif can_pack_u8_to_i32_for_d2h(val, min_bytes=min_u8_pack_bytes):
+            packed = pack_u8_to_i32_for_d2h(val)
+        else:
+            packed = None
     else:
         packed = None
 
@@ -591,12 +708,100 @@ def _tensor_to_cpu_for_ipc(val: Any) -> Any:
         _fast_u8_d2h_enabled()
         and isinstance(val, torch.Tensor)
         and val.device.type != "cpu"
-        and can_pack_u8_to_i32_for_d2h(val)
     ):
-        packed = pack_u8_to_i32_for_d2h(val)
-        if packed is not None:
-            return unpack_i32_to_u8(packed.cpu(), tuple(val.shape))
+        prepacked = _pop_prepacked_i32(val)
+        if prepacked is not None and tuple(val.shape) == prepacked[1]:
+            return unpack_i32_to_u8(prepacked[0].cpu(), tuple(val.shape))
+        if can_pack_u8_to_i32_for_d2h(val):
+            packed = pack_u8_to_i32_for_d2h(val)
+            if packed is not None:
+                return unpack_i32_to_u8(packed.cpu(), tuple(val.shape))
     return val.cpu()
+
+
+def _patch_direct_planar_video_ipc() -> None:
+    """Attach direct planar BCTHW->``i32`` pre-packing inside media preparation."""
+    try:
+        from vllm_omni.diffusion.media import (
+            VideoTensorEncoding,
+            VideoTensorLayout,
+            VideoValueRange,
+        )
+        from vllm_omni.diffusion.postprocess import device_reduction
+    except ImportError:
+        return
+
+    orig_prepare = device_reduction.prepare_diffusion_media_for_transport
+    if getattr(orig_prepare, _IPC_PREPARE_MEDIA_PATCHED, False):
+        return
+
+    def _tpu_prepare_diffusion_media_for_transport(
+        media: Any,
+        *,
+        od_config: Any,
+        sampling_params: Any = None,
+    ) -> Any:
+        src_video = getattr(media, "video", None)
+        src_tensor = getattr(src_video, "tensor", None)
+        src_spec = getattr(src_video, "spec", None)
+        prepared = orig_prepare(
+            media,
+            od_config=od_config,
+            sampling_params=sampling_params,
+        )
+        if not (
+            _direct_planar_video_ipc_enabled()
+            and _fast_u8_d2h_enabled()
+            and getattr(prepared, "prepared_for_transport", False)
+            and src_spec is not None
+            and src_spec.layout is VideoTensorLayout.BCTHW
+            and src_spec.encoding is VideoTensorEncoding.NORMALIZED_FLOAT
+            and not getattr(src_spec, "preserve_input_dtype", False)
+            and isinstance(src_tensor, torch.Tensor)
+            and src_tensor.device.type != "cpu"
+        ):
+            return prepared
+
+        prep_video = getattr(prepared, "video", None)
+        prep_spec = getattr(prep_video, "spec", None)
+        prep_tensor = getattr(prep_video, "tensor", None)
+        if (
+            prep_spec is not None
+            and prep_spec.encoding is VideoTensorEncoding.UINT8_FRAMES
+            and prep_spec.layout is VideoTensorLayout.BTHWC
+            and isinstance(prep_tensor, torch.Tensor)
+        ):
+            do_denorm = src_spec.value_range is VideoValueRange.NEGATIVE_ONE_TO_ONE
+            res = pack_bcthw_video_to_i32_for_d2h(
+                src_tensor, do_denormalize=do_denorm
+            )
+            if res is not None and tuple(prep_tensor.shape) == res[1]:
+                packed_i32, bthwc_shape = res
+                _maybe_sync_tensors([packed_i32], wait=False)
+                _register_prepacked_i32(prep_tensor, packed_i32, bthwc_shape)
+        return prepared
+
+    setattr(
+        _tpu_prepare_diffusion_media_for_transport,
+        _IPC_PREPARE_MEDIA_PATCHED,
+        True,
+    )
+    device_reduction.prepare_diffusion_media_for_transport = (
+        _tpu_prepare_diffusion_media_for_transport
+    )
+    for mod in list(sys.modules.values()):
+        mod_name = getattr(mod, "__name__", "")
+        if (
+            isinstance(mod_name, str)
+            and mod_name.startswith("vllm_omni.")
+            and getattr(mod, "prepare_diffusion_media_for_transport", None)
+            is orig_prepare
+        ):
+            setattr(
+                mod,
+                "prepare_diffusion_media_for_transport",
+                _tpu_prepare_diffusion_media_for_transport,
+            )
 
 
 def _patch_diffusion_ipc_pooled_unpack() -> None:
@@ -694,6 +899,7 @@ def _patch_diffusion_ipc_cpu_pack() -> None:
     from vllm_omni.diffusion import ipc
 
     _patch_diffusion_ipc_pooled_unpack()
+    _patch_direct_planar_video_ipc()
 
     if getattr(ipc._pack_tensor_if_large, _IPC_CPU_PACK_PATCHED, False):
         return

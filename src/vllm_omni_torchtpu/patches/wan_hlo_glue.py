@@ -48,11 +48,44 @@ WAN_PREEXPAND_ROPE_ENV = "VLLM_OMNI_TPU_WAN_PREEXPAND_ROPE"
 WAN_LANE_PAD_CONTIGUOUS_ENV = "VLLM_OMNI_TPU_WAN_LANE_PAD_CONTIGUOUS"
 WAN_CROSS_ATTN_F32_SCALARS_ENV = "VLLM_OMNI_TPU_WAN_CROSS_ATTN_F32_SCALARS"
 WAN_RING_PACKED_STATS_AR_ENV = "VLLM_OMNI_TPU_RING_PACKED_STATS_AR"
+WAN_E2_GAPS_OPT_ENV = "VLLM_OMNI_TPU_WAN_E2_GAPS_OPT"
+WAN_ROPE_CACHE_FIX_ENV = "VLLM_OMNI_TPU_WAN_ROPE_CACHE_FIX"
+WAN_PREBLOCK_FLUSH_ENV = "VLLM_OMNI_TPU_WAN_PREBLOCK_FLUSH"
 
 _PATCHED = "_tpu_wan_hlo_glue_patched"
 _SP_SHARD_PATCHED = "_tpu_wan_hlo_glue_sp_shard_patched"
 _ROPE_KEY_ATTR = "_tpu_preexpanded_rope_key"
+_ROPE_FIX_META_ATTR = "_tpu_rope_cache_meta"
+_PREBLOCK_FLUSH_HOOKED_ATTR = "_tpu_preblock_flush_hooked"
 _PATCH_WEIGHT_CACHE_ATTR = "_tpu_patch_embed_flat_weight"
+
+
+def _e2_gaps_opt_enabled() -> bool:
+    raw = os.environ.get(WAN_E2_GAPS_OPT_ENV)
+    if raw is None or raw.strip() == "":
+        return False
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+def wan_rope_cache_fix_mode() -> str:
+    raw = os.environ.get(WAN_ROPE_CACHE_FIX_ENV)
+    if raw is None or raw.strip() == "":
+        return "persistent" if _e2_gaps_opt_enabled() else ""
+    val = raw.strip().lower()
+    if val in ("0", "false", "no", "off"):
+        return ""
+    if val in ("persistent", "persist"):
+        return "persistent"
+    if val in ("1", "true", "yes", "on", "request"):
+        return "request"
+    return ""
+
+
+def wan_preblock_flush_enabled() -> bool:
+    raw = os.environ.get(WAN_PREBLOCK_FLUSH_ENV)
+    if raw is not None and raw.strip() != "":
+        return raw.strip().lower() not in ("0", "false", "no", "off")
+    return _e2_gaps_opt_enabled()
 
 
 @dataclasses.dataclass(slots=True)
@@ -111,15 +144,18 @@ def _weight_version(tensor: torch.Tensor) -> int:
     return -1 if tensor.is_inference() else int(getattr(tensor, "_version", 0))
 
 
-def _clear_hlo_glue_caches(model: Any) -> None:
+def _clear_hlo_glue_caches(model: Any, *, preserve_rope: bool = False) -> None:
     if model is None:
         return
-    if hasattr(model, _ROPE_KEY_ATTR):
-        setattr(model, _ROPE_KEY_ATTR, None)
-    if getattr(model, "_cached_rope_resolution", None) is not None:
-        model._cached_rope_resolution = None
-    if getattr(model, "_cached_rope_emb", None) is not None:
-        model._cached_rope_emb = None
+    if not preserve_rope:
+        if hasattr(model, _ROPE_KEY_ATTR):
+            setattr(model, _ROPE_KEY_ATTR, None)
+        if hasattr(model, _ROPE_FIX_META_ATTR):
+            setattr(model, _ROPE_FIX_META_ATTR, None)
+        if getattr(model, "_cached_rope_resolution", None) is not None:
+            model._cached_rope_resolution = None
+        if getattr(model, "_cached_rope_emb", None) is not None:
+            model._cached_rope_emb = None
     pe = getattr(model, "patch_embedding", None)
     if pe is not None and hasattr(pe, _PATCH_WEIGHT_CACHE_ATTR):
         delattr(pe, _PATCH_WEIGHT_CACHE_ATTR)
@@ -465,11 +501,58 @@ def _maybe_preexpand_rope(model: Any, hidden_states: Any) -> None:
     setattr(model, _ROPE_KEY_ATTR, cache_key)
 
 
+def _rope_resolution_for_hidden_states(
+    model: Any, hidden_states: Any
+) -> tuple[int, int, int] | None:
+    if not isinstance(hidden_states, torch.Tensor) or hidden_states.ndim != 5:
+        return None
+    cfg = getattr(model, "config", None)
+    patch_size = getattr(cfg, "patch_size", None)
+    if patch_size is None or len(patch_size) != 3:
+        return None
+    p_t, p_h, p_w = int(patch_size[0]), int(patch_size[1]), int(patch_size[2])
+    if p_t <= 0 or p_h <= 0 or p_w <= 0:
+        return None
+    return (
+        hidden_states.shape[2] // p_t,
+        hidden_states.shape[3] // p_h,
+        hidden_states.shape[4] // p_w,
+    )
+
+
+def _maybe_wrap_preblock_flush(model: Any) -> None:
+    blocks = getattr(model, "blocks", None)
+    start_layer = int(getattr(model, "start_layer", 0))
+    if blocks is None or start_layer < 0 or start_layer >= len(blocks):
+        return
+    first_block = blocks[start_layer]
+    if getattr(first_block, _PREBLOCK_FLUSH_HOOKED_ATTR, False):
+        return
+
+    def _preblock_flush_hook(_mod: Any, hook_args: tuple[Any, ...]) -> None:
+        if not wan_preblock_flush_enabled() or torch.compiler.is_compiling():
+            return
+        to_sync = [
+            t
+            for t in hook_args[:3]
+            if isinstance(t, torch.Tensor) and t.device.type == "tpu"
+        ]
+        if to_sync:
+            synchronize_tensors(to_sync, wait=False)
+
+    first_block.register_forward_pre_hook(_preblock_flush_hook)
+    setattr(first_block, _PREBLOCK_FLUSH_HOOKED_ATTR, True)
+
+
 def patch_wan_hlo_glue() -> None:
     """Install opt-in Wan2.2 DiT HLO glue cleanups and SP-local slicing."""
     use_patch_embed = wan_patch_embed_opt_enabled()
     use_preexpand_rope = wan_preexpand_rope_enabled()
-    if not (use_patch_embed or use_preexpand_rope):
+    rope_fix_mode = wan_rope_cache_fix_mode()
+    use_preblock_flush = wan_preblock_flush_enabled()
+    if not (
+        use_patch_embed or use_preexpand_rope or rope_fix_mode or use_preblock_flush
+    ):
         return
 
     from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import Wan22Pipeline
@@ -487,6 +570,10 @@ def patch_wan_hlo_glue() -> None:
         def _hlo_glue_model_forward(self: Any, *args: Any, **kwargs: Any) -> Any:
             hidden_states = kwargs.get("hidden_states", args[0] if args else None)
             defer = False
+            rope_meta: tuple[Any, ...] | None = None
+            rope_hit = False
+            active_rope_mode = wan_rope_cache_fix_mode()
+            active_preblock_flush = wan_preblock_flush_enabled()
             if (
                 type(self) is WanTransformer3DModel
                 and not self.training
@@ -497,15 +584,52 @@ def patch_wan_hlo_glue() -> None:
                     defer = True
                 if use_preexpand_rope:
                     _maybe_preexpand_rope(self, hidden_states)
+                elif active_rope_mode:
+                    res = _rope_resolution_for_hidden_states(self, hidden_states)
+                    if res is not None:
+                        rope_meta = (
+                            res,
+                            hidden_states.dtype,
+                            str(hidden_states.device),
+                        )
+                        prev_meta = getattr(self, _ROPE_FIX_META_ATTR, None)
+                        if prev_meta is not None and prev_meta != rope_meta:
+                            self._cached_rope_resolution = None
+                            self._cached_rope_emb = None
+                        rope_hit = (
+                            getattr(self, "_cached_rope_resolution", None) == res
+                            and getattr(self, "_cached_rope_emb", None) is not None
+                        )
+                elif getattr(self, _ROPE_FIX_META_ATTR, None) is not None:
+                    self._cached_rope_resolution = None
+                    setattr(self, _ROPE_FIX_META_ATTR, None)
+                if active_preblock_flush:
+                    _maybe_wrap_preblock_flush(self)
+
             if not defer:
-                return orig_model_forward(self, *args, **kwargs)
-            tok_model = _DEFER_MODEL.set(self)
-            tok_pending = _PENDING_PATCH_EMBED.set(None)
-            try:
-                return orig_model_forward(self, *args, **kwargs)
-            finally:
-                _PENDING_PATCH_EMBED.reset(tok_pending)
-                _DEFER_MODEL.reset(tok_model)
+                out = orig_model_forward(self, *args, **kwargs)
+            else:
+                tok_model = _DEFER_MODEL.set(self)
+                tok_pending = _PENDING_PATCH_EMBED.set(None)
+                try:
+                    out = orig_model_forward(self, *args, **kwargs)
+                finally:
+                    _PENDING_PATCH_EMBED.reset(tok_pending)
+                    _DEFER_MODEL.reset(tok_model)
+
+            if rope_meta is not None and not rope_hit:
+                emb = getattr(self, "_cached_rope_emb", None)
+                if emb is not None:
+                    self._cached_rope_resolution = rope_meta[0]
+                    setattr(self, _ROPE_FIX_META_ATTR, rope_meta)
+                    to_sync = [
+                        t
+                        for t in emb
+                        if isinstance(t, torch.Tensor) and t.device.type == "tpu"
+                    ]
+                    if to_sync:
+                        synchronize_tensors(to_sync, wait=False)
+            return out
 
         setattr(_hlo_glue_model_forward, _PATCHED, True)
         WanTransformer3DModel._tpu_orig_hlo_glue_forward = orig_model_forward
@@ -531,14 +655,22 @@ def patch_wan_hlo_glue() -> None:
             try:
                 return orig_diffuse(self, *args, **kwargs)
             finally:
-                _clear_hlo_glue_caches(getattr(self, "transformer", None))
-                _clear_hlo_glue_caches(getattr(self, "transformer_2", None))
+                preserve_rope = wan_rope_cache_fix_mode() == "persistent"
+                _clear_hlo_glue_caches(
+                    getattr(self, "transformer", None), preserve_rope=preserve_rope
+                )
+                _clear_hlo_glue_caches(
+                    getattr(self, "transformer_2", None), preserve_rope=preserve_rope
+                )
 
         setattr(_clearing_diffuse, _PATCHED, True)
         Wan22Pipeline.diffuse = _clearing_diffuse  # type: ignore[method-assign]
 
     logger.info(
-        "Applied TPU patch: Wan2.2 HLO glue (patch_embed=%s, preexpand_rope=%s).",
+        "Applied TPU patch: Wan2.2 HLO glue (patch_embed=%s, preexpand_rope=%s, "
+        "rope_cache_fix=%s, preblock_flush=%s).",
         use_patch_embed,
         use_preexpand_rope,
+        rope_fix_mode or "off",
+        use_preblock_flush,
     )
