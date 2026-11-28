@@ -65,8 +65,10 @@ def test_get_linear_weight_and_bias_tpu_kn_and_nk() -> None:
     assert tuple(b.shape) == (5120,)
     assert is_kn is False
 
+    from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
+
     lin_kn = torch.nn.Linear(5120, 5120, bias=True, dtype=torch.bfloat16, device=dev)
-    setattr(lin_kn, ox.WEIGHT_FLIPPED_ATTR, True)
+    setattr(lin_kn, WEIGHT_FLIPPED_ATTR, True)
     res_kn = ox._get_linear_weight_and_bias(lin_kn)
     assert res_kn is not None
     assert res_kn[2] is True
