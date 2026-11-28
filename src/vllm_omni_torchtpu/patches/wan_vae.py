@@ -725,3 +725,8 @@ def patch_wan_vae_v2() -> None:
     _patch_wan_vae_native_spatial_pad()
     _patch_wan_vae_subpixel_upsample()
     _patch_wan_vae_fused_rms_silu()
+    from vllm_omni_torchtpu.patches.wan_vae_megakernel import (
+        patch_wan_vae_jax_whole,
+    )
+
+    patch_wan_vae_jax_whole()
