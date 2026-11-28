@@ -158,21 +158,16 @@ def pack_bcthw_video_to_i32_for_d2h(
     if pack_shape is None:
         return None
     rows, pixels_per_row, cols = pack_shape
-    if pixels_per_row % 4 != 0:
-        return None
-    quads_per_row = pixels_per_row // 4
 
     t = video.detach().to(torch.float32)
     t = t.mul(0.5).add_(0.5).clamp_(0.0, 1.0) if do_denormalize else t.clamp(0.0, 1.0)
     u8_planar = t.mul_(255.0).round_().clamp_(0.0, 255.0).to(torch.uint8)
-    u8_quads = (
-        u8_planar.contiguous().reshape(3, rows, quads_per_row, 4).to(torch.int32)
+    packed = _pack_planar_rgb_u8_to_i32(
+        u8_planar.contiguous().reshape(channels, rows, pixels_per_row),
+        rows,
+        pixels_per_row,
+        cols,
     )
-    r, g, b = u8_quads[0], u8_quads[1], u8_quads[2]
-    w0 = r[..., 0] | (g[..., 0] << 8) | (b[..., 0] << 16) | (r[..., 1] << 24)
-    w1 = g[..., 1] | (b[..., 1] << 8) | (r[..., 2] << 16) | (g[..., 2] << 24)
-    w2 = b[..., 2] | (r[..., 3] << 8) | (g[..., 3] << 16) | (b[..., 3] << 24)
-    packed = torch.stack((w0, w1, w2), dim=-1).reshape(rows, cols)
     bthwc_shape = (batch, frames, height, width, channels)
     return packed, bthwc_shape
 
@@ -338,13 +333,19 @@ def pack_u8_to_i32_for_d2h(val: torch.Tensor) -> torch.Tensor | None:
         )
 
     # channels == 3 (RGB): single gather over planar [R(P), G(P), B(P)] rows.
-    planar = (
-        src.movedim(-1, 0)
-        .reshape(3, rows, pixels_per_row)
-        .permute(1, 0, 2)
-        .reshape(rows, pixels_per_row * 3)
-    )
-    gather_idx = _rgb_gather_indices(pixels_per_row, str(src.device))
+    planar_3rp = src.movedim(-1, 0).reshape(3, rows, pixels_per_row)
+    return _pack_planar_rgb_u8_to_i32(planar_3rp, rows, pixels_per_row, cols)
+
+
+def _pack_planar_rgb_u8_to_i32(
+    planar_3rp: torch.Tensor,
+    rows: int,
+    pixels_per_row: int,
+    cols: int,
+) -> torch.Tensor:
+    """Gather planar ``[3, rows, pixels_per_row]`` uint8 into packed 2D ``int32``."""
+    planar = planar_3rp.permute(1, 0, 2).reshape(rows, pixels_per_row * 3)
+    gather_idx = _rgb_gather_indices(pixels_per_row, str(planar.device))
     gathered = planar.index_select(1, gather_idx).to(torch.int32)
     b0, b1, b2, b3 = gathered.split(cols, dim=1)
     return b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)
