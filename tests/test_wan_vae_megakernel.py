@@ -248,3 +248,48 @@ def test_weight_keys_unique_and_complete() -> None:
     keys = wvm._WEIGHT_KEYS
     assert len(keys) == len(set(keys))
     assert len(keys) == 115
+
+
+def test_extract_resample_conv_handles_non_subscriptable() -> None:
+    class _OpaqueResample(nn.Module):
+        pass
+
+    opaque_block = SimpleNamespace(
+        upsamplers=[SimpleNamespace(resample=_OpaqueResample())]
+    )
+    assert wvm._extract_resample_conv(opaque_block, expected_shape=(4, 8, 3, 3)) is None
+    assert (
+        wvm._extract_resample_conv(
+            SimpleNamespace(upsamplers=[]), expected_shape=(4, 8, 3, 3)
+        )
+        is None
+    )
+    short_block = SimpleNamespace(
+        upsamplers=[SimpleNamespace(resample=nn.Sequential(nn.Identity()))]
+    )
+    assert wvm._extract_resample_conv(short_block, expected_shape=(4, 8, 3, 3)) is None
+    conv = nn.Conv2d(8, 4, kernel_size=3)
+    good_us = SimpleNamespace(resample=nn.Sequential(nn.Identity(), conv))
+    got = wvm._extract_resample_conv(
+        SimpleNamespace(upsamplers=[good_us]), expected_shape=(4, 8, 3, 3)
+    )
+    assert got is not None
+    us_out, (w_out, b_out) = got
+    assert us_out is good_us
+    assert torch.equal(w_out, conv.weight.detach().to(torch.bfloat16))
+    assert torch.equal(b_out, conv.bias.detach().to(torch.bfloat16))
+
+
+def test_subpixel_upsample_skipped_when_jax_whole_enabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_omni_torchtpu.patches import wan_vae
+
+    logged: list[str] = []
+    monkeypatch.setenv("VLLM_OMNI_WAN_VAE_SUBPIXEL_UPSAMPLE", "1")
+    monkeypatch.setenv(wvm.WAN_VAE_JAX_WHOLE_ENV, "1")
+    monkeypatch.setattr(
+        wan_vae.logger, "info", lambda msg, *a: logged.append(msg % a if a else msg)
+    )
+    wan_vae._patch_wan_vae_subpixel_upsample()
+    assert any("sub-pixel upsampling skipped" in m for m in logged)

@@ -265,6 +265,31 @@ def _extract_conv_wb(
     return w.to(torch.bfloat16), b.to(torch.bfloat16)
 
 
+def _extract_resample_conv(
+    up_block: Any, *, expected_shape: tuple[int, ...]
+) -> tuple[Any, tuple[torch.Tensor, torch.Tensor]] | None:
+    """Safely extract ``(upsampler, (w, b))`` from ``up_block.upsamplers[0]``."""
+    upsamplers = getattr(up_block, "upsamplers", None)
+    if (
+        not isinstance(upsamplers, (torch.nn.ModuleList, list, tuple))
+        or len(upsamplers) < 1
+    ):
+        return None
+    us = upsamplers[0]
+    resample = getattr(us, "resample", None)
+    if (
+        not isinstance(
+            resample, (torch.nn.Sequential, torch.nn.ModuleList, list, tuple)
+        )
+        or len(resample) < 2
+    ):
+        return None
+    wb = _extract_conv_wb(resample[1], expected_shape=expected_shape)
+    if wb is None:
+        return None
+    return us, wb
+
+
 def _extract_rms_gamma_f32s(mod: Any, expected_c: int) -> torch.Tensor | None:
     gamma = getattr(mod, "gamma", None)
     bias = getattr(mod, "bias", None)
@@ -457,10 +482,14 @@ def _pack_vae_weights(vae: Any) -> tuple[torch.Tensor, ...] | None:
         tmap[f"u0.r{ri}.w2"] = _to_dhwio(c2[0])
         tmap[f"u0.r{ri}.b2"] = c2[1].contiguous()
 
-    us0 = up_blocks[0].upsamplers[0]
-    tc0 = _extract_conv_wb(us0.time_conv, expected_shape=(768, 384, 3, 1, 1))
-    rs0 = _extract_conv_wb(us0.resample[1], expected_shape=(192, 384, 3, 3))
-    if tc0 is None or rs0 is None:
+    u0_res = _extract_resample_conv(up_blocks[0], expected_shape=(192, 384, 3, 3))
+    if u0_res is None:
+        return None
+    us0, rs0 = u0_res
+    tc0 = _extract_conv_wb(
+        getattr(us0, "time_conv", None), expected_shape=(768, 384, 3, 1, 1)
+    )
+    if tc0 is None:
         return None
     tmap["u0.tw"] = _to_dhwio(tc0[0])
     tmap["u0.tb"] = tc0[1].contiguous()
@@ -491,10 +520,14 @@ def _pack_vae_weights(vae: Any) -> tuple[torch.Tensor, ...] | None:
         tmap[f"u1.r{ri}.nk2"] = pack_conv3d_oidhw_to_nk(c2[0])
         tmap[f"u1.r{ri}.b2"] = c2[1].contiguous()
 
-    us1 = up_blocks[1].upsamplers[0]
-    tc1 = _extract_conv_wb(us1.time_conv, expected_shape=(768, 384, 3, 1, 1))
-    rs1 = _extract_conv_wb(us1.resample[1], expected_shape=(192, 384, 3, 3))
-    if tc1 is None or rs1 is None:
+    u1_res = _extract_resample_conv(up_blocks[1], expected_shape=(192, 384, 3, 3))
+    if u1_res is None:
+        return None
+    us1, rs1 = u1_res
+    tc1 = _extract_conv_wb(
+        getattr(us1, "time_conv", None), expected_shape=(768, 384, 3, 1, 1)
+    )
+    if tc1 is None:
         return None
     tmap["u1.tw"] = _to_dhwio(tc1[0])
     tmap["u1.tb"] = tc1[1].contiguous()
@@ -517,10 +550,10 @@ def _pack_vae_weights(vae: Any) -> tuple[torch.Tensor, ...] | None:
         tmap[f"u2.r{ri}.nk2"] = pack_conv3d_oidhw_to_nk(c2[0])
         tmap[f"u2.r{ri}.b2"] = c2[1].contiguous()
 
-    us2 = up_blocks[2].upsamplers[0]
-    rs2 = _extract_conv_wb(us2.resample[1], expected_shape=(96, 192, 3, 3))
-    if rs2 is None:
+    u2_res = _extract_resample_conv(up_blocks[2], expected_shape=(96, 192, 3, 3))
+    if u2_res is None:
         return None
+    _, rs2 = u2_res
     dev = rs2[0].device
     tmap["u2.rw"] = _to_hwio(rs2[0])
     tmap["u2.rb"] = rs2[1].contiguous()

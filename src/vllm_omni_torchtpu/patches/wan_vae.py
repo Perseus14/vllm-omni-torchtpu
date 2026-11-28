@@ -528,6 +528,12 @@ def _patch_wan_vae_subpixel_upsample() -> None:
     """Fold 2x2 WanUpsample + 3x3 WanDistConv2d into sub-pixel 2x2 convolutions."""
     if not env_bool("VLLM_OMNI_WAN_VAE_SUBPIXEL_UPSAMPLE", False)():
         return
+    if env_bool("VLLM_OMNI_WAN_VAE_JAX_WHOLE", False)():
+        logger.info(
+            "Skipping TPU patch: sub-pixel upsampling skipped when "
+            "VLLM_OMNI_WAN_VAE_JAX_WHOLE=1 (preserves raw 3x3 resample weights)."
+        )
+        return
 
     try:
         from vllm_omni.diffusion.distributed.autoencoders import wan_spatial_shard
