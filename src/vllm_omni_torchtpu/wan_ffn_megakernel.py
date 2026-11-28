@@ -133,9 +133,10 @@ def _nouter_cfg(hybrid_xla_up: bool, *, fuse_norm: bool = False) -> Any:
         gelu_impl=os.environ.get(f"{WAN_MK_FFN_ENV}_GELU", default_gelu).strip(),
         fuse_norm=fuse_norm,
         sub_n_up=_env_int(WAN_MK_FFN_ENV, "SUB_N_UP", default_sub_n_up),
-        norm_rows=_env_int(WAN_MK_FFN_ENV, "NORM_ROWS", 8),
+        norm_rows=_env_int(WAN_MK_FFN_ENV, "NORM_ROWS", 16),
         snake_up=_env_int(WAN_MK_FFN_ENV, "SNAKE_UP", 1) == 1,
         f32_bias_up=_env_int(WAN_MK_FFN_ENV, "F32_BIAS_UP", 1 if fuse_norm else 0) == 1,
+        one_pass_norm=_env_int(WAN_MK_FFN_ENV, "NORM_1PASS", 0) == 1,
         hybrid_xla_up=hybrid_xla_up,
     )
 
