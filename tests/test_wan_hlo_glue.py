@@ -430,3 +430,57 @@ def test_sp_frame_sliced_patch_embed_parity_and_fallback(
                 wan_hlo_glue._PENDING_PATCH_EMBED.reset(tok_p)
                 wan_hlo_glue._DEFER_MODEL.reset(tok_m)
             torch.testing.assert_close(out_full, ref_no_sp, atol=0.0, rtol=0.0)
+
+        # Verify vllm Conv3dLayer (used by WanTransformer3DModel.patch_embedding).
+        from vllm.config import VllmConfig, set_current_vllm_config
+        from vllm.model_executor.layers.conv import Conv3dLayer
+
+        with set_current_vllm_config(VllmConfig()):
+            c3d = Conv3dLayer(
+                4,
+                16,
+                kernel_size=(1, 2, 2),
+                stride=(1, 2, 2),
+                bias=True,
+                params_dtype=torch.bfloat16,
+            ).eval()
+        with torch.no_grad():
+            c3d.weight.copy_(model.patch_embedding.weight)
+            c3d.bias.copy_(model.patch_embedding.bias)
+
+        class _DummyConv3dLayerModel(WanTransformer3DModel):
+            def __init__(self) -> None:
+                nn.Module.__init__(self)
+                self.patch_embedding = c3d
+                self._sp_shard_point = nn.Identity()
+
+            def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+                hidden_states = self.patch_embedding(hidden_states)
+                hidden_states = hidden_states.flatten(2).transpose(1, 2)
+                return self._sp_shard_point(hidden_states)
+
+        model_c3d = _DummyConv3dLayerModel()
+        HookRegistry.get_or_create(model_c3d._sp_shard_point).register_hook(
+            "sp_split",
+            sp_hooks.SequenceParallelSplitHook(
+                metadata={"input": SequenceParallelInput(split_dim=1, auto_pad=True)},
+                config=SimpleNamespace(ulysses_degree=2, ring_degree=2),
+            ),
+        )
+        wan_hlo_glue._maybe_wrap_patch_embedding(model_c3d)
+        state["ring"] = 1
+        state["uly"] = 0
+        ctx.sp_original_seq_len = None
+        ctx.sp_padding_size = 0
+        ctx.sp_ring_shard_padded = False
+        rs = ref_full.chunk(2, dim=1)[1]
+        pad = torch.cat([rs, rs.new_zeros((1, 32, 16))], dim=1)
+        expected_c3d = pad.chunk(2, dim=1)[0].contiguous()
+        tok_m = wan_hlo_glue._DEFER_MODEL.set(model_c3d)
+        tok_p = wan_hlo_glue._PENDING_PATCH_EMBED.set(None)
+        try:
+            actual_c3d = model_c3d(x)
+        finally:
+            wan_hlo_glue._PENDING_PATCH_EMBED.reset(tok_p)
+            wan_hlo_glue._DEFER_MODEL.reset(tok_m)
+        torch.testing.assert_close(actual_c3d, expected_c3d, atol=0.0, rtol=0.0)

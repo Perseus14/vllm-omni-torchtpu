@@ -192,10 +192,25 @@ def _run_linear_patch_embed(conv: nn.Conv3d, x: torch.Tensor) -> torch.Tensor:
     return out.transpose(1, 2).reshape(b_sz, conv.out_channels, f_dim, h_out, w_out)
 
 
+def _is_patch_conv3d(conv: Any) -> bool:
+    if isinstance(conv, nn.Conv3d):
+        return True
+    return (
+        getattr(conv, "num_dim", None) == 3
+        and hasattr(conv, "in_channels")
+        and hasattr(conv, "out_channels")
+        and hasattr(conv, "kernel_size")
+        and hasattr(conv, "stride")
+        and hasattr(conv, "padding")
+        and hasattr(conv, "dilation")
+        and hasattr(conv, "groups")
+    )
+
+
 def _can_slice_patch_embed_frames(
     conv: Any, x: torch.Tensor, *, require_tpu: bool = True
 ) -> bool:
-    if not isinstance(conv, nn.Conv3d):
+    if not _is_patch_conv3d(conv):
         return False
     if require_tpu and x.device.type != "tpu":
         return False
@@ -343,7 +358,7 @@ def _patch_sp_split_hook() -> None:
                 f1 = (g_end + tpf - 1) // tpf
                 loc0 = g_start - f0 * tpf
                 loc1 = loc0 + valid_len
-                sub = pending.x[:, :, f0:f1, :, :]
+                sub = pending.x[:, :, f0:f1, :, :].contiguous()
                 conv_out = pending.orig_conv_forward(sub)
                 tokens = conv_out.flatten(2).transpose(1, 2)
                 sh = tokens[:, loc0:loc1, :]
@@ -362,7 +377,7 @@ def _maybe_wrap_patch_embedding(model: Any) -> None:
     conv = getattr(model, "patch_embedding", None)
     if conv is None or getattr(conv.forward, _PATCHED, False):
         return
-    if not isinstance(conv, nn.Conv3d):
+    if not _is_patch_conv3d(conv):
         return
     orig_conv_forward = conv.forward
 
