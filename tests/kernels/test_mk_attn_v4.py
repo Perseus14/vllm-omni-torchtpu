@@ -27,6 +27,7 @@ from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import Mesh
 from jax.sharding import PartitionSpec as P
 
+from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import BlockSizes
 from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
     ring_fixed_m_operands_from_stats,
     ring_flash_attention_uly_split_bhsd,
@@ -35,6 +36,8 @@ from vllm_omni_torchtpu.kernels.megakernels.attn_v3 import (
     ring_flash_attention_uly_split_v3,
 )
 from vllm_omni_torchtpu.kernels.megakernels.attn_v4 import (
+    ATTN_V4_BLOCK_KV_ENV,
+    _maybe_override_block_kv,
     _plan_inline_tail,
     _V4KernelConfig,
     attn_v4_enabled,
@@ -194,6 +197,34 @@ def test_inline_tail_planner():
         allow_inline=True,
     )
     assert use_bad is False
+
+
+def test_block_kv_override(monkeypatch):
+    monkeypatch.delenv(ATTN_V4_BLOCK_KV_ENV, raising=False)
+    base = (BlockSizes(4736, 2048), 9, (512, 424))
+    kw = dict(s_local=18944, kv_seq_len=37800, uly_size=2)
+    # WAN 720p: 9 x 2048 -> 8 x 2304 with the identical s_main/tail split.
+    bs, full, tails = _maybe_override_block_kv(*base, **kw)
+    assert (bs.block_q, bs.block_kv, bs.block_kv_compute) == (4736, 2304, 2304)
+    assert full == 8
+    assert tails == (512, 424)
+    # Inline tail stays eligible at the new block size.
+    assert _plan_inline_tail(
+        s_local=18944, s_main=18432, bkv=2304, tail_lens=tails, allow_inline=True
+    )[0]
+    # Opt-out, s_main change (2560 -> 7 tiles), and VMEM guard (bq=9472) keep base.
+    for env, b in (("0", base), ("2560", base)):
+        monkeypatch.setenv(ATTN_V4_BLOCK_KV_ENV, env)
+        assert _maybe_override_block_kv(*b, **kw) == b
+    monkeypatch.delenv(ATTN_V4_BLOCK_KV_ENV)
+    big_q = (BlockSizes(9472, 2048), 9, (512, 424))
+    assert _maybe_override_block_kv(*big_q, **kw) == big_q
+    # Small shapes (s_local < 2304) never change.
+    small = (BlockSizes(256, 128), 3, (64, 0))
+    assert (
+        _maybe_override_block_kv(*small, s_local=448, kv_seq_len=512, uly_size=2)
+        == small
+    )
 
 
 def test_per_tile_mk_partial_spike_isolation():

@@ -101,6 +101,14 @@ ATTN_V4_REV_D2D_ENV = "VLLM_OMNI_TPU_ATTN_V4_REV_D2D"
 ATTN_V4_REV_D2D_T_ENV = "VLLM_OMNI_TPU_ATTN_V4_REV_D2D_T"
 ATTN_V4_REV_D2D_SAFE_BARRIER_ENV = "VLLM_OMNI_TPU_ATTN_V4_REV_D2D_SAFE_BARRIER"
 ATTN_V4_DB_Q_OUT_ENV = "VLLM_OMNI_TPU_ATTN_V4_DB_Q_OUT"
+ATTN_V4_BLOCK_KV_ENV = "VLLM_OMNI_TPU_ATTN_V4_BLOCK_KV"
+
+# 8 x 2304 = 18432 = 9 x 2048: WAN 2.2 720p (s_local=18944) keeps the exact same
+# main/tail split with one fewer KV block per Ulysses shard, which removes one
+# MXU pipeline fill/drain per block (Stage 3b v7x: -0.23 ms/call, p=0.006).
+DEFAULT_V4_BLOCK_KV = 2304
+# VMEM guard: bkv=3072 at bq=4736 exhausts 64 MiB VMEM on register-spill slots.
+_MAX_V4_SCORE_TILE = 4736 * 2304
 
 
 def attn_v4_enabled() -> bool:
@@ -146,6 +154,38 @@ def _resolve_bkv_compute(bkv: int, requested: int) -> int:
             f"bkv_compute={requested} must be divisible by NUM_SUBLANES={NUM_SUBLANES}"
         )
     return requested
+
+
+def _maybe_override_block_kv(
+    bsizes: BlockSizes,
+    full_tiles: int,
+    tail_lens: tuple[int, ...],
+    *,
+    s_local: int,
+    kv_seq_len: int | None,
+    uly_size: int,
+) -> tuple[BlockSizes, int, tuple[int, ...]]:
+    """Returns ``(bsizes, full_tiles, tail_lens)`` with an optional larger block_kv.
+
+    The override is only adopted when it keeps the identical main/tail split
+    (same ``s_main``), strictly reduces the KV block count, and stays within
+    the VMEM-safe score tile size. Otherwise the original plan is returned.
+    """
+    orig = (bsizes, full_tiles, tail_lens)
+    req = _env_int(ATTN_V4_BLOCK_KV_ENV, DEFAULT_V4_BLOCK_KV)
+    if req <= 0 or req == bsizes.block_kv or req % NUM_LANES != 0:
+        return orig
+    if req * bsizes.block_q > _MAX_V4_SCORE_TILE:
+        return orig
+    new_full = s_local // req
+    if new_full < 1 or new_full >= full_tiles:
+        return orig
+    if new_full * req != full_tiles * bsizes.block_kv:
+        return orig
+    if sum(tail_lens) > req:
+        return orig
+    del kv_seq_len, uly_size  # Same s_main => identical tail_lens.
+    return BlockSizes(bsizes.block_q, req), new_full, tail_lens
 
 
 def _q_subtile_config(bq: int, sub_q: int) -> tuple[int, int]:
@@ -2086,6 +2126,15 @@ def ring_flash_attention_uly_split_v4(
             f"Unsupported shape for attn_v4: s_local={s_local}, kv_seq_len={kv_seq_len}"
         )
     bsizes, full_tiles, tail_lens = plan
+    if v4_config is None:
+        bsizes, full_tiles, tail_lens = _maybe_override_block_kv(
+            bsizes,
+            full_tiles,
+            tail_lens,
+            s_local=s_local,
+            kv_seq_len=kv_seq_len,
+            uly_size=uly_size,
+        )
 
     if per_tile_mk is not None:
         mk_arr = per_tile_mk
