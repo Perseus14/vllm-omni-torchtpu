@@ -64,6 +64,7 @@ from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
     BlockSizes,
     _exp2,
     _resolve_compiler_flags,
+    _splash_vmem_limit_bytes,
     _uly_split_plan,
 )
 from vllm_omni_torchtpu.kernels.diffusion_attention.ring_attention import (
@@ -1750,11 +1751,12 @@ def persistent_ring_flash_attention_uly_split_v4(
         )
 
     compiler_params_kwargs: dict[str, Any] = {
+        "flags": {"XLA_TPU_FORCE_LP_LLO_SCHEDULER": True},
+        "vmem_limit_bytes": _splash_vmem_limit_bytes(),
+        "collective_id": 0 if uniform_fixed else 1,
         "disable_bounds_checks": eff_disable_bc,
         "skip_device_barrier": eff_skip_barrier,
     }
-    if isinstance(interpret, pltpu.InterpretParams):
-        compiler_params_kwargs["collective_id"] = 0
 
     pallas_kwargs: dict[str, Any] = {
         "out_shape": tuple(out_shapes),
