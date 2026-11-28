@@ -211,12 +211,8 @@ def ring_fixed_m_operands(
             k_mean_local = k32.mean(axis=seq_axis, keepdims=True)
             k_sq = (k32 * k32).sum(axis=-1)
         k_mean_global = lax.pmean(k_mean_local, axis_name=ring_axis)
-        kn_max = jnp.sqrt(
-            lax.pmax(k_sq.max(axis=(0, seq_axis)), axis_name=ring_axis)
-        )
-        kn_mean_norm = jnp.sqrt((k_mean_global**2).sum(axis=-1)).max(
-            axis=(0, seq_axis)
-        )
+        kn_max = jnp.sqrt(lax.pmax(k_sq.max(axis=(0, seq_axis)), axis_name=ring_axis))
+        kn_mean_norm = jnp.sqrt((k_mean_global**2).sum(axis=-1)).max(axis=(0, seq_axis))
         rep = qn_max.shape[0] // kn_max.shape[0]
         if rep > 1:
             kn_max = jnp.repeat(kn_max, rep)
@@ -250,9 +246,7 @@ def ring_fixed_m_operands(
             k32 - k_mean_global, seq_axis=seq_axis
         )
         kn_cent_max = lax.pmax(kn_cent_max_local, axis_name=ring_axis)
-        kn_mean_norm = jnp.sqrt((k_mean_global**2).sum(axis=-1)).max(
-            axis=(0, seq_axis)
-        )
+        kn_mean_norm = jnp.sqrt((k_mean_global**2).sum(axis=-1)).max(axis=(0, seq_axis))
 
         # Each rank only evaluates its own local Q shard against all K shards.
         qn_max = max_row_norm_per_head(q_eff, seq_axis=seq_axis)
@@ -389,7 +383,7 @@ def ring_fixed_m_operands_from_stats(
         kn_mean_norm = jnp.sqrt((k_mean_global**2).sum(axis=-1)).max(axis=0)
         kn_max = jnp.sqrt(jnp.maximum(k_sq_max_local, peer_k_sq))
         v_ok = jnp.maximum(v_abs_max_local, peer_v_abs) <= v_max_bound
-        m_bound = qn_max * (kn_max + kn_mean_norm)
+        m_bound = qn_max * kn_max
         gate_bound = qn_max * (kn_max + kn_mean_norm)
         head_ok = (gate_bound <= gate) & v_ok
         mk_arr = jnp.stack([jnp.ceil(m_bound), head_ok.astype(jnp.float32)])

@@ -23,8 +23,8 @@ inside ONE ``pallas.jax_op`` boundary while **preserving XLA's native
 (unlike custom Pallas GEMMs in Track D's ``to_out_res2``/``xattn_chain``).
 
 Eliminates:
-- Standalone ``pallas::wan_layernorm`` ``tpu_custom_call`` layout fences on
-  ``norm2`` (unless explicitly requested via ``..._LN2_MODE=pallas``),
+- Standalone ``pallas::wan_layernorm`` ``tpu_custom_call`` layout fences when
+  ``..._LN2_MODE=jax`` (defaults to ``pallas`` for Wan2.2 720p),
 - Explicit ``optimization_barrier`` fences before ``to_q``,
 - Standalone PyTorch / TorchTPU dispatch boundaries between ``norm2``,
   ``to_q``, ``norm_q``, ``fused_cross_attn_q_norm``, ``to_out2``, and ``res2``.
@@ -73,7 +73,7 @@ def wan_mk_cross_attn_enabled() -> bool:
 
 
 def _resolve_ln2_mode() -> str:
-    mode = os.environ.get(WAN_MK_CROSS_ATTN_LN2_MODE_ENV, "jax").strip().lower()
+    mode = os.environ.get(WAN_MK_CROSS_ATTN_LN2_MODE_ENV, "pallas").strip().lower()
     if mode not in _VALID_LN2_MODES:
         raise ValueError(
             f"Unsupported {WAN_MK_CROSS_ATTN_LN2_MODE_ENV}={mode!r}; "
@@ -620,7 +620,7 @@ def maybe_run_wan_cross_attn_subblock(
         return None
 
     ln2_mode = _resolve_ln2_mode()
-    if ln2_mode == "pallas" and dim % 128 != 0:
+    if ln2_mode == "pallas" and (dim % 128 != 0 or jax.default_backend() != "tpu"):
         ln2_mode = "jax"
 
     softmax_scale = float(
