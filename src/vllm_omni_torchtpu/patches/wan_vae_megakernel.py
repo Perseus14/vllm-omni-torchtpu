@@ -402,6 +402,122 @@ def _canonical_weight_keys() -> tuple[str, ...]:
 
 _WEIGHT_KEYS = _canonical_weight_keys()
 
+# PyTorch's operator dispatcher caps schema argument count at 64. Stack only
+# identical-shape 1D gamma/bias vectors and tiny (2, 192, 96) border taps
+# (~350 KiB total) so every Conv/Linear/Pallas weight stays an unstacked
+# top-level parameter while keeping total jax_op inputs at 54 (<= 64).
+_SMALL_WEIGHT_STACK_GROUPS: tuple[tuple[str, ...], ...] = (
+    (
+        "m0.g1",
+        "m0.g2",
+        "m1.g1",
+        "m1.g2",
+        "ma.g",
+        "u0.r0.g1",
+        "u0.r0.g2",
+        "u0.r1.g1",
+        "u0.r1.g2",
+        "u0.r2.g1",
+        "u0.r2.g2",
+        "u1.r0.g2",
+        "u1.r1.g1",
+        "u1.r1.g2",
+        "u1.r2.g1",
+        "u1.r2.g2",
+    ),
+    (
+        "cin.b",
+        "m0.b1",
+        "m0.b2",
+        "m1.b1",
+        "m1.b2",
+        "ma.bproj",
+        "u0.r0.b1",
+        "u0.r0.b2",
+        "u0.r1.b1",
+        "u0.r1.b2",
+        "u0.r2.b1",
+        "u0.r2.b2",
+        "u1.r0.scb",
+        "u1.r0.b1",
+        "u1.r0.b2",
+        "u1.r1.b1",
+        "u1.r1.b2",
+        "u1.r2.b1",
+        "u1.r2.b2",
+    ),
+    (
+        "u1.r0.g1",
+        "u2.r0.g1",
+        "u2.r0.g2",
+        "u2.r1.g1",
+        "u2.r1.g2",
+        "u2.r2.g1",
+        "u2.r2.g2",
+    ),
+    (
+        "u0.rb",
+        "u1.rb",
+        "u2.r0.b1",
+        "u2.r0.b2",
+        "u2.r1.b1",
+        "u2.r1.b2",
+        "u2.r2.b1",
+        "u2.r2.b2",
+    ),
+    (
+        "u3.r0.g1",
+        "u3.r0.g2",
+        "u3.r1.g1",
+        "u3.r1.g2",
+        "u3.r2.g1",
+        "u3.r2.g2",
+        "no.g",
+    ),
+    (
+        "u2.rb",
+        "u3.r0.b1",
+        "u3.r0.b2",
+        "u3.r1.b1",
+        "u3.r1.b2",
+        "u3.r2.b1",
+        "u3.r2.b2",
+    ),
+    ("u0.tb", "u1.tb"),
+    ("u2.w00l", "u2.w01r", "u2.w10l", "u2.w11r"),
+)
+
+
+def _canonical_weight_groups() -> tuple[tuple[str, ...], ...]:
+    grouped = {k for grp in _SMALL_WEIGHT_STACK_GROUPS for k in grp}
+    singletons = tuple((k,) for k in _WEIGHT_KEYS if k not in grouped)
+    return singletons + _SMALL_WEIGHT_STACK_GROUPS
+
+
+_WEIGHT_GROUPS = _canonical_weight_groups()
+
+
+def _pack_weight_groups(
+    tmap: dict[str, torch.Tensor],
+) -> tuple[torch.Tensor, ...]:
+    return tuple(
+        tmap[grp[0]]
+        if len(grp) == 1
+        else torch.stack([tmap[k] for k in grp], dim=0).contiguous()
+        for grp in _WEIGHT_GROUPS
+    )
+
+
+def _unpack_weight_groups(weight_args: tuple[Any, ...]) -> dict[str, Any]:
+    wd: dict[str, Any] = {}
+    for grp, arr in zip(_WEIGHT_GROUPS, weight_args, strict=True):
+        if len(grp) == 1:
+            wd[grp[0]] = arr
+        else:
+            for idx, key in enumerate(grp):
+                wd[key] = arr[idx]
+    return wd
+
 
 def _pack_vae_weights(vae: Any) -> tuple[torch.Tensor, ...] | None:
     """Extract and pack canonical Wan2.2 decoder weights (never mutates ``vae``)."""
@@ -606,7 +722,7 @@ def _pack_vae_weights(vae: Any) -> tuple[torch.Tensor, ...] | None:
     tmap["co.nk24"] = torch.from_numpy(w24).to(device=dev, dtype=torch.bfloat16)
     tmap["co.b"] = co[1].contiguous()
 
-    return tuple(tmap[k] for k in _WEIGHT_KEYS)
+    return _pack_weight_groups(tmap)
 
 
 def _get_or_pack_weights(vae: Any) -> tuple[torch.Tensor, ...] | None:
@@ -1906,7 +2022,7 @@ def _make_whole_decode_shard_fn(t_lat: int, vmem_limit_bytes: int) -> Any:
         return x + ol[None]
 
     def _shard_body(z_sh_loc: Any, *weight_args: Any) -> Any:
-        wd = dict(zip(_WEIGHT_KEYS, weight_args, strict=True))
+        wd = _unpack_weight_groups(weight_args)
         # Unpack lightweight f0/border views from packed w_nk (no duplicate HBM).
         sl_u1 = {}
         for ri in range(3):
@@ -2255,7 +2371,7 @@ def _build_whole_vae_jax_op(t_lat: int, vmem_limit_bytes: int) -> Any:
     spec_z = PartitionSpec("sp", None, None, None, None, None)
     spec_rep = PartitionSpec()
     spec_out = PartitionSpec("sp", None, None, None, None)
-    n_weights = len(_WEIGHT_KEYS)
+    n_weights = len(_WEIGHT_GROUPS)
     in_specs = (spec_z,) + (spec_rep,) * n_weights
     body = _make_whole_decode_shard_fn(t_lat, vmem_limit_bytes)
 

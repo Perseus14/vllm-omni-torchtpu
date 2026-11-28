@@ -248,6 +248,23 @@ def test_weight_keys_unique_and_complete() -> None:
     keys = wvm._WEIGHT_KEYS
     assert len(keys) == len(set(keys))
     assert len(keys) == 115
+    flat_grouped = [k for grp in wvm._WEIGHT_GROUPS for k in grp]
+    assert len(flat_grouped) == len(keys)
+    assert set(flat_grouped) == set(keys)
+    # PyTorch operator dispatcher enforces <= 64 schema arguments (z_loc + weights).
+    assert 1 + len(wvm._WEIGHT_GROUPS) <= 64
+    # Verify exact round-trip pack/unpack across all singleton and stacked groups.
+    tmap = {}
+    for i, grp in enumerate(wvm._WEIGHT_GROUPS):
+        shape = (4,) if len(grp) > 1 else (2, 3)
+        for j, k in enumerate(grp):
+            tmap[k] = torch.full(shape, float(i * 100 + j), dtype=torch.bfloat16)
+    packed = wvm._pack_weight_groups(tmap)
+    assert len(packed) == len(wvm._WEIGHT_GROUPS)
+    unpacked = wvm._unpack_weight_groups(packed)
+    assert set(unpacked.keys()) == set(keys)
+    for k in keys:
+        assert torch.equal(unpacked[k], tmap[k])
 
 
 def test_extract_resample_conv_handles_non_subscriptable() -> None:
