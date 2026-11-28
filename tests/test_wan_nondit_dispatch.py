@@ -112,7 +112,20 @@ def _install_fake_upstream(
         device: Any = None,
         dtype: torch.dtype | None = None,
     ) -> torch.Tensor:
-        out = torch.randn(shape, generator=generator, dtype=dtype or torch.float32)
+        if isinstance(generator, list) and len(generator) == 1:
+            generator = generator[0]
+        if isinstance(generator, list):
+            parts = [
+                torch.randn(
+                    (1,) + tuple(shape[1:]),
+                    generator=g,
+                    dtype=dtype or torch.float32,
+                )
+                for g in generator
+            ]
+            out = torch.cat(parts, dim=0)
+        else:
+            out = torch.randn(shape, generator=generator, dtype=dtype or torch.float32)
         if device is not None:
             out = out.to(device=device)
         return out
@@ -283,7 +296,7 @@ def test_umt5_mask_no_d2h_and_async_latents_bit_exact(
     refs = _install_fake_upstream(monkeypatch, mask_calls=mask_calls)
     pipe_cls = refs["pipe"].Wan22Pipeline
 
-    # Reference baseline (unpatched) with seed=42.
+    # Reference baseline (unpatched) with seed=42 (fresh list per call).
     ref_gen = torch.Generator("cpu").manual_seed(42)
     req_ref = SimpleNamespace(
         prompts=["A stylish woman"],
@@ -292,7 +305,7 @@ def test_umt5_mask_no_d2h_and_async_latents_bit_exact(
                 height=720, width=1280, num_frames=81, num_outputs_per_prompt=1
             )
         ],
-        collate_request_generators=lambda n, d: ref_gen,
+        collate_request_generators=lambda n, d: [ref_gen],
         collate_request_tensors=lambda k, d: None,
     )
     ref_pipe = pipe_cls(text_delay_s=0.0, all_ones=False)
@@ -323,7 +336,7 @@ def test_umt5_mask_no_d2h_and_async_latents_bit_exact(
                 height=720, width=1280, num_frames=81, num_outputs_per_prompt=1
             )
         ],
-        collate_request_generators=lambda n, d: cand_gen,
+        collate_request_generators=lambda n, d: [cand_gen],
         collate_request_tensors=lambda k, d: None,
     )
     cand_pipe = pipe_cls(text_delay_s=0.02, all_ones=False)
