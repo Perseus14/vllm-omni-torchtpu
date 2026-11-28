@@ -82,9 +82,10 @@ class FfnNOuterV2Config:
     # Optional: fuse LN3+AdaLN3 into M-outer W_up (single x read, zero xn HBM).
     fuse_norm: bool = False
     sub_n_up: int = 256  # inner dot N tile for fused M-outer W_up (256 or 512)
-    norm_rows: int = 8  # rows per VREG group in fused LN3 (8 = 40 VREGs, 0 spill)
+    norm_rows: int = 16  # rows per VREG group in peeled fused LN3 (16 beats 8/32)
     snake_up: bool = True  # reverse ci on odd mi to reuse edge weight chunk
     f32_bias_up: bool = False  # add b_up directly in FP32 (skips bf16 round-trip)
+    one_pass_norm: bool = False  # opt-in FP32 E[x^2]-E[x]^2 variance (-27 us)
     # Optional: use XLA (K, N) for W_up+GELU and Pallas N-outer for W_dn+gate+res
     hybrid_xla_up: bool = False
 
@@ -169,12 +170,18 @@ def _mouter_norm_up_kernel(
     eps: float,
     gelu_impl: str,
     f32_bias: bool,
+    one_pass_norm: bool = False,
 ) -> None:
-    """M-outer fused ``LN3 + AdaLN3 -> W_up -> exact FP32 GELU`` (1x x read)."""
+    """M-outer fused ``LN3 + AdaLN3 -> W_up -> exact FP32 GELU`` (1x x read).
+
+    Peels ``ci == 0`` (norm + dot) from ``ci > 0`` (branch-free steady dot) so
+    Mosaic overlaps LN3+AdaLN3 with the first chunk's dot instead of inserting
+    a control-flow merge across every ``ci`` step.
+    """
     ci = pl.program_id(1)
     inv_d = 1.0 / dim
+    n_k = dim // bk
 
-    @pl.when(ci == 0)
     def _do_norm() -> None:
         one_plus_sc = F32(1.0) + sc_ref[0:1, :]
         sh_f = sh_ref[0:1, :]
@@ -182,36 +189,51 @@ def _mouter_norm_up_kernel(
             sl = slice(r0, r0 + norm_rows)
             xf = x_ref[sl, :].astype(F32)
             mean = jnp.sum(xf, axis=1, keepdims=True) * F32(inv_d)
-            diff = xf - mean
-            var = jnp.sum(diff * diff, axis=1, keepdims=True) * F32(inv_d)
-            rstd = lax.rsqrt(var + F32(eps))
-            xn_vmem[sl, :] = (diff * rstd * one_plus_sc + sh_f).astype(BF16)
+            if one_pass_norm:
+                ex2 = jnp.sum(xf * xf, axis=1, keepdims=True) * F32(inv_d)
+                var = jnp.maximum(ex2 - mean * mean, F32(0.0))
+                rstd = lax.rsqrt(var + F32(eps))
+                xn_vmem[sl, :] = ((xf - mean) * rstd * one_plus_sc + sh_f).astype(BF16)
+            else:
+                diff = xf - mean
+                var = jnp.sum(diff * diff, axis=1, keepdims=True) * F32(inv_d)
+                rstd = lax.rsqrt(var + F32(eps))
+                xn_vmem[sl, :] = (diff * rstd * one_plus_sc + sh_f).astype(BF16)
 
-    n_k = dim // bk
-    for sn in range(0, bn, sub_n):
-        b_row = b_ref[0:1, sn : sn + sub_n]
-        if not f32_bias:
-            b_row = b_row.astype(BF16)
-        acc = lax.dot(
-            xn_vmem[:, 0:bk],
-            w_ref[0:bk, sn : sn + sub_n],
-            preferred_element_type=F32,
-        )
-        for ki in range(1, n_k):
-            k_sl = slice(ki * bk, (ki + 1) * bk)
-            acc = acc + lax.dot(
-                xn_vmem[:, k_sl],
-                w_ref[k_sl, sn : sn + sub_n],
+    def _dot_body() -> None:
+        for sn in range(0, bn, sub_n):
+            b_row = b_ref[0:1, sn : sn + sub_n]
+            if not f32_bias:
+                b_row = b_row.astype(BF16)
+            acc = lax.dot(
+                xn_vmem[:, 0:bk],
+                w_ref[0:bk, sn : sn + sub_n],
                 preferred_element_type=F32,
             )
-        for r0 in range(0, bm, ep_rows):
-            sl = slice(r0, r0 + ep_rows)
-            h = (
-                acc[sl, :] + b_row
-                if f32_bias
-                else (acc[sl, :].astype(BF16) + b_row).astype(F32)
-            )
-            g_ref[sl, sn : sn + sub_n] = exact_gelu_f32(h, gelu_impl).astype(BF16)
+            for ki in range(1, n_k):
+                k_sl = slice(ki * bk, (ki + 1) * bk)
+                acc = acc + lax.dot(
+                    xn_vmem[:, k_sl],
+                    w_ref[k_sl, sn : sn + sub_n],
+                    preferred_element_type=F32,
+                )
+            for r0 in range(0, bm, ep_rows):
+                sl = slice(r0, r0 + ep_rows)
+                h = (
+                    acc[sl, :] + b_row
+                    if f32_bias
+                    else (acc[sl, :].astype(BF16) + b_row).astype(F32)
+                )
+                g_ref[sl, sn : sn + sub_n] = exact_gelu_f32(h, gelu_impl).astype(BF16)
+
+    @pl.when(ci > 0)
+    def _steady() -> None:
+        _dot_body()
+
+    @pl.when(ci == 0)
+    def _first() -> None:
+        _do_norm()
+        _dot_body()
 
 
 def _emit_dn_epilogue(
@@ -566,6 +588,7 @@ def wan_ffn_up_v2(
                     eps=eps,
                     gelu_impl=cfg.gelu_impl,
                     f32_bias=cfg.f32_bias_up,
+                    one_pass_norm=cfg.one_pass_norm,
                 ),
                 out_shape=jax.ShapeDtypeStruct((seq_len, ffn_dim), x.dtype),
                 grid=(n_m, n_chunks),
@@ -852,7 +875,7 @@ def wan_ffn_nouter_v2_op(
     tag = "ck" if chunk_packed else "kn"
     fn_tag = (
         f"_fn1_su{cfg.sub_n_up}_nr{cfg.norm_rows}"
-        f"_sn{int(cfg.snake_up)}_fb{int(cfg.f32_bias_up)}"
+        f"_sn{int(cfg.snake_up)}_fb{int(cfg.f32_bias_up)}_1p{int(cfg.one_pass_norm)}"
         if cfg.fuse_norm
         else ""
     )

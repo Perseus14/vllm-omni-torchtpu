@@ -674,18 +674,22 @@ def test_nouter_cfg_smart_defaults(monkeypatch: pytest.MonkeyPatch):
     assert cfg_mo.fuse_norm is True
     assert cfg_mo.hybrid_xla_up is False
     assert cfg_mo.sub_n_up == 512
-    assert cfg_mo.norm_rows == 8
+    assert cfg_mo.norm_rows == 16
     assert cfg_mo.ep_rows_up == 64
     assert cfg_mo.gelu_impl == "logistic"
     assert cfg_mo.f32_bias_up is True
     assert cfg_mo.snake_up is True
+    assert cfg_mo.one_pass_norm is False
     assert cfg_mo.prefetch_w_dn is True
     assert cfg_mo.lp_scheduler is False
 
 
+@pytest.mark.parametrize("one_pass_norm", [False, True])
 @pytest.mark.parametrize("snake_up", [False, True])
 @pytest.mark.parametrize("f32_bias_up", [False, True])
-def test_wan_ffn_up_v2_mouter_fused_norm_exact(snake_up: bool, f32_bias_up: bool):
+def test_wan_ffn_up_v2_mouter_fused_norm_exact(
+    one_pass_norm: bool, snake_up: bool, f32_bias_up: bool
+):
     from jax.experimental.pallas import tpu as pltpu
 
     rng = np.random.default_rng(77 + int(snake_up) + 2 * int(f32_bias_up))
@@ -701,9 +705,10 @@ def test_wan_ffn_up_v2_mouter_fused_norm_exact(snake_up: bool, f32_bias_up: bool
         gelu_impl="logistic",
         fuse_norm=True,
         sub_n_up=256,
-        norm_rows=8,
+        norm_rows=16,
         snake_up=snake_up,
         f32_bias_up=f32_bias_up,
+        one_pass_norm=one_pass_norm,
         lp_scheduler=False,
         hybrid_xla_up=False,
     )
