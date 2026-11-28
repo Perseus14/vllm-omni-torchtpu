@@ -108,6 +108,7 @@ def _metrics(got: np.ndarray, ref: np.ndarray) -> tuple[float, float, float]:
     return mae, max_abs, cos
 
 
+@pytest.mark.parametrize("use_v4", [False, True])
 @pytest.mark.parametrize(
     ("seq_local", "valid_len", "block_rows"),
     [
@@ -116,7 +117,7 @@ def _metrics(got: np.ndarray, ref: np.ndarray) -> tuple[float, float, float]:
     ],
 )
 def test_qkv_rope_d2d_cpu_interpret_parity(
-    seq_local: int, valid_len: int, block_rows: int
+    seq_local: int, valid_len: int, block_rows: int, use_v4: bool
 ) -> None:
     batch, heads, head_dim = 1, 4, 128
     dim = heads * head_dim
@@ -171,6 +172,7 @@ def test_qkv_rope_d2d_cpu_interpret_parity(
         m_sub=256,
         k_chunk=256,
         n_sub=256,
+        use_v4=use_v4,
         interpret=True,
     )
 
@@ -287,7 +289,8 @@ def test_ring_ulysses_already_exchanged_boundary_parity(monkeypatch) -> None:
     np.testing.assert_allclose(diff, 0.0, atol=0.0, rtol=0.0)
 
 
-def test_qkv_rope_d2d_tpu_stablehlo_export() -> None:
+@pytest.mark.parametrize("use_v4", [False, True])
+def test_qkv_rope_d2d_tpu_stablehlo_export(use_v4: bool) -> None:
     """Export production 18944x5120 shape for TPU; verify zero partition_id and zero all_to_all."""
     devs = jax.devices()
     if len(devs) < 8:
@@ -307,10 +310,11 @@ def test_qkv_rope_d2d_tpu_stablehlo_export() -> None:
             s,
             vl,
             uly_size=2,
-            block_rows=512,
+            block_rows=512 if not use_v4 else 256,
             m_sub=256,
             k_chunk=1024,
             n_sub=512,
+            use_v4=use_v4,
         ),
         mesh=mesh,
         in_specs=(PartitionSpec(),) * 10,

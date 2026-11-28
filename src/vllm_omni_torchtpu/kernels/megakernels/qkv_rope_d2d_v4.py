@@ -46,8 +46,9 @@ def _choose_bk(dim: int, override: int | None = None) -> int:
 def _choose_h_grp(h_part: int, rows: int, override: int | None = None) -> int:
     if override is not None and override > 0 and h_part % override == 0:
         return override
-    min_grp = max(1, (256 + rows - 1) // rows)
-    for cand in (1, 2, 4, 8):
+    # Aim for 512 rows per RoPE dot (EP_ROWS=256, H_GRP=2) to halve ps_reg pushes.
+    min_grp = min(h_part, max(1, (512 + rows - 1) // rows))
+    for cand in (2, 4, 8, 1):
         if cand >= min_grp and h_part % cand == 0:
             return cand
     for cand in range(min_grp, h_part + 1):
@@ -119,12 +120,7 @@ def _run_qkv_rope_d2d_pallas_v4(
     n_k = d_model // bk_step
     sub_n = 256 if n_part % 256 == 0 else 128
     ep_env = int(os.environ.get("VLLM_OMNI_TPU_MK_QKV_EP_ROWS", "0") or "0")
-    if ep_env > 0 and sub_m % ep_env == 0:
-        ep_rows = ep_env
-    elif h_part % 2 == 0 and sub_m % 128 == 0:
-        ep_rows = min(128, sub_m)
-    else:
-        ep_rows = sub_m
+    ep_rows = ep_env if (ep_env > 0 and sub_m % ep_env == 0) else sub_m
     h_grp_env = int(os.environ.get("VLLM_OMNI_TPU_MK_QKV_H_GRP", "0") or "0")
     h_grp = _choose_h_grp(h_part, ep_rows, h_grp_env or None)
     prefetch_w = (
@@ -1106,7 +1102,7 @@ def _run_qkv_rope_d2d_pallas_v4(
         (batch, 2, h_part_pad, n_stats_cols), jnp.float32
     )
     eff_vmem_bytes = (
-        max(vmem_limit_bytes, 58 * 1024 * 1024) if prefetch_w else vmem_limit_bytes
+        max(vmem_limit_bytes, 62 * 1024 * 1024) if prefetch_w else vmem_limit_bytes
     )
     compiler_params = pltpu.CompilerParams(
         collective_id=collective_id if uly_size > 1 else None,
