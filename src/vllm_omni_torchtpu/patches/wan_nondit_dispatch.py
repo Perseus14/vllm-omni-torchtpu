@@ -56,6 +56,7 @@ WAN_VAE_DISPATCH_OPT_ENV = "VLLM_OMNI_TPU_WAN_VAE_DISPATCH_OPT"
 WAN_E2_GAPS_OPT_ENV = "VLLM_OMNI_TPU_WAN_E2_GAPS_OPT"
 WAN_UMT5_BIAS_OPT_ENV = "VLLM_OMNI_TPU_WAN_UMT5_BIAS_OPT"
 WAN_UMT5_PRETOK_OPT_ENV = "VLLM_OMNI_TPU_WAN_UMT5_PRETOK_OPT"
+WAN_UMT5_CFG_BRANCH_OPT_ENV = "VLLM_OMNI_TPU_WAN_UMT5_CFG_BRANCH_OPT"
 WAN_FLAT_LATENTS_H2D_ENV = "VLLM_OMNI_TPU_WAN_FLAT_LATENTS_H2D"
 
 _PATCHED_ATTR = "_tpu_wan_nondit_patched"
@@ -64,8 +65,10 @@ _VAE_HOOK_ATTR = "_tpu_wan_vae_mid_flush_hooked"
 _VAE_DTYPE_PROBE_ATTR = "_tpu_dtype_probe_param"
 _UMT5_BIAS_CACHE_ATTR = "_tpu_cached_rel_pos_bias"
 _UMT5_PRETOK_ATTR = "_tpu_pretok_encode"
+_UMT5_CFG_FWD_ATTR = "_tpu_umt5_cfg_branch_fwd"
 _ASYNC_LATENTS_CTX = threading.local()
 _MASK_META_CTX = threading.local()
+_CFG_BRANCH_CTX = threading.local()
 
 _RANDN_LOCK = threading.Lock()
 _RANDN_EXECUTOR: ThreadPoolExecutor | None = None
@@ -755,6 +758,102 @@ def _patch_umt5_bias_opt() -> bool:
     return True
 
 
+def _tokenize_t5_inputs(
+    tokenizer: Any,
+    texts: list[str],
+    max_sequence_length: int,
+) -> tuple[torch.Tensor, torch.Tensor, list[int], bool]:
+    encoded = tokenizer(
+        texts,
+        padding="max_length",
+        max_length=max_sequence_length,
+        truncation=True,
+        add_special_tokens=True,
+        return_attention_mask=True,
+        return_tensors="pt",
+    )
+    input_ids, attn_mask = encoded.input_ids, encoded.attention_mask
+    seq_lens = attn_mask.gt(0).sum(dim=1).tolist()
+    all_ones = bool((attn_mask != 0).all().item())
+    return input_ids, attn_mask, seq_lens, all_ones
+
+
+def _run_text_encoder_with_mask(
+    text_encoder: Any,
+    input_ids_dev: torch.Tensor,
+    attn_mask_dev: torch.Tensor,
+    all_ones: bool,
+) -> torch.Tensor:
+    prev_active = getattr(_MASK_META_CTX, "active_mask", None)
+    setattr(attn_mask_dev, _MASK_TAG_ATTR, all_ones)
+    _MASK_META_CTX.active_mask = (tuple(attn_mask_dev.shape), all_ones)
+    try:
+        return text_encoder(input_ids_dev, attn_mask_dev).last_hidden_state
+    finally:
+        _MASK_META_CTX.active_mask = prev_active
+
+
+def _can_split_cfg_text_encode(pipeline: Any, req: Any) -> bool:
+    if getattr(pipeline, "encode_only", False) or getattr(pipeline, "is_dmd", False):
+        return False
+    stage_role = getattr(getattr(pipeline, "stage_role", None), "name", None)
+    if stage_role in ("ENCODE", "DENOISE", "DENOISE_DECODE"):
+        return False
+    sampling_params_list = getattr(req, "sampling_params_list", None)
+    prompts = getattr(req, "prompts", None)
+    if not sampling_params_list or not prompts:
+        return False
+    try:
+        from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import (
+            DiffusionRequestBatch,
+            resolve_wan_guidance_scales,
+        )
+
+        guidance_low, guidance_high = resolve_wan_guidance_scales(
+            sampling_params_list[0],
+            default_guidance_scale=4.0,
+        )
+        if guidance_low <= 1.0 or guidance_high <= 1.0:
+            return False
+        prompt_fields = DiffusionRequestBatch.collate_prompt_field_map(
+            prompts,
+            {"prompt_embeds": None, "negative_prompt_embeds": None},
+        )
+        return (
+            prompt_fields.get("prompt_embeds") is None
+            and prompt_fields.get("negative_prompt_embeds") is None
+        )
+    except Exception:
+        return False
+
+
+def _active_cfg_branch_only() -> str | None:
+    if not _flag_enabled(WAN_UMT5_CFG_BRANCH_OPT_ENV, default_env=WAN_E2_GAPS_OPT_ENV):
+        return None
+    if not getattr(_CFG_BRANCH_CTX, "allow_branch_only", False):
+        return None
+    try:
+        from vllm_omni.diffusion.distributed.parallel_state import (
+            get_classifier_free_guidance_rank,
+            get_classifier_free_guidance_world_size,
+            is_cfg_group_initialized,
+        )
+
+        if (
+            not is_cfg_group_initialized()
+            or get_classifier_free_guidance_world_size() != 2
+        ):
+            return None
+        cfg_rank = int(get_classifier_free_guidance_rank())
+    except Exception:
+        return None
+    if cfg_rank == 0:
+        return "pos"
+    if cfg_rank == 1:
+        return "neg"
+    return None
+
+
 def _finalize_t5_embeds(
     raw_embeds: torch.Tensor,
     seq_lens: list[int],
@@ -826,22 +925,22 @@ def _patch_umt5_pretok_opt() -> bool:
         prompt_clean = [self._prompt_clean(p) for p in prompt_list]
         batch_size = len(prompt_clean)
 
-        text_inputs = self.tokenizer(
-            prompt_clean,
-            padding="max_length",
-            max_length=max_sequence_length,
-            truncation=True,
-            add_special_tokens=True,
-            return_attention_mask=True,
-            return_tensors="pt",
-        )
-        ids_pos, mask_pos = text_inputs.input_ids, text_inputs.attention_mask
-        seq_lens_pos = mask_pos.gt(0).sum(dim=1).tolist()
+        branch_only = _active_cfg_branch_only() if do_classifier_free_guidance else None
+        need_pos = branch_only != "neg"
+        need_neg = do_classifier_free_guidance and branch_only != "pos"
 
-        ids_neg: torch.Tensor | None = None
-        mask_neg: torch.Tensor | None = None
+        ids_pos = mask_pos = None
+        seq_lens_pos: list[int] = []
+        pos_all_ones = False
+        if need_pos:
+            ids_pos, mask_pos, seq_lens_pos, pos_all_ones = _tokenize_t5_inputs(
+                self.tokenizer, prompt_clean, max_sequence_length
+            )
+
+        ids_neg = mask_neg = None
         seq_lens_neg: list[int] = []
-        if do_classifier_free_guidance:
+        neg_all_ones = False
+        if need_neg:
             neg_prompt = negative_prompt or ""
             neg_list = (
                 batch_size * [neg_prompt]
@@ -849,38 +948,42 @@ def _patch_umt5_pretok_opt() -> bool:
                 else list(neg_prompt)
             )
             neg_clean = [self._prompt_clean(p or "") for p in neg_list]
-            neg_inputs = self.tokenizer(
-                neg_clean,
-                padding="max_length",
-                max_length=max_sequence_length,
-                truncation=True,
-                add_special_tokens=True,
-                return_attention_mask=True,
-                return_tensors="pt",
+            ids_neg, mask_neg, seq_lens_neg, neg_all_ones = _tokenize_t5_inputs(
+                self.tokenizer, neg_clean, max_sequence_length
             )
-            ids_neg, mask_neg = neg_inputs.input_ids, neg_inputs.attention_mask
-            seq_lens_neg = mask_neg.gt(0).sum(dim=1).tolist()
 
-        ids_pos_dev = ids_pos.to(target_device)
-        mask_pos_dev = mask_pos.to(target_device)
+        ids_pos_dev = ids_pos.to(target_device) if ids_pos is not None else None
+        mask_pos_dev = mask_pos.to(target_device) if mask_pos is not None else None
         ids_neg_dev = ids_neg.to(target_device) if ids_neg is not None else None
         mask_neg_dev = mask_neg.to(target_device) if mask_neg is not None else None
 
-        pos_raw = self.text_encoder(ids_pos_dev, mask_pos_dev).last_hidden_state
+        pos_raw = (
+            _run_text_encoder_with_mask(
+                self.text_encoder, ids_pos_dev, mask_pos_dev, pos_all_ones
+            )
+            if ids_pos_dev is not None and mask_pos_dev is not None
+            else None
+        )
         neg_raw = (
-            self.text_encoder(ids_neg_dev, mask_neg_dev).last_hidden_state
+            _run_text_encoder_with_mask(
+                self.text_encoder, ids_neg_dev, mask_neg_dev, neg_all_ones
+            )
             if ids_neg_dev is not None and mask_neg_dev is not None
             else None
         )
 
-        prompt_embeds = _finalize_t5_embeds(
-            pos_raw,
-            seq_lens_pos,
-            max_sequence_length,
-            batch_size,
-            num_videos_per_prompt,
-            target_dtype,
-            target_device,
+        prompt_embeds = (
+            _finalize_t5_embeds(
+                pos_raw,
+                seq_lens_pos,
+                max_sequence_length,
+                batch_size,
+                num_videos_per_prompt,
+                target_dtype,
+                target_device,
+            )
+            if pos_raw is not None
+            else None
         )
         negative_prompt_embeds = (
             _finalize_t5_embeds(
@@ -895,10 +998,33 @@ def _patch_umt5_pretok_opt() -> bool:
             if neg_raw is not None
             else None
         )
+        if branch_only == "pos" and prompt_embeds is not None:
+            return prompt_embeds, prompt_embeds
+        if branch_only == "neg" and negative_prompt_embeds is not None:
+            return negative_prompt_embeds, negative_prompt_embeds
+        assert prompt_embeds is not None
         return prompt_embeds, negative_prompt_embeds
 
     setattr(_pretok_encode_prompt, _UMT5_PRETOK_ATTR, True)
     Wan22Pipeline.encode_prompt = _pretok_encode_prompt
+
+    if not getattr(Wan22Pipeline.forward, _UMT5_CFG_FWD_ATTR, False):
+        orig_forward = Wan22Pipeline.forward
+
+        @functools.wraps(orig_forward)
+        def _cfg_branch_umt5_forward(
+            self: Any, req: Any, *args: Any, **kwargs: Any
+        ) -> Any:
+            prev_allow = getattr(_CFG_BRANCH_CTX, "allow_branch_only", False)
+            _CFG_BRANCH_CTX.allow_branch_only = _can_split_cfg_text_encode(self, req)
+            try:
+                return orig_forward(self, req, *args, **kwargs)
+            finally:
+                _CFG_BRANCH_CTX.allow_branch_only = prev_allow
+
+        setattr(_cfg_branch_umt5_forward, _UMT5_CFG_FWD_ATTR, True)
+        Wan22Pipeline.forward = _cfg_branch_umt5_forward  # type: ignore[method-assign]
+
     return True
 
 

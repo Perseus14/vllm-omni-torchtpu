@@ -50,6 +50,7 @@ def test_e2_gap_flags_default_off_and_master_override(
         wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV,
         wan_nondit_dispatch.WAN_UMT5_BIAS_OPT_ENV,
         wan_nondit_dispatch.WAN_UMT5_PRETOK_OPT_ENV,
+        wan_nondit_dispatch.WAN_UMT5_CFG_BRANCH_OPT_ENV,
         wan_nondit_dispatch.WAN_FLAT_LATENTS_H2D_ENV,
         wan_hlo_glue.WAN_ROPE_CACHE_FIX_ENV,
         wan_hlo_glue.WAN_PREBLOCK_FLUSH_ENV,
@@ -69,6 +70,10 @@ def test_e2_gap_flags_default_off_and_master_override(
         default_env=wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV,
     )
     assert not wan_nondit_dispatch._flag_enabled(
+        wan_nondit_dispatch.WAN_UMT5_CFG_BRANCH_OPT_ENV,
+        default_env=wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV,
+    )
+    assert not wan_nondit_dispatch._flag_enabled(
         wan_nondit_dispatch.WAN_FLAT_LATENTS_H2D_ENV,
         default_env=wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV,
     )
@@ -81,6 +86,10 @@ def test_e2_gap_flags_default_off_and_master_override(
     assert wan_nondit_dispatch._umt5_bias_mode() == "cache"
     assert wan_nondit_dispatch._flag_enabled(
         wan_nondit_dispatch.WAN_UMT5_PRETOK_OPT_ENV,
+        default_env=wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV,
+    )
+    assert wan_nondit_dispatch._flag_enabled(
+        wan_nondit_dispatch.WAN_UMT5_CFG_BRANCH_OPT_ENV,
         default_env=wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV,
     )
     assert wan_nondit_dispatch._flag_enabled(
@@ -583,3 +592,196 @@ def test_direct_planar_video_ipc_tpu(monkeypatch: pytest.MonkeyPatch) -> None:
         assert pool._slots[0].is_free()
     finally:
         pool.close_all()
+
+
+def test_pretok_sets_mask_meta_and_skips_sdpa_d2h_fallback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pretok populates _MASK_META_CTX so SDPA skips padding_mask.all()."""
+    from transformers import masking_utils
+    from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import Wan22Pipeline
+
+    monkeypatch.setenv(wan_nondit_dispatch.WAN_UMT5_MASK_OPT_ENV, "1")
+    monkeypatch.setenv(wan_nondit_dispatch.WAN_UMT5_PRETOK_OPT_ENV, "1")
+    monkeypatch.delenv("VLLM_OMNI_TPU_WAN_BATCH_TEXT_ENCODE", raising=False)
+    assert wan_nondit_dispatch._patch_umt5_no_d2h_mask() is True
+    assert wan_nondit_dispatch._patch_umt5_pretok_opt() is True
+
+    # Ensure tensor.all() is never invoked by _ignore_bidirectional_mask_sdpa.
+    observed: list[tuple[object, object, bool]] = []
+    orig_tensor_all = torch.Tensor.all
+
+    def _forbid_mask_all(self_tensor: torch.Tensor, *args: object, **kwargs: object):
+        if self_tensor.shape == (1, 6):
+            raise AssertionError("_ignore_bidirectional_mask_sdpa ran D2H .all()")
+        return orig_tensor_all(self_tensor, *args, **kwargs)
+
+    class FakeTokenizer:
+        def __call__(self, texts: list[str], **_kwargs: object) -> SimpleNamespace:
+            ids = torch.ones((len(texts), 6), dtype=torch.long)
+            mask = torch.ones((len(texts), 6), dtype=torch.long)
+            if texts[0] == "short":
+                mask[0, 3:] = 0
+            return SimpleNamespace(input_ids=ids, attention_mask=mask)
+
+    class FakeTextEncoder:
+        dtype = torch.bfloat16
+
+        def forward(self, ids: torch.Tensor, mask: torch.Tensor) -> SimpleNamespace:
+            tag = getattr(mask, wan_nondit_dispatch._MASK_TAG_ATTR, None)
+            active = getattr(wan_nondit_dispatch._MASK_META_CTX, "active_mask", None)
+            with monkeypatch.context() as mp:
+                mp.setattr(torch.Tensor, "all", _forbid_mask_all)
+                ignored = masking_utils._ignore_bidirectional_mask_sdpa(mask, 6)
+            observed.append((tag, active, ignored))
+            return SimpleNamespace(
+                last_hidden_state=torch.ones((ids.shape[0], 6, 4), dtype=torch.bfloat16)
+            )
+
+        def __call__(self, ids: torch.Tensor, mask: torch.Tensor) -> SimpleNamespace:
+            return self.forward(ids, mask)
+
+    pipe = Wan22Pipeline.__new__(Wan22Pipeline)
+    pipe.tokenizer = FakeTokenizer()
+    pipe.text_encoder = FakeTextEncoder()
+    pipe._prompt_clean = lambda p: p
+    pipe.device = torch.device("cpu")  # type: ignore[assignment]
+
+    pipe.encode_prompt(
+        "short",
+        negative_prompt="all_ones",
+        do_classifier_free_guidance=True,
+        max_sequence_length=6,
+    )
+    assert observed == [
+        (False, ((1, 6), False), False),
+        (True, ((1, 6), True), True),
+    ]
+
+
+def test_umt5_cfg_branch_only_encoding_and_guards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """CFG=2 forward skips the unused branch per rank and preserves exact embeds."""
+    from vllm_omni.diffusion.distributed import parallel_state
+    from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import Wan22Pipeline
+
+    monkeypatch.setenv(wan_nondit_dispatch.WAN_E2_GAPS_OPT_ENV, "1")
+    monkeypatch.delenv("VLLM_OMNI_TPU_WAN_BATCH_TEXT_ENCODE", raising=False)
+    assert wan_nondit_dispatch._patch_umt5_pretok_opt() is True
+
+    calls: list[str] = []
+
+    class FakeTokenizer:
+        def __call__(self, texts: list[str], **_kwargs: object) -> SimpleNamespace:
+            calls.append(f"tok:{texts[0]}")
+            bs = len(texts)
+            val = 1 if texts[0] == "pos prompt" else 2
+            ids = torch.full((bs, 4), val, dtype=torch.long)
+            mask = torch.ones((bs, 4), dtype=torch.long)
+            return SimpleNamespace(input_ids=ids, attention_mask=mask)
+
+    class FakeTextEncoder:
+        dtype = torch.bfloat16
+
+        def forward(self, ids: torch.Tensor, _mask: torch.Tensor) -> SimpleNamespace:
+            calls.append(f"enc:{int(ids[0, 0].item())}")
+            out = ids.unsqueeze(-1).to(torch.bfloat16).expand(-1, -1, 4).clone()
+            return SimpleNamespace(last_hidden_state=out)
+
+        def __call__(self, ids: torch.Tensor, mask: torch.Tensor) -> SimpleNamespace:
+            return self.forward(ids, mask)
+
+    pipe = Wan22Pipeline.__new__(Wan22Pipeline)
+    pipe.tokenizer = FakeTokenizer()
+    pipe.text_encoder = FakeTextEncoder()
+    pipe._prompt_clean = lambda p: p
+    pipe.device = torch.device("cpu")  # type: ignore[assignment]
+    pipe.encode_only = False
+    pipe.is_dmd = False
+
+    def _make_req(g1: float = 4.0, g2: float = 3.0) -> SimpleNamespace:
+        return SimpleNamespace(
+            prompts=[{"prompt": "pos prompt", "negative_prompt": "neg prompt"}],
+            sampling_params_list=[
+                SimpleNamespace(
+                    guidance_scale=g1,
+                    guidance_scale_2=g2,
+                    guidance_scale_provided=True,
+                    guidance_scale_2_provided=True,
+                )
+            ],
+        )
+
+    assert wan_nondit_dispatch._can_split_cfg_text_encode(pipe, _make_req(4.0, 3.0))
+    assert not wan_nondit_dispatch._can_split_cfg_text_encode(pipe, _make_req(4.0, 1.0))
+
+    pipe.encode_only = True
+    assert not wan_nondit_dispatch._can_split_cfg_text_encode(pipe, _make_req(4.0, 3.0))
+    pipe.encode_only = False
+
+    monkeypatch.setattr(parallel_state, "is_cfg_group_initialized", lambda: True)
+    monkeypatch.setattr(
+        parallel_state, "get_classifier_free_guidance_world_size", lambda: 2
+    )
+
+    # Full 2-pass reference outside forward context.
+    calls.clear()
+    ref_pos, ref_neg = pipe.encode_prompt(
+        "pos prompt",
+        negative_prompt="neg prompt",
+        do_classifier_free_guidance=True,
+        max_sequence_length=4,
+    )
+    assert calls == ["tok:pos prompt", "tok:neg prompt", "enc:1", "enc:2"]
+    assert ref_neg is not None
+
+    # Inside forward context: cfg_rank=0 runs pos only, cfg_rank=1 runs neg only.
+    req = _make_req(4.0, 3.0)
+    wan_nondit_dispatch._CFG_BRANCH_CTX.allow_branch_only = (
+        wan_nondit_dispatch._can_split_cfg_text_encode(pipe, req)
+    )
+    try:
+        calls.clear()
+        monkeypatch.setattr(
+            parallel_state, "get_classifier_free_guidance_rank", lambda: 0
+        )
+        pos0, neg0 = pipe.encode_prompt(
+            "pos prompt",
+            negative_prompt="neg prompt",
+            do_classifier_free_guidance=True,
+            max_sequence_length=4,
+        )
+        assert calls == ["tok:pos prompt", "enc:1"]
+        assert torch.equal(pos0.view(torch.int16), ref_pos.view(torch.int16))
+        assert neg0 is pos0
+
+        calls.clear()
+        monkeypatch.setattr(
+            parallel_state, "get_classifier_free_guidance_rank", lambda: 1
+        )
+        pos1, neg1 = pipe.encode_prompt(
+            "pos prompt",
+            negative_prompt="neg prompt",
+            do_classifier_free_guidance=True,
+            max_sequence_length=4,
+        )
+        assert calls == ["tok:neg prompt", "enc:2"]
+        assert torch.equal(neg1.view(torch.int16), ref_neg.view(torch.int16))
+        assert pos1 is not None and pos1.shape == ref_pos.shape
+
+        # Opt-out flag restores 2-pass encoding.
+        calls.clear()
+        monkeypatch.setenv(wan_nondit_dispatch.WAN_UMT5_CFG_BRANCH_OPT_ENV, "0")
+        pos2, neg2 = pipe.encode_prompt(
+            "pos prompt",
+            negative_prompt="neg prompt",
+            do_classifier_free_guidance=True,
+            max_sequence_length=4,
+        )
+        assert calls == ["tok:pos prompt", "tok:neg prompt", "enc:1", "enc:2"]
+        assert neg2 is not None
+        assert torch.equal(pos2.view(torch.int16), ref_pos.view(torch.int16))
+        assert torch.equal(neg2.view(torch.int16), ref_neg.view(torch.int16))
+    finally:
+        wan_nondit_dispatch._CFG_BRANCH_CTX.allow_branch_only = False
