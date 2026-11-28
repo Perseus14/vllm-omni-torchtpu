@@ -60,7 +60,13 @@ FIXED_M_RECENTER = 88.0
 FIXED_M_SAFE_BOUND = 200.0
 
 RING_LSE_INIT = -1e30
-LSE_EPS = 1e-20
+# Floor of the fixed-m / LSE normalizer ``o / max(l, LSE_EPS)``. The fixed-m gate
+# (FIXED_M_SAFE_BOUND) only guarantees ``l >= 2^-112``, so with the 1e-20
+# (2^-66.4) default, rows whose ``l`` lands in between are divided by the floor
+# instead of by ``l`` and come out too small. ``VLLM_OMNI_TPU_ATTN_LSE_EPS=1e-37``
+# (2^-122.9, below the gate's guarantee) makes the normalization exact for every
+# gate-passing row. The default stays 1e-20 so existing outputs are unchanged.
+LSE_EPS = float(os.environ.get("VLLM_OMNI_TPU_ATTN_LSE_EPS", "1e-20"))
 
 ATTN_UNIFORM_FIXED_M_ENV = "VLLM_OMNI_TPU_ATTN_UNIFORM_FIXED_M"
 ATTN_DISABLE_BOUNDS_CHECKS_ENV = "VLLM_OMNI_TPU_ATTN_DISABLE_BOUNDS_CHECKS"
