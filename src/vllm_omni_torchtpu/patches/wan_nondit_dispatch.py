@@ -53,26 +53,63 @@ WAN_NONDIT_OPT_ENV = "VLLM_OMNI_TPU_WAN_NONDIT_OPT"
 WAN_UMT5_MASK_OPT_ENV = "VLLM_OMNI_TPU_WAN_UMT5_MASK_OPT"
 WAN_ASYNC_PREPARE_LATENTS_ENV = "VLLM_OMNI_TPU_WAN_ASYNC_PREPARE_LATENTS"
 WAN_VAE_DISPATCH_OPT_ENV = "VLLM_OMNI_TPU_WAN_VAE_DISPATCH_OPT"
+WAN_E2_GAPS_OPT_ENV = "VLLM_OMNI_TPU_WAN_E2_GAPS_OPT"
+WAN_UMT5_BIAS_OPT_ENV = "VLLM_OMNI_TPU_WAN_UMT5_BIAS_OPT"
+WAN_UMT5_PRETOK_OPT_ENV = "VLLM_OMNI_TPU_WAN_UMT5_PRETOK_OPT"
+WAN_UMT5_CFG_BRANCH_OPT_ENV = "VLLM_OMNI_TPU_WAN_UMT5_CFG_BRANCH_OPT"
+WAN_FLAT_LATENTS_H2D_ENV = "VLLM_OMNI_TPU_WAN_FLAT_LATENTS_H2D"
 
 _PATCHED_ATTR = "_tpu_wan_nondit_patched"
 _MASK_TAG_ATTR = "_tpu_mask_all_ones"
 _VAE_HOOK_ATTR = "_tpu_wan_vae_mid_flush_hooked"
 _VAE_DTYPE_PROBE_ATTR = "_tpu_dtype_probe_param"
+_UMT5_BIAS_CACHE_ATTR = "_tpu_cached_rel_pos_bias"
+_UMT5_PRETOK_ATTR = "_tpu_pretok_encode"
+_UMT5_CFG_FWD_ATTR = "_tpu_umt5_cfg_branch_fwd"
 _ASYNC_LATENTS_CTX = threading.local()
 _MASK_META_CTX = threading.local()
+_CFG_BRANCH_CTX = threading.local()
 
 _RANDN_LOCK = threading.Lock()
 _RANDN_EXECUTOR: ThreadPoolExecutor | None = None
+_UMT5_ONEHOT_LOCK = threading.Lock()
+_UMT5_ONEHOT_CACHE: dict[tuple[Any, ...], torch.Tensor] = {}
+_UMT5_ONEHOT_MAX_ENTRIES = 8
 
 
 def _flag_enabled(name: str, *, default_env: str = WAN_NONDIT_OPT_ENV) -> bool:
     raw = os.environ.get(name)
     if raw is not None and raw.strip() != "":
         return raw.strip().lower() not in ("0", "false", "no", "off")
-    master = os.environ.get(default_env)
-    if master is not None and master.strip() != "":
-        return master.strip().lower() not in ("0", "false", "no", "off")
+    if default_env:
+        master = os.environ.get(default_env)
+        if master is not None and master.strip() != "":
+            return master.strip().lower() not in ("0", "false", "no", "off")
     return False
+
+
+def _umt5_bias_mode() -> str:
+    raw = os.environ.get(WAN_UMT5_BIAS_OPT_ENV)
+    if raw is None or raw.strip() == "":
+        return "cache" if _flag_enabled(WAN_E2_GAPS_OPT_ENV, default_env="") else ""
+    val = raw.strip().lower()
+    if val in ("0", "false", "no", "off"):
+        return ""
+    if val == "onehot":
+        return "onehot"
+    if val in ("1", "true", "yes", "on", "cache"):
+        return "cache"
+    return ""
+
+
+def _maybe_sync_tensors(tensors: list[torch.Tensor], *, wait: bool = False) -> None:
+    if not tensors or tensors[0].device.type != "tpu":
+        return
+    try:
+        from vllm_torchtpu.utils import synchronize_tensors
+    except ImportError:
+        return
+    synchronize_tensors(tensors, wait=wait)
 
 
 def _get_randn_executor() -> ThreadPoolExecutor:
@@ -337,6 +374,15 @@ def _patch_async_prepare_latents() -> bool:
                     and tuple(state["shape"]) == expected_shape
                     and _same_generator_spec(state["generator"], generator)
                 ):
+                    if _flag_enabled(
+                        WAN_FLAT_LATENTS_H2D_ENV, default_env=WAN_E2_GAPS_OPT_ENV
+                    ):
+                        return (
+                            latents_cpu.contiguous()
+                            .view(-1)
+                            .to(device=device, dtype=dtype)
+                            .view(expected_shape)
+                        )
                     return latents_cpu.to(device=device, dtype=dtype)
             return orig_prepare(
                 self,
@@ -547,13 +593,454 @@ def _patch_vae_dispatch_opt() -> bool:
     return True
 
 
+def _get_umt5_onehot_t(
+    attn: Any,
+    query_length: int,
+    key_length: int,
+    past_seen_tokens: int,
+    is_decoder: bool,
+    num_buckets: int,
+    max_distance: int,
+    target_device: torch.device,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    key = (
+        query_length,
+        key_length,
+        past_seen_tokens,
+        is_decoder,
+        num_buckets,
+        max_distance,
+        str(target_device),
+        dtype,
+    )
+    with _UMT5_ONEHOT_LOCK:
+        cached = _UMT5_ONEHOT_CACHE.get(key)
+    if cached is not None:
+        return cached
+
+    with torch.no_grad():
+        context_pos = (
+            torch.arange(query_length, dtype=torch.long)[:, None] + past_seen_tokens
+        )
+        memory_pos = torch.arange(key_length, dtype=torch.long)[None, :]
+        buckets = attn._relative_position_bucket(memory_pos - context_pos)
+        oh_cpu = (
+            torch.nn.functional.one_hot(buckets.reshape(-1), num_classes=num_buckets)
+            .to(dtype=dtype)
+            .t()
+            .contiguous()
+        )
+        oh_dev = oh_cpu.to(device=target_device)
+
+    with _UMT5_ONEHOT_LOCK:
+        existing = _UMT5_ONEHOT_CACHE.get(key)
+        if existing is not None:
+            return existing
+        if len(_UMT5_ONEHOT_CACHE) >= _UMT5_ONEHOT_MAX_ENTRIES:
+            _UMT5_ONEHOT_CACHE.pop(next(iter(_UMT5_ONEHOT_CACHE)))
+        _UMT5_ONEHOT_CACHE[key] = oh_dev
+    return oh_dev
+
+
+def _patch_umt5_bias_opt() -> bool:
+    if not _umt5_bias_mode():
+        return False
+    try:
+        from transformers.models.umt5.modeling_umt5 import UMT5Attention
+    except ImportError:
+        return False
+
+    if getattr(UMT5Attention.compute_bias, _PATCHED_ATTR, False):
+        return True
+
+    orig_compute_bias = UMT5Attention.compute_bias
+
+    def _fast_compute_bias(
+        self: Any,
+        query_length: int,
+        key_length: int,
+        device: torch.device | str | None = None,
+        past_seen_tokens: int = 0,
+    ) -> torch.Tensor:
+        mode = _umt5_bias_mode()
+        bias_mod = getattr(self, "relative_attention_bias", None)
+        weight = getattr(bias_mod, "weight", None)
+        if (
+            not mode
+            or weight is None
+            or weight.ndim != 2
+            or (weight.requires_grad and torch.is_grad_enabled())
+        ):
+            return orig_compute_bias(
+                self,
+                query_length,
+                key_length,
+                device=device,
+                past_seen_tokens=past_seen_tokens,
+            )
+
+        target_device = torch.device(device) if device is not None else weight.device
+        if (
+            target_device.type == "meta"
+            or weight.device.type == "meta"
+            or target_device != weight.device
+            or query_length <= 0
+            or key_length <= 0
+        ):
+            return orig_compute_bias(
+                self,
+                query_length,
+                key_length,
+                device=device,
+                past_seen_tokens=past_seen_tokens,
+            )
+
+        num_buckets = int(self.relative_attention_num_buckets)
+        max_distance = int(self.relative_attention_max_distance)
+        is_decoder = bool(self.is_decoder)
+        if weight.shape[0] != num_buckets:
+            return orig_compute_bias(
+                self,
+                query_length,
+                key_length,
+                device=device,
+                past_seen_tokens=past_seen_tokens,
+            )
+
+        if mode == "cache":
+            cache_key = (
+                int(query_length),
+                int(key_length),
+                int(past_seen_tokens),
+                is_decoder,
+                num_buckets,
+                max_distance,
+                str(target_device),
+                weight.dtype,
+                tuple(weight.shape),
+                int(weight._version),
+                int(weight.data_ptr()),
+            )
+            cached = getattr(self, _UMT5_BIAS_CACHE_ATTR, None)
+            if cached is not None and cached[0] == cache_key:
+                return cached[1]
+            values = orig_compute_bias(
+                self,
+                query_length,
+                key_length,
+                device=target_device,
+                past_seen_tokens=past_seen_tokens,
+            ).detach()
+            _maybe_sync_tensors([values], wait=False)
+            setattr(self, _UMT5_BIAS_CACHE_ATTR, (cache_key, values))
+            return values
+
+        oh_t = _get_umt5_onehot_t(
+            self,
+            int(query_length),
+            int(key_length),
+            int(past_seen_tokens),
+            is_decoder,
+            num_buckets,
+            max_distance,
+            target_device,
+            weight.dtype,
+        )
+        return (
+            (weight.t() @ oh_t)
+            .view(weight.shape[1], query_length, key_length)
+            .unsqueeze(0)
+        )
+
+    setattr(_fast_compute_bias, _PATCHED_ATTR, True)
+    UMT5Attention.compute_bias = _fast_compute_bias
+    return True
+
+
+def _tokenize_t5_inputs(
+    tokenizer: Any,
+    texts: list[str],
+    max_sequence_length: int,
+) -> tuple[torch.Tensor, torch.Tensor, list[int], bool]:
+    encoded = tokenizer(
+        texts,
+        padding="max_length",
+        max_length=max_sequence_length,
+        truncation=True,
+        add_special_tokens=True,
+        return_attention_mask=True,
+        return_tensors="pt",
+    )
+    input_ids, attn_mask = encoded.input_ids, encoded.attention_mask
+    seq_lens = attn_mask.gt(0).sum(dim=1).tolist()
+    all_ones = bool((attn_mask != 0).all().item())
+    return input_ids, attn_mask, seq_lens, all_ones
+
+
+def _run_text_encoder_with_mask(
+    text_encoder: Any,
+    input_ids_dev: torch.Tensor,
+    attn_mask_dev: torch.Tensor,
+    all_ones: bool,
+) -> torch.Tensor:
+    prev_active = getattr(_MASK_META_CTX, "active_mask", None)
+    setattr(attn_mask_dev, _MASK_TAG_ATTR, all_ones)
+    _MASK_META_CTX.active_mask = (tuple(attn_mask_dev.shape), all_ones)
+    try:
+        return text_encoder(input_ids_dev, attn_mask_dev).last_hidden_state
+    finally:
+        _MASK_META_CTX.active_mask = prev_active
+
+
+def _can_split_cfg_text_encode(pipeline: Any, req: Any) -> bool:
+    if getattr(pipeline, "encode_only", False) or getattr(pipeline, "is_dmd", False):
+        return False
+    stage_role = getattr(getattr(pipeline, "stage_role", None), "name", None)
+    if stage_role in ("ENCODE", "DENOISE", "DENOISE_DECODE"):
+        return False
+    sampling_params_list = getattr(req, "sampling_params_list", None)
+    prompts = getattr(req, "prompts", None)
+    if not sampling_params_list or not prompts:
+        return False
+    try:
+        from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import (
+            DiffusionRequestBatch,
+            resolve_wan_guidance_scales,
+        )
+
+        guidance_low, guidance_high = resolve_wan_guidance_scales(
+            sampling_params_list[0],
+            default_guidance_scale=4.0,
+        )
+        if guidance_low <= 1.0 or guidance_high <= 1.0:
+            return False
+        prompt_fields = DiffusionRequestBatch.collate_prompt_field_map(
+            prompts,
+            {"prompt_embeds": None, "negative_prompt_embeds": None},
+        )
+        return (
+            prompt_fields.get("prompt_embeds") is None
+            and prompt_fields.get("negative_prompt_embeds") is None
+        )
+    except Exception:
+        return False
+
+
+def _active_cfg_branch_only() -> str | None:
+    if not _flag_enabled(WAN_UMT5_CFG_BRANCH_OPT_ENV, default_env=WAN_E2_GAPS_OPT_ENV):
+        return None
+    if not getattr(_CFG_BRANCH_CTX, "allow_branch_only", False):
+        return None
+    try:
+        from vllm_omni.diffusion.distributed.parallel_state import (
+            get_classifier_free_guidance_rank,
+            get_classifier_free_guidance_world_size,
+            is_cfg_group_initialized,
+        )
+
+        if (
+            not is_cfg_group_initialized()
+            or get_classifier_free_guidance_world_size() != 2
+        ):
+            return None
+        cfg_rank = int(get_classifier_free_guidance_rank())
+    except Exception:
+        return None
+    if cfg_rank == 0:
+        return "pos"
+    if cfg_rank == 1:
+        return "neg"
+    return None
+
+
+def _finalize_t5_embeds(
+    raw_embeds: torch.Tensor,
+    seq_lens: list[int],
+    max_sequence_length: int,
+    batch_size: int,
+    num_videos_per_prompt: int,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> torch.Tensor:
+    embeds = raw_embeds.to(dtype=dtype, device=device)
+    sliced = [u[: int(v)] for u, v in zip(embeds, seq_lens)]
+    stacked = torch.stack(
+        [
+            torch.cat([u, u.new_zeros(max_sequence_length - u.size(0), u.size(1))])
+            for u in sliced
+        ],
+        dim=0,
+    )
+    _, seq_len, _ = stacked.shape
+    return stacked.repeat(1, num_videos_per_prompt, 1).view(
+        batch_size * num_videos_per_prompt, seq_len, -1
+    )
+
+
+def _patch_umt5_pretok_opt() -> bool:
+    if not _flag_enabled(WAN_UMT5_PRETOK_OPT_ENV, default_env=WAN_E2_GAPS_OPT_ENV):
+        return False
+    try:
+        from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import Wan22Pipeline
+    except ImportError:
+        return False
+
+    if getattr(Wan22Pipeline.encode_prompt, _UMT5_PRETOK_ATTR, False):
+        return True
+
+    orig_encode = Wan22Pipeline.encode_prompt
+
+    def _pretok_encode_prompt(
+        self: Any,
+        prompt: str | list[str],
+        negative_prompt: str | list[str] | None = None,
+        do_classifier_free_guidance: bool = True,
+        num_videos_per_prompt: int = 1,
+        max_sequence_length: int = 512,
+        device: torch.device | None = None,
+        dtype: torch.dtype | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        batch_env = os.environ.get("VLLM_OMNI_TPU_WAN_BATCH_TEXT_ENCODE", "")
+        if (
+            not _flag_enabled(WAN_UMT5_PRETOK_OPT_ENV, default_env=WAN_E2_GAPS_OPT_ENV)
+            or batch_env.strip().lower() in ("1", "true", "yes", "on")
+            or "wan_batch_text_encode" in getattr(orig_encode, "__module__", "")
+        ):
+            return orig_encode(
+                self,
+                prompt,
+                negative_prompt=negative_prompt,
+                do_classifier_free_guidance=do_classifier_free_guidance,
+                num_videos_per_prompt=num_videos_per_prompt,
+                max_sequence_length=max_sequence_length,
+                device=device,
+                dtype=dtype,
+            )
+
+        target_device = device or self.device
+        target_dtype = dtype or self.text_encoder.dtype
+
+        prompt_list = [prompt] if isinstance(prompt, str) else list(prompt)
+        prompt_clean = [self._prompt_clean(p) for p in prompt_list]
+        batch_size = len(prompt_clean)
+
+        branch_only = _active_cfg_branch_only() if do_classifier_free_guidance else None
+        need_pos = branch_only != "neg"
+        need_neg = do_classifier_free_guidance and branch_only != "pos"
+
+        ids_pos = mask_pos = None
+        seq_lens_pos: list[int] = []
+        pos_all_ones = False
+        if need_pos:
+            ids_pos, mask_pos, seq_lens_pos, pos_all_ones = _tokenize_t5_inputs(
+                self.tokenizer, prompt_clean, max_sequence_length
+            )
+
+        ids_neg = mask_neg = None
+        seq_lens_neg: list[int] = []
+        neg_all_ones = False
+        if need_neg:
+            neg_prompt = negative_prompt or ""
+            neg_list = (
+                batch_size * [neg_prompt]
+                if isinstance(neg_prompt, str)
+                else list(neg_prompt)
+            )
+            neg_clean = [self._prompt_clean(p or "") for p in neg_list]
+            ids_neg, mask_neg, seq_lens_neg, neg_all_ones = _tokenize_t5_inputs(
+                self.tokenizer, neg_clean, max_sequence_length
+            )
+
+        ids_pos_dev = ids_pos.to(target_device) if ids_pos is not None else None
+        mask_pos_dev = mask_pos.to(target_device) if mask_pos is not None else None
+        ids_neg_dev = ids_neg.to(target_device) if ids_neg is not None else None
+        mask_neg_dev = mask_neg.to(target_device) if mask_neg is not None else None
+
+        pos_raw = (
+            _run_text_encoder_with_mask(
+                self.text_encoder, ids_pos_dev, mask_pos_dev, pos_all_ones
+            )
+            if ids_pos_dev is not None and mask_pos_dev is not None
+            else None
+        )
+        neg_raw = (
+            _run_text_encoder_with_mask(
+                self.text_encoder, ids_neg_dev, mask_neg_dev, neg_all_ones
+            )
+            if ids_neg_dev is not None and mask_neg_dev is not None
+            else None
+        )
+
+        prompt_embeds = (
+            _finalize_t5_embeds(
+                pos_raw,
+                seq_lens_pos,
+                max_sequence_length,
+                batch_size,
+                num_videos_per_prompt,
+                target_dtype,
+                target_device,
+            )
+            if pos_raw is not None
+            else None
+        )
+        negative_prompt_embeds = (
+            _finalize_t5_embeds(
+                neg_raw,
+                seq_lens_neg,
+                max_sequence_length,
+                batch_size,
+                num_videos_per_prompt,
+                target_dtype,
+                target_device,
+            )
+            if neg_raw is not None
+            else None
+        )
+        if branch_only == "pos" and prompt_embeds is not None:
+            return prompt_embeds, prompt_embeds
+        if branch_only == "neg" and negative_prompt_embeds is not None:
+            return negative_prompt_embeds, negative_prompt_embeds
+        assert prompt_embeds is not None
+        return prompt_embeds, negative_prompt_embeds
+
+    setattr(_pretok_encode_prompt, _UMT5_PRETOK_ATTR, True)
+    Wan22Pipeline.encode_prompt = _pretok_encode_prompt
+
+    if not getattr(Wan22Pipeline.forward, _UMT5_CFG_FWD_ATTR, False):
+        orig_forward = Wan22Pipeline.forward
+
+        @functools.wraps(orig_forward)
+        def _cfg_branch_umt5_forward(
+            self: Any, req: Any, *args: Any, **kwargs: Any
+        ) -> Any:
+            prev_allow = getattr(_CFG_BRANCH_CTX, "allow_branch_only", False)
+            _CFG_BRANCH_CTX.allow_branch_only = _can_split_cfg_text_encode(self, req)
+            try:
+                return orig_forward(self, req, *args, **kwargs)
+            finally:
+                _CFG_BRANCH_CTX.allow_branch_only = prev_allow
+
+        setattr(_cfg_branch_umt5_forward, _UMT5_CFG_FWD_ATTR, True)
+        Wan22Pipeline.forward = _cfg_branch_umt5_forward  # type: ignore[method-assign]
+
+    return True
+
+
 def patch_wan_nondit_dispatch() -> None:
     """Apply opt-in exact-math non-DiT transition & dispatch optimizations."""
     applied: list[str] = []
     if _patch_umt5_no_d2h_mask():
         applied.append("umt5_no_d2h_mask")
+    if _patch_umt5_bias_opt():
+        applied.append(f"umt5_bias_opt:{_umt5_bias_mode()}")
+    if _patch_umt5_pretok_opt():
+        applied.append("umt5_pretok_opt")
     if _patch_async_prepare_latents():
         applied.append("async_prepare_latents")
+        if _flag_enabled(WAN_FLAT_LATENTS_H2D_ENV, default_env=WAN_E2_GAPS_OPT_ENV):
+            applied.append("flat_latents_h2d")
     if _patch_vae_dispatch_opt():
         applied.append("vae_dispatch_opt")
     if applied:
