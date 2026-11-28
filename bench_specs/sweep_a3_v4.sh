@@ -18,7 +18,7 @@ run_case() {
   shift 2
   echo "=== Running $name on $SLOT ($spec, pairs=$PAIRS) ==="
   python3 "$MB" --slot "$SLOT" --worktree "$WT" --spec "$spec" \
-    --pairs "$PAIRS" --dump-llo --out "$OUT_DIR/res_${name}.json" "$@" \
+    --pairs "$PAIRS" --llo --out "$OUT_DIR/res_${name}.json" "$@" \
     > "$OUT_DIR/log_${name}.txt" 2>&1 || true
   python3 -c "
 import json, sys
