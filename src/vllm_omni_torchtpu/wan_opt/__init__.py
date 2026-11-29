@@ -61,6 +61,7 @@ _WORKER_PATCHES: tuple[tuple[str, Callable[[], bool], str], ...] = (
     ("host_schedule", env_bool("VLLM_OMNI_WAN_HOST_SCHEDULE", False), "apply"),
     ("ring_prep", env_bool("VLLM_OMNI_RING_FUSED_PREP", False), "apply"),
     ("mega_ffn", env_bool("VLLM_OMNI_WAN_MEGA_FFN", False), "apply"),
+    ("xattn_dedup", env_bool("VLLM_OMNI_WAN_XATTN_DEDUP", False), "apply"),
 )
 
 
