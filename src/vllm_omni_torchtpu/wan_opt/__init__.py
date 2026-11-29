@@ -55,6 +55,7 @@ _ENGINE_PATCHES: tuple[tuple[str, Callable[[], bool], str], ...] = (
 # Order matters: later entries may wrap methods installed by earlier ones.
 _WORKER_PATCHES: tuple[tuple[str, Callable[[], bool], str], ...] = (
     ("output_path", env_bool("VLLM_OMNI_WAN_FAST_OUTPUT", False), "apply"),
+    ("uint8_output", env_bool("VLLM_OMNI_WAN_UINT8_OUTPUT", False), "apply"),
     ("vae_parallel", env_bool("VLLM_OMNI_WAN_VAE_PP_FIX", False), "apply"),
     ("vae_conv_pad", env_bool("VLLM_OMNI_WAN_VAE_CONV_PAD", False), "apply"),
     ("ring_prep", env_bool("VLLM_OMNI_RING_FUSED_PREP", False), "apply"),
