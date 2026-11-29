@@ -23,6 +23,16 @@ block in ``WanTransformerBlock.forward``::
 with a single ``pallas.jax_op`` lowering to two XLA ``kOutput`` fusions
 (AdaLN3 + W1 + b1 + tanh-GELU and W2 + b2 + gate2 residual) with native
 K-major/N-major ``lax.dot_general`` layouts and zero Python weight copies.
+
+Numerical caveat:
+    Because intermediate matmul outputs, GELU, and the residual stay in
+    ``float32`` inside the fused graph rather than rounding to ``bfloat16`` at
+    each PyTorch op boundary, this opt-in shifts 40-step video trajectories
+    (while keeping per-layer ``rel_l2`` vs float64 at or below stock) and
+    exceeds upstream ``tests/models/wan/test_wan_components.py`` tight
+    ``max_abs`` bounds on two BF16 cases (``t2v`` ``1.616e-2 > 1.60e-2``,
+    ``i2v-a14b`` ``1.855e-2 > 1.80e-2``). Keep ``VLLM_OMNI_WAN_MEGA_FFN=0``
+    (default) when strict upstream component parity (17/17) is required.
 """
 
 from __future__ import annotations

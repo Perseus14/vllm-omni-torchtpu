@@ -23,6 +23,15 @@ Because ``condition_embedder.text_embedder`` and ``WanCrossAttention``
 ``encoder_hidden_states`` to the bucket length shrinks those projections as
 well as the Pallas cross-attention kernel while matching the 512-key softmax
 up to float32 summation order.
+
+Numerical caveat:
+    Collapsing repeated pad keys into a single ``log2(pad_count)``-biased slot
+    changes BF16/float32 softmax summation order relative to 512-key stock
+    cross-attention, which shifts 40-step video trajectories (non-bit-exact,
+    same class as ``mega_ffn``; per-op ``rel_l2`` vs float32 is within
+    ``< 1e-3``). Speedup is prompt-length dependent (long prompts exceeding the
+    256-token bucket fall back automatically to stock cross-attention). Keep
+    ``VLLM_OMNI_WAN_XATTN_DEDUP=0`` (default) for the parity-clean exact stack.
 """
 
 from __future__ import annotations
