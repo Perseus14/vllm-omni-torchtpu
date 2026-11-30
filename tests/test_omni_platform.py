@@ -1972,12 +1972,11 @@ def _call_set_device_multi_rank(monkeypatch, world_size: int = 4) -> None:
         OmniTpuPlatform.set_device(None)
 
 
-@pytest.mark.parametrize("ring_degree", [1, 2])
-def test_set_device_offload_dense_all_to_all_any_ring_degree(
-    monkeypatch, _restore_diffusion_ring_degree_state, ring_degree
+def test_set_device_offload_dense_all_to_all_ring_degree_one(
+    monkeypatch, _restore_diffusion_ring_degree_state
 ):
     flag = "--xla_tpu_enable_sparse_core_collective_offload_dense_all_to_all"
-    OmniTpuPlatform._diffusion_ring_degree = ring_degree
+    OmniTpuPlatform._diffusion_ring_degree = 1
 
     monkeypatch.setenv("LIBTPU_INIT_ARGS", "--xla_foo=1")
     _call_set_device_multi_rank(monkeypatch)
@@ -1986,6 +1985,28 @@ def test_set_device_offload_dense_all_to_all_any_ring_degree(
     monkeypatch.delenv("LIBTPU_INIT_ARGS", raising=False)
     _call_set_device_multi_rank(monkeypatch)
     assert os.environ["LIBTPU_INIT_ARGS"] == f"{flag}=true"
+
+
+def test_set_device_skips_offload_dense_all_to_all_for_ring_degree_two(
+    monkeypatch, _restore_diffusion_ring_degree_state
+):
+    flag = "--xla_tpu_enable_sparse_core_collective_offload_dense_all_to_all"
+    OmniTpuPlatform._diffusion_ring_degree = 2
+
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", "--xla_foo=1")
+    with patch("vllm_omni_torchtpu.platform.logger.info") as mock_info:
+        _call_set_device_multi_rank(monkeypatch)
+    assert os.environ["LIBTPU_INIT_ARGS"] == "--xla_foo=1"
+    assert flag not in os.environ["LIBTPU_INIT_ARGS"]
+    assert any(
+        "ring_degree=%d" in str(call.args[0]) and call.args[1] == 2
+        for call in mock_info.call_args_list
+        if len(call.args) >= 2
+    )
+
+    monkeypatch.delenv("LIBTPU_INIT_ARGS", raising=False)
+    _call_set_device_multi_rank(monkeypatch)
+    assert "LIBTPU_INIT_ARGS" not in os.environ
 
 
 @pytest.mark.parametrize("explicit_val", ["true", "false"])
@@ -2035,7 +2056,7 @@ def test_get_diffusion_worker_cls_wraps_init_device_idempotently(
     diffusion_worker_cls.init_device(fake_worker_ring2)
     assert OmniTpuPlatform._diffusion_ring_degree == 2
     assert observed_in_orig == [2]
-    assert os.environ["LIBTPU_INIT_ARGS"] == f"--xla_foo=1 {flag}=true"
+    assert os.environ["LIBTPU_INIT_ARGS"] == "--xla_foo=1"
 
     # Defensive fallbacks: None, 0, "0", missing configs -> 1.
     for fake_worker in (
