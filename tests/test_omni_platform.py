@@ -1436,8 +1436,9 @@ def _make_ring_attention_layer(
 
 
 def test_ring_attention_patch_and_dispatch(monkeypatch):
+    import vllm_omni_torchtpu.patches.ring_attention as ring_patches
     from vllm_omni_torchtpu.attention import tpu_ring_flash_attention
-    from vllm_omni_torchtpu.patches import _patch_ring_attention
+    from vllm_omni_torchtpu.patches.ring_attention import _patch_ring_attention
 
     def _orig_run(
         self, query, key, value, attn_metadata=None, softmax_scale=None, causal=False
@@ -1504,7 +1505,7 @@ def test_ring_attention_patch_and_dispatch(monkeypatch):
     # attn_mask, joint_query, or SDPA pref) raise at ring_world_size > 1: the
     # vLLM-Omni P2P ring fallback is not supported on TPU.
     calls.clear()
-    with patch.object(patches.logger, "warning_once") as mock_warn:
+    with patch.object(ring_patches.logger, "warning_once") as mock_warn:
         with pytest.raises(NotImplementedError, match="causal=True"):
             runner.run_attention(q, k, v, causal=True)
         with pytest.raises(NotImplementedError, match="dtype=torch.float32"):
@@ -1531,7 +1532,7 @@ def test_ring_attention_patch_and_dispatch(monkeypatch):
         SimpleNamespace(ring_world_size=1, ulysses_world_size=2),
         attn_backend_pref="TPU_FLASH_ATTN",
     )
-    with patch.object(patches.logger, "warning_once") as mock_warn:
+    with patch.object(ring_patches.logger, "warning_once") as mock_warn:
         assert single_runner.run_attention(q, k, v, causal=True) == "native_ring"
     assert calls == []
     warned = [str(c.args[0]) for c in mock_warn.call_args_list]
@@ -1543,7 +1544,7 @@ def test_ring_attention_patch_and_dispatch(monkeypatch):
         SimpleNamespace(ring_world_size=2, ulysses_world_size=1),
         attn_backend_pref="TPU_FLASH_ATTN",
     )
-    with patch.object(patches.logger, "warning_once") as mock_warn:
+    with patch.object(ring_patches.logger, "warning_once") as mock_warn:
         for pure_strategy in (strategy, SimpleNamespace(name="ring")):
             pure_layer = _make_ring_attention_layer(
                 ring_runner=pure_runner,
@@ -1583,7 +1584,7 @@ def test_device_id_rank_layout_c2r2u2_and_c2r4u1(
     from torch_tpu._internal.pallas.pallas import _PallasDevice
     from vllm_omni.diffusion.distributed import group_coordinator, parallel_state
 
-    import vllm_omni_torchtpu.patches as omni_patches
+    import vllm_omni_torchtpu.patches.ring_attention as ring_patches
     from vllm_omni_torchtpu.attention import (
         _get_device_ordered_pallas_mesh,
         compute_device_id_group_layout,
@@ -1627,9 +1628,9 @@ def test_device_id_rank_layout_c2r2u2_and_c2r4u1(
     ]
 
     # Verify patched RankGenerator.get_ranks applies the device-ID permutation.
-    omni_patches._patch_parallel_state_device_order()
+    ring_patches._patch_parallel_state_device_order()
     monkeypatch.setattr(
-        omni_patches,
+        ring_patches,
         "_resolve_device_ids_by_rank",
         lambda ws: (
             (device_ids, ranks_ordered_by_device_id(device_ids))
@@ -1799,10 +1800,10 @@ def test_resolve_device_ids_by_rank_raises_on_failed_query(
 
     from vllm_omni.diffusion.distributed import parallel_state
 
-    import vllm_omni_torchtpu.patches as omni_patches
+    import vllm_omni_torchtpu.patches.ring_attention as ring_patches
 
-    omni_patches._patch_parallel_state_device_order()
-    monkeypatch.setattr(omni_patches, "_CACHED_DEVICE_ID_ORDER", None)
+    ring_patches._patch_parallel_state_device_order()
+    monkeypatch.setattr(ring_patches, "_CACHED_DEVICE_ID_ORDER", None)
     monkeypatch.setattr("torch.distributed.is_initialized", lambda: True)
     fake_world_group = SimpleNamespace(cpu_group="fake_cpu_pg")
     monkeypatch.setattr(parallel_state, "get_world_group", lambda: fake_world_group)
@@ -1853,7 +1854,7 @@ def test_resolve_device_ids_by_rank_raises_on_failed_query(
         (2, None, "fake_cpu_pg"),
         (3, 3, "fake_cpu_pg"),
     ]
-    assert omni_patches._CACHED_DEVICE_ID_ORDER is None
+    assert ring_patches._CACHED_DEVICE_ID_ORDER is None
 
     # 2. Duplicate (non-permutation) device IDs also raise on every rank.
     expected_gathered = [0, 1, 1, 3]
@@ -1862,29 +1863,29 @@ def test_resolve_device_ids_by_rank_raises_on_failed_query(
     for r in range(4):
         current_rank["val"] = r
         with pytest.raises(RuntimeError, match="not a permutation") as dup_exc:
-            omni_patches._resolve_device_ids_by_rank(4)
+            ring_patches._resolve_device_ids_by_rank(4)
         assert "[0, 1, 1, 3]" in str(dup_exc.value)
     assert len(gather_participating_ranks) == 4
-    assert omni_patches._CACHED_DEVICE_ID_ORDER is None
+    assert ring_patches._CACHED_DEVICE_ID_ORDER is None
 
     # 3. Valid permutation resolves and caches device-ordered ranks across ranks.
     expected_gathered = [0, 2, 1, 3]
     gather_participating_ranks.clear()
     current_rank["val"] = 0
-    resolved = omni_patches._resolve_device_ids_by_rank(4)
+    resolved = ring_patches._resolve_device_ids_by_rank(4)
     assert resolved == ([0, 2, 1, 3], [0, 2, 1, 3])
     assert len(gather_participating_ranks) == 1
     assert rg.get_ranks("sp") == [[0, 2], [1, 3]]
     assert len(gather_participating_ranks) == 1
     parallel_state.destroy_model_parallel()
-    assert omni_patches._CACHED_DEVICE_ID_ORDER is None
+    assert ring_patches._CACHED_DEVICE_ID_ORDER is None
 
 
 @pytest.fixture
 def _restore_parallel_state_device_order():
     from vllm_omni.diffusion.distributed import group_coordinator, parallel_state
 
-    import vllm_omni_torchtpu.patches as omni_patches
+    import vllm_omni_torchtpu.patches.ring_attention as ring_patches
     from vllm_omni_torchtpu.attention import (
         get_ring_cfg_validation_state,
         set_ring_cfg_validation_state,
@@ -1897,8 +1898,8 @@ def _restore_parallel_state_device_order():
     orig_all_gather = group_coordinator.GroupCoordinator.all_gather
     orig_gather = group_coordinator.GroupCoordinator.gather
     orig_sp_init = group_coordinator.SequenceParallelGroupCoordinator.__init__
-    orig_cached = omni_patches._CACHED_DEVICE_ID_ORDER
-    orig_active = omni_patches._ACTIVE_INIT_MP_DEVICE_ORDER
+    orig_cached = ring_patches._CACHED_DEVICE_ID_ORDER
+    orig_active = ring_patches._ACTIVE_INIT_MP_DEVICE_ORDER
     orig_cfg_state = get_ring_cfg_validation_state()
     try:
         yield parallel_state, group_coordinator
@@ -1910,8 +1911,8 @@ def _restore_parallel_state_device_order():
         group_coordinator.GroupCoordinator.all_gather = orig_all_gather
         group_coordinator.GroupCoordinator.gather = orig_gather
         group_coordinator.SequenceParallelGroupCoordinator.__init__ = orig_sp_init
-        omni_patches._CACHED_DEVICE_ID_ORDER = orig_cached
-        omni_patches._ACTIVE_INIT_MP_DEVICE_ORDER = orig_active
+        ring_patches._CACHED_DEVICE_ID_ORDER = orig_cached
+        ring_patches._ACTIVE_INIT_MP_DEVICE_ORDER = orig_active
         set_ring_cfg_validation_state(orig_cfg_state)
 
 
@@ -2036,12 +2037,12 @@ def test_init_device_ring_degree_one_leaves_parallel_state_unpatched(
     _restore_diffusion_ring_degree_state,
     _restore_parallel_state_device_order,
 ):
-    import vllm_omni_torchtpu.patches as omni_patches
+    import vllm_omni_torchtpu.patches.ring_attention as ring_patches
     from vllm_omni_torchtpu.attention import get_ring_cfg_validation_state
 
     diffusion_worker_cls, _ = _restore_diffusion_ring_degree_state
     parallel_state, group_coordinator = _restore_parallel_state_device_order
-    marker = omni_patches._PARALLEL_DEVICE_ORDER_PATCHED
+    marker = ring_patches._PARALLEL_DEVICE_ORDER_PATCHED
 
     orig_calls: list[int] = []
     diffusion_worker_cls.init_device = lambda self: orig_calls.append(
@@ -2111,8 +2112,8 @@ def test_init_device_ring_degree_one_leaves_parallel_state_unpatched(
 
     parallel_state._initialize_model_parallel = _fake_orig_init_mp
     group_coordinator.SequenceParallelGroupCoordinator.__init__ = _fake_orig_sp_init
-    omni_patches._patch_parallel_state_device_order()
-    omni_patches._CACHED_DEVICE_ID_ORDER = (
+    ring_patches._patch_parallel_state_device_order()
+    ring_patches._CACHED_DEVICE_ID_ORDER = (
         8,
         [0, 1, 4, 5, 6, 7, 2, 3],
         [0, 1, 6, 7, 2, 3, 4, 5],
@@ -2132,7 +2133,7 @@ def test_sp_init_ring_degree_two_uses_device_ordered_sp_group(
     monkeypatch,
     _restore_parallel_state_device_order,
 ):
-    import vllm_omni_torchtpu.patches as omni_patches
+    import vllm_omni_torchtpu.patches.ring_attention as ring_patches
     from vllm_omni_torchtpu.attention import (
         compute_device_id_group_layout,
         ranks_ordered_by_device_id,
@@ -2192,11 +2193,11 @@ def test_sp_init_ring_degree_two_uses_device_ordered_sp_group(
 
     parallel_state._initialize_model_parallel = _fake_orig_init_mp
     group_coordinator.SequenceParallelGroupCoordinator.__init__ = _fake_orig_sp_init
-    omni_patches._patch_parallel_state_device_order()
+    ring_patches._patch_parallel_state_device_order()
     monkeypatch.setattr("torch.distributed.is_initialized", lambda: True)
     monkeypatch.setattr("torch.distributed.get_world_size", lambda: len(device_ids))
     monkeypatch.setattr(
-        omni_patches,
+        ring_patches,
         "_resolve_device_ids_by_rank",
         lambda ws: (device_ids, ranks_ordered_by_device_id(device_ids)),
     )
@@ -2224,11 +2225,11 @@ def test_init_device_ring_degree_two_installs_device_order_patch_once(
 ):
     from vllm_omni.diffusion.worker import diffusion_worker
 
-    import vllm_omni_torchtpu.patches as omni_patches
+    import vllm_omni_torchtpu.patches.ring_attention as ring_patches
 
     diffusion_worker_cls, _ = _restore_diffusion_ring_degree_state
     parallel_state, group_coordinator = _restore_parallel_state_device_order
-    marker = omni_patches._PARALLEL_DEVICE_ORDER_PATCHED
+    marker = ring_patches._PARALLEL_DEVICE_ORDER_PATCHED
 
     patched_during_orig: list[tuple[bool, bool, bool]] = []
     mp_calls: list[int] = []
@@ -2294,20 +2295,20 @@ def test_non_ascending_group_raises_early_and_valid_host_layouts_pass(
     monkeypatch,
     _restore_parallel_state_device_order,
 ):
-    import vllm_omni_torchtpu.patches as omni_patches
+    import vllm_omni_torchtpu.patches.ring_attention as ring_patches
     from vllm_omni_torchtpu.attention import ranks_ordered_by_device_id
 
     parallel_state, _ = _restore_parallel_state_device_order
     orig_calls: list[dict[str, object]] = []
     parallel_state._initialize_model_parallel = lambda **kw: orig_calls.append(kw)
-    omni_patches._patch_parallel_state_device_order()
+    ring_patches._patch_parallel_state_device_order()
     monkeypatch.setattr("torch.distributed.is_initialized", lambda: True)
     monkeypatch.setattr("torch.distributed.get_world_size", lambda: 8)
 
     # 1. Non-ascending ulysses group [1, 0] raises before orig_init_mp.
     bad_dev_ids = [1, 0, 4, 5, 6, 7, 2, 3]
     monkeypatch.setattr(
-        omni_patches,
+        ring_patches,
         "_resolve_device_ids_by_rank",
         lambda ws: (bad_dev_ids, ranks_ordered_by_device_id(bad_dev_ids)),
     )
@@ -2335,7 +2336,7 @@ def test_non_ascending_group_raises_early_and_valid_host_layouts_pass(
 
     host_dev_ids = [0, 1, 4, 5, 6, 7, 2, 3]
     monkeypatch.setattr(
-        omni_patches,
+        ring_patches,
         "_resolve_device_ids_by_rank",
         lambda ws: (host_dev_ids, ranks_ordered_by_device_id(host_dev_ids)),
     )
@@ -2366,10 +2367,10 @@ def test_non_ascending_group_raises_early_and_valid_host_layouts_pass(
 def test_group_coordinator_gather_reorders_unsorted_group(
     _restore_parallel_state_device_order,
 ):
-    import vllm_omni_torchtpu.patches as omni_patches
+    import vllm_omni_torchtpu.patches.ring_attention as ring_patches
 
     _, group_coordinator = _restore_parallel_state_device_order
-    omni_patches._patch_parallel_state_device_order()
+    ring_patches._patch_parallel_state_device_order()
 
     # Use a 3-cycle [6, 2, 4] (sorted [2, 4, 6]) so order != inverse(order).
     t_r2 = torch.tensor([[20.0, 21.0]])
@@ -2456,7 +2457,7 @@ def test_can_fuse_tpu_ring_ulysses_requires_strict_ulysses_mode(monkeypatch):
     from vllm_omni.diffusion.forward_context import set_forward_context
 
     from vllm_omni_torchtpu.attention import can_fuse_tpu_ring_ulysses
-    from vllm_omni_torchtpu.patches import _patch_ring_attention
+    from vllm_omni_torchtpu.patches.ring_attention import _patch_ring_attention
 
     monkeypatch.setattr(
         Attention, "_forward_impl", lambda self, q, k, v, attn_metadata=None: "fallback"
@@ -2490,7 +2491,7 @@ def test_can_fuse_tpu_ring_ulysses_requires_strict_ulysses_mode(monkeypatch):
 def test_non_ring_attention_layer_skips_ring_dispatch_work(monkeypatch):
     """Layers without a ring runner reach upstream before any ring helper runs."""
     import vllm_omni_torchtpu.attention as omni_attention
-    from vllm_omni_torchtpu.patches import _patch_ring_attention
+    from vllm_omni_torchtpu.patches.ring_attention import _patch_ring_attention
 
     def _fail(*args, **kwargs):
         raise AssertionError("non-ring layer ran ring dispatch work")

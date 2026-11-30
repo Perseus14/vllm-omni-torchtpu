@@ -99,7 +99,9 @@ class OmniTpuPlatform(OmniPlatform, TpuPlatform):
 
     @classmethod
     def get_diffusion_worker_cls(cls) -> str:
-        from vllm_omni_torchtpu.patches import _patch_diffusion_worker_init_device
+        from vllm_omni_torchtpu.patches.ring_attention import (
+            _patch_diffusion_worker_init_device,
+        )
 
         worker_cls: str = super().get_diffusion_worker_cls()
         _patch_diffusion_worker_init_device()
