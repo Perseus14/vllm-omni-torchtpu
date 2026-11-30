@@ -217,8 +217,17 @@ _ACTIVE_INIT_MP_DEVICE_ORDER: bool | None = None
 
 
 def _query_local_tpu_device_id() -> int:
-    """PJRT device ID of this rank's TPU."""
-    return int(cast(Any, torch).tpu.get_local_device_attributes()["id"])
+    """PJRT device ID of this rank's TPU (falls back to torch_tpu's private name)."""
+    tpu_mod = cast(Any, torch).tpu
+    attrs = getattr(tpu_mod, "get_local_device_attributes", None) or getattr(
+        tpu_mod, "_get_local_device_attributes", None
+    )
+    if attrs is None:
+        raise AttributeError(
+            "torch.tpu has neither get_local_device_attributes nor "
+            "_get_local_device_attributes"
+        )
+    return int(attrs()["id"])
 
 
 def _resolve_device_ids_by_rank(world_size: int) -> tuple[list[int], list[int]] | None:

@@ -1881,6 +1881,34 @@ def test_resolve_device_ids_by_rank_raises_on_failed_query(
     assert ring_patches._CACHED_DEVICE_ID_ORDER is None
 
 
+@pytest.mark.parametrize(
+    ("attr_name", "expected_id"),
+    [
+        ("get_local_device_attributes", 5),
+        ("_get_local_device_attributes", 7),
+        (None, None),
+    ],
+)
+def test_query_local_tpu_device_id_fallback(monkeypatch, attr_name, expected_id):
+    """_query_local_tpu_device_id checks public then private torch.tpu attr."""
+    import vllm_omni_torchtpu.patches.ring_attention as ring_patches
+
+    if attr_name is None:
+        fake_tpu = SimpleNamespace()
+    else:
+        fake_tpu = SimpleNamespace(**{attr_name: lambda: {"id": expected_id}})
+    monkeypatch.setattr(torch, "tpu", fake_tpu, raising=False)
+
+    if expected_id is None:
+        with pytest.raises(
+            AttributeError,
+            match=r"get_local_device_attributes.*_get_local_device_attributes",
+        ):
+            ring_patches._query_local_tpu_device_id()
+    else:
+        assert ring_patches._query_local_tpu_device_id() == expected_id
+
+
 @pytest.fixture
 def _restore_parallel_state_device_order():
     from vllm_omni.diffusion.distributed import group_coordinator, parallel_state
