@@ -1577,375 +1577,191 @@ def test_ring_attention_patch_and_dispatch(monkeypatch):
     assert Attention._forward_impl is fwd_fn
 
 
-def test_device_id_rank_layout_c2r2u2_and_c2r4u1(
-    monkeypatch, _restore_parallel_state_device_order
-):
-    import numpy as np
-    from torch_tpu._internal.pallas.pallas import _PallasDevice
-    from vllm_omni.diffusion.distributed import group_coordinator, parallel_state
+def _patch_fake_dist_groups(
+    monkeypatch,
+    *,
+    rank: int,
+    world_size: int,
+    ring_ranks: list[int],
+    uly_ranks: list[int],
+    cfg_ranks: list[int] | None,
+) -> list[str]:
+    from vllm_omni.diffusion.distributed import parallel_state
 
-    import vllm_omni_torchtpu.patches.ring_attention as ring_patches
+    queries: list[str] = []
+    sp_group = SimpleNamespace(ring_group="ring_pg", ulysses_group="uly_pg")
+    cfg_group = SimpleNamespace(ranks=cfg_ranks) if cfg_ranks is not None else None
+
+    def _get_pg_ranks(pg):
+        queries.append(pg)
+        if pg == "ring_pg":
+            return list(ring_ranks)
+        if pg == "uly_pg":
+            return list(uly_ranks)
+        raise AssertionError(f"unexpected process group {pg!r}")
+
+    monkeypatch.setattr("torch.distributed.is_initialized", lambda: True)
+    monkeypatch.setattr("torch.distributed.get_rank", lambda: rank)
+    monkeypatch.setattr("torch.distributed.get_world_size", lambda: world_size)
+    monkeypatch.setattr("torch.distributed.get_process_group_ranks", _get_pg_ranks)
+    monkeypatch.setattr(parallel_state, "_SP", sp_group)
+    monkeypatch.setattr(parallel_state, "_CFG", cfg_group)
+    return queries
+
+
+def test_validate_ring_mesh_groups_matching_and_cached(monkeypatch):
+    from vllm_omni.diffusion.distributed import parallel_state
+
     from vllm_omni_torchtpu.attention import (
-        _get_device_ordered_pallas_mesh,
-        compute_device_id_group_layout,
-        ranks_ordered_by_device_id,
-        validate_ring_cfg_lanes,
+        _validate_ring_mesh_ranks_cached,
+        validate_ring_mesh_groups,
     )
 
-    device_ids = [0, 1, 4, 5, 6, 7, 2, 3]
-    assert ranks_ordered_by_device_id(device_ids) == [0, 1, 6, 7, 2, 3, 4, 5]
+    _validate_ring_mesh_ranks_cached.cache_clear()
+    try:
+        # Uninitialized distributed / SP state returns early without caching.
+        monkeypatch.setattr("torch.distributed.is_initialized", lambda: False)
+        validate_ring_mesh_groups(2, 2, 2)
+        assert _validate_ring_mesh_ranks_cached.cache_info().currsize == 0
 
-    c2r2u2 = compute_device_id_group_layout(
-        device_ids, cfg_size=2, ring_size=2, uly_size=2
-    )
-    assert c2r2u2["cfg_groups"] == [[0, 2], [1, 3], [6, 4], [7, 5]]
-    assert c2r2u2["sp_groups"] == [[0, 1, 6, 7], [2, 3, 4, 5]]
-    assert c2r2u2["ulysses_groups"] == [[0, 1], [6, 7], [2, 3], [4, 5]]
-    assert c2r2u2["ring_groups"] == [[0, 6], [1, 7], [2, 4], [3, 5]]
-    assert [[device_ids[r] for r in g] for g in c2r2u2["ring_groups"]] == [
-        [0, 2],
-        [1, 3],
-        [4, 6],
-        [5, 7],
-    ]
-    assert [[device_ids[r] for r in g] for g in c2r2u2["ulysses_groups"]] == [
-        [0, 1],
-        [2, 3],
-        [4, 5],
-        [6, 7],
-    ]
+        monkeypatch.setattr("torch.distributed.is_initialized", lambda: True)
+        monkeypatch.setattr(parallel_state, "_SP", None)
+        validate_ring_mesh_groups(2, 2, 2)
+        assert _validate_ring_mesh_ranks_cached.cache_info().currsize == 0
 
-    c2r4u1 = compute_device_id_group_layout(
-        device_ids, cfg_size=2, ring_size=4, uly_size=1
-    )
-    assert c2r4u1["cfg_groups"] == [[0, 2], [1, 3], [6, 4], [7, 5]]
-    assert c2r4u1["sp_groups"] == [[0, 1, 6, 7], [2, 3, 4, 5]]
-    assert c2r4u1["ulysses_groups"] == [[0], [1], [6], [7], [2], [3], [4], [5]]
-    assert c2r4u1["ring_groups"] == [[0, 1, 6, 7], [2, 3, 4, 5]]
-    assert [[device_ids[r] for r in g] for g in c2r4u1["ring_groups"]] == [
-        [0, 1, 2, 3],
-        [4, 5, 6, 7],
-    ]
+        # Valid c2r2u2 layout passes on every rank.
+        for r in range(8):
+            _validate_ring_mesh_ranks_cached.cache_clear()
+            cfg_base = 0 if r < 4 else 4
+            ring_ranks = [cfg_base + (r % 2), cfg_base + (r % 2) + 2]
+            uly_base = (r // 2) * 2
+            uly_ranks = [uly_base, uly_base + 1]
+            cfg_ranks = [r % 4, (r % 4) + 4]
+            queries = _patch_fake_dist_groups(
+                monkeypatch,
+                rank=r,
+                world_size=8,
+                ring_ranks=ring_ranks,
+                uly_ranks=uly_ranks,
+                cfg_ranks=cfg_ranks,
+            )
+            validate_ring_mesh_groups(2, 2, 2)
+            assert queries == ["ring_pg", "uly_pg"]
 
-    # Verify patched RankGenerator.get_ranks applies the device-ID permutation.
-    ring_patches._patch_parallel_state_device_order()
-    monkeypatch.setattr(
-        ring_patches,
-        "_resolve_device_ids_by_rank",
-        lambda ws: (
-            (device_ids, ranks_ordered_by_device_id(device_ids))
-            if ws == len(device_ids)
-            else None
-        ),
-    )
-    rg = parallel_state.RankGenerator(1, 4, 1, 2, 1, order="tp-sp-pp-cfg-dp")
-    assert rg.get_ranks("sp") == [[0, 1, 6, 7], [2, 3, 4, 5]]
-    assert rg.get_ranks("cfg") == [[0, 2], [1, 3], [6, 4], [7, 5]]
+        # Repeat call with the same shape hits the cache.
+        validate_ring_mesh_groups(2, 2, 2)
+        assert queries == ["ring_pg", "uly_pg"]
 
-    # Verify _get_device_ordered_pallas_mesh sorts devices into 0..7.
-    import jax.sharding
-
-    rank_ordered_devs = [
-        _PallasDevice(id=dev_id, process_index=r, device_kind="TPU7x")
-        for r, dev_id in enumerate(device_ids)
-    ]
-    raw_mesh = jax.sharding.Mesh(
-        np.array(rank_ordered_devs, dtype=object).reshape(2, 2, 2),
-        ("batch", "ring", "uly"),
-    )
-    with patch(
-        "vllm_omni_torchtpu.attention.pallas.get_pallas_mesh", return_value=raw_mesh
-    ):
-        ordered_mesh = _get_device_ordered_pallas_mesh(
-            ("batch", "ring", "uly"), (2, 2, 2)
-        )
-    assert [int(d.id) for d in ordered_mesh.devices.flat] == list(range(8))
-
-    validate_ring_cfg_lanes(
-        cfg_groups=c2r2u2["cfg_groups"],
-        ring_groups=c2r2u2["ring_groups"],
-        cfg_lane_by_rank=c2r2u2["cfg_lane_by_rank"],
-        device_ids_by_rank=device_ids,
-        mesh_device_ids=ordered_mesh,
-        outer_size=2,
-        ring_size=2,
-        uly_size=2,
-    )
-    validate_ring_cfg_lanes(
-        cfg_groups=c2r4u1["cfg_groups"],
-        ring_groups=c2r4u1["ring_groups"],
-        cfg_lane_by_rank=c2r4u1["cfg_lane_by_rank"],
-        device_ids_by_rank=device_ids,
-        mesh_device_ids=list(range(8)),
-        outer_size=2,
-        ring_size=4,
-        uly_size=1,
-    )
-
-    # Verify GroupCoordinator.all_gather reorders unsorted group [6, 4].
-    t_r4 = torch.tensor([40.0, 41.0])
-    t_r6 = torch.tensor([60.0, 61.0])
-
-    def _fake_orig_ag(self, input_, dim=0, separate_tensors=False, group=None):
-        assert separate_tensors is True
-        return [t_r4, t_r6]
-
-    fake_gc = SimpleNamespace(ranks=[6, 4], device_group="cfg_pg")
-    with (
-        patch.object(
-            group_coordinator.GroupCoordinator,
-            "all_gather",
-            wraps=group_coordinator.GroupCoordinator.all_gather,
-        ),
-        patch("torch.distributed.get_world_size", return_value=2),
-        patch(
-            "torch.distributed.all_gather_into_tensor",
-            side_effect=lambda out, inp, group=None: out.copy_(
-                torch.cat([t_r4, t_r6], dim=0)
-            ),
-        ),
-    ):
-        sep = group_coordinator.GroupCoordinator.all_gather(
-            fake_gc, t_r6, dim=0, separate_tensors=True
-        )
-        assert torch.equal(sep[0], t_r6)
-        assert torch.equal(sep[1], t_r4)
-        cat_out = group_coordinator.GroupCoordinator.all_gather(
-            fake_gc, t_r6, dim=0, separate_tensors=False
-        )
-        assert torch.equal(cat_out, torch.cat([t_r6, t_r4], dim=0))
+        # Valid c2r4u1 layout passes on every rank.
+        for r in range(8):
+            _validate_ring_mesh_ranks_cached.cache_clear()
+            cfg_base = 0 if r < 4 else 4
+            _patch_fake_dist_groups(
+                monkeypatch,
+                rank=r,
+                world_size=8,
+                ring_ranks=list(range(cfg_base, cfg_base + 4)),
+                uly_ranks=[r],
+                cfg_ranks=[r % 4, (r % 4) + 4],
+            )
+            validate_ring_mesh_groups(2, 4, 1)
+    finally:
+        _validate_ring_mesh_ranks_cached.cache_clear()
 
 
-def test_same_cfg_lane_check_raises():
+def test_validate_ring_mesh_groups_mismatches_raise(monkeypatch):
     from vllm_omni_torchtpu.attention import (
         RingCfgLaneMismatchError,
-        clear_ring_cfg_validation_state,
-        compute_device_id_group_layout,
-        set_ring_cfg_validation_state,
+        _ring_ulysses_attention_op,
+        _validate_ring_mesh_ranks_cached,
         tpu_ring_flash_attention,
-        validate_ring_cfg_lanes,
+        validate_ring_mesh_groups,
     )
 
-    device_ids = [0, 1, 4, 5, 6, 7, 2, 3]
-    layout = compute_device_id_group_layout(
-        device_ids, cfg_size=2, ring_size=2, uly_size=2
-    )
-
-    # 1. Direct ring group containing partners from different CFG lanes raises.
-    with pytest.raises(RingCfgLaneMismatchError, match="CFG lane"):
-        validate_ring_cfg_lanes(
-            cfg_groups=layout["cfg_groups"],
-            ring_groups=[[0, 2], [1, 3], [6, 4], [7, 5]],
-        )
-
-    # 2. Device-ordered mesh [0..7] paired with unpatched rank-ordered vllm-omni groups
-    # pairs device 0 (rank 0, cfg=0) with device 2 (rank 6, cfg=1) along mesh ring axis.
-    unpatched_cfg = [[0, 4], [1, 5], [2, 6], [3, 7]]
-    unpatched_ring = [[0, 2], [1, 3], [4, 6], [5, 7]]
-    with pytest.raises(RingCfgLaneMismatchError, match="CFG lane"):
-        validate_ring_cfg_lanes(
-            cfg_groups=unpatched_cfg,
-            ring_groups=unpatched_ring,
-            device_ids_by_rank=device_ids,
-            mesh_device_ids=list(range(8)),
-            outer_size=2,
-            ring_size=2,
-            uly_size=2,
-        )
-
-    # 3. tpu_ring_flash_attention enforces the active runtime validation state.
-    import jax.sharding
-    import numpy as np
-    from torch_tpu._internal.pallas.pallas import _PallasDevice
-
-    raw_mesh = jax.sharding.Mesh(
-        np.array(
-            [
-                _PallasDevice(id=dev_id, process_index=r, device_kind="TPU7x")
-                for r, dev_id in enumerate(device_ids)
-            ],
-            dtype=object,
-        ).reshape(2, 2, 2),
-        ("batch", "ring", "uly"),
-    )
-    set_ring_cfg_validation_state(
-        {
-            "cfg_groups": unpatched_cfg,
-            "ring_groups": unpatched_ring,
-            "cfg_lane_by_rank": {0: 0, 1: 0, 2: 0, 3: 0, 4: 1, 5: 1, 6: 1, 7: 1},
-            "device_ids_by_rank": device_ids,
-        }
-    )
+    _validate_ring_mesh_ranks_cached.cache_clear()
+    _ring_ulysses_attention_op.cache_clear()
     try:
+        # 1. Mismatched ring group (e.g. stride-1 instead of stride-2) raises.
+        _patch_fake_dist_groups(
+            monkeypatch,
+            rank=0,
+            world_size=8,
+            ring_ranks=[0, 1],
+            uly_ranks=[0, 1],
+            cfg_ranks=[0, 4],
+        )
+        with pytest.raises(RingCfgLaneMismatchError, match="rank-aligned mesh"):
+            validate_ring_mesh_groups(2, 2, 2)
+
+        # 2. Mismatched Ulysses group raises.
+        _patch_fake_dist_groups(
+            monkeypatch,
+            rank=0,
+            world_size=8,
+            ring_ranks=[0, 2],
+            uly_ranks=[0, 2],
+            cfg_ranks=[0, 4],
+        )
+        with pytest.raises(RingCfgLaneMismatchError, match="rank-aligned mesh"):
+            validate_ring_mesh_groups(2, 2, 2)
+
+        # 3. Ring spanning two CFG lanes raises (even when fiber matches mesh).
+        _patch_fake_dist_groups(
+            monkeypatch,
+            rank=0,
+            world_size=8,
+            ring_ranks=[0, 2],
+            uly_ranks=[0, 1],
+            cfg_ranks=[0, 2],
+        )
+        with pytest.raises(RingCfgLaneMismatchError, match="CFG lane"):
+            validate_ring_mesh_groups(2, 2, 2)
+
+        # 4. Upstream ring group crossing CFG lanes directly raises.
+        _patch_fake_dist_groups(
+            monkeypatch,
+            rank=0,
+            world_size=8,
+            ring_ranks=[0, 4],
+            uly_ranks=[0, 1],
+            cfg_ranks=[0, 4],
+        )
+        with pytest.raises(RingCfgLaneMismatchError, match="CFG lane"):
+            validate_ring_mesh_groups(2, 2, 2)
+
+        # 5. World size mismatch raises.
+        _patch_fake_dist_groups(
+            monkeypatch,
+            rank=0,
+            world_size=4,
+            ring_ranks=[0, 2],
+            uly_ranks=[0, 1],
+            cfg_ranks=[0, 4],
+        )
+        with pytest.raises(RingCfgLaneMismatchError, match="World size"):
+            validate_ring_mesh_groups(2, 2, 2)
+
+        # 6. tpu_ring_flash_attention enforces the check before op construction.
+        _patch_fake_dist_groups(
+            monkeypatch,
+            rank=0,
+            world_size=8,
+            ring_ranks=[0, 4],
+            uly_ranks=[0, 1],
+            cfg_ranks=[0, 4],
+        )
         q = torch.randn(1, 16, 4, 16, dtype=torch.bfloat16)
-        with (
-            patch(
-                "vllm_omni_torchtpu.attention.pallas.get_pallas_mesh",
-                return_value=raw_mesh,
-            ),
-            pytest.raises(RingCfgLaneMismatchError, match="CFG lane"),
-        ):
+        with pytest.raises(RingCfgLaneMismatchError, match="CFG lane"):
             tpu_ring_flash_attention(
                 q, q, q, 0.25, ring_size=2, uly_size=2, outer_size=2, fuse_ulysses=True
             )
     finally:
-        clear_ring_cfg_validation_state()
-
-
-def test_resolve_device_ids_by_rank_raises_on_failed_query(
-    monkeypatch, _restore_parallel_state_device_order
-):
-    """A rank-local device-ID failure enters all_gather_object, then raises."""
-    from typing import Any
-
-    from vllm_omni.diffusion.distributed import parallel_state
-
-    import vllm_omni_torchtpu.patches.ring_attention as ring_patches
-
-    ring_patches._patch_parallel_state_device_order()
-    monkeypatch.setattr(ring_patches, "_CACHED_DEVICE_ID_ORDER", None)
-    monkeypatch.setattr("torch.distributed.is_initialized", lambda: True)
-    fake_world_group = SimpleNamespace(cpu_group="fake_cpu_pg")
-    monkeypatch.setattr(parallel_state, "get_world_group", lambda: fake_world_group)
-
-    # 1. Rank 2 fails its local TPU device-ID query; all 4 ranks still enter
-    # all_gather_object, then every rank raises instead of falling back to
-    # rank-ordered groups.
-    per_rank_attrs: dict[int, Any] = {
-        0: {"id": 0},
-        1: {"id": 2},
-        2: RuntimeError("device query failed on rank 2"),
-        3: {"id": 3},
-    }
-    current_rank = {"val": 0}
-    gather_participating_ranks: list[tuple[int, int | None, Any]] = []
-
-    def _fake_get_attrs():
-        entry = per_rank_attrs[current_rank["val"]]
-        if isinstance(entry, Exception):
-            raise entry
-        return entry
-
-    fake_tpu = SimpleNamespace(get_local_device_attributes=_fake_get_attrs)
-    monkeypatch.setattr(torch, "tpu", fake_tpu, raising=False)
-
-    expected_gathered: list[int | None] = [0, 2, None, 3]
-
-    def _fake_all_gather_object(object_list, obj, group=None):
-        gather_participating_ranks.append((current_rank["val"], obj, group))
-        object_list[:] = expected_gathered
-
-    monkeypatch.setattr("torch.distributed.all_gather_object", _fake_all_gather_object)
-
-    rg = parallel_state.RankGenerator(1, 2, 1, 2, 1, order="tp-sp-pp-cfg-dp")
-    for r in range(4):
-        current_rank["val"] = r
-        with pytest.raises(RuntimeError, match="get_local_device_attributes") as exc:
-            rg.get_ranks("sp")
-        assert "[0, 2, None, 3]" in str(exc.value)
-        if r == 2:
-            assert "device query failed on rank 2" in str(exc.value.__cause__)
-        else:
-            assert exc.value.__cause__ is None
-
-    assert gather_participating_ranks == [
-        (0, 0, "fake_cpu_pg"),
-        (1, 2, "fake_cpu_pg"),
-        (2, None, "fake_cpu_pg"),
-        (3, 3, "fake_cpu_pg"),
-    ]
-    assert ring_patches._CACHED_DEVICE_ID_ORDER is None
-
-    # 2. Duplicate (non-permutation) device IDs also raise on every rank.
-    expected_gathered = [0, 1, 1, 3]
-    per_rank_attrs[2] = {"id": 1}
-    gather_participating_ranks.clear()
-    for r in range(4):
-        current_rank["val"] = r
-        with pytest.raises(RuntimeError, match="not a permutation") as dup_exc:
-            ring_patches._resolve_device_ids_by_rank(4)
-        assert "[0, 1, 1, 3]" in str(dup_exc.value)
-    assert len(gather_participating_ranks) == 4
-    assert ring_patches._CACHED_DEVICE_ID_ORDER is None
-
-    # 3. Valid permutation resolves and caches device-ordered ranks across ranks.
-    expected_gathered = [0, 2, 1, 3]
-    gather_participating_ranks.clear()
-    current_rank["val"] = 0
-    resolved = ring_patches._resolve_device_ids_by_rank(4)
-    assert resolved == ([0, 2, 1, 3], [0, 2, 1, 3])
-    assert len(gather_participating_ranks) == 1
-    assert rg.get_ranks("sp") == [[0, 2], [1, 3]]
-    assert len(gather_participating_ranks) == 1
-    parallel_state.destroy_model_parallel()
-    assert ring_patches._CACHED_DEVICE_ID_ORDER is None
-
-
-@pytest.mark.parametrize(
-    ("attr_name", "expected_id"),
-    [
-        ("get_local_device_attributes", 5),
-        ("_get_local_device_attributes", 7),
-        (None, None),
-    ],
-)
-def test_query_local_tpu_device_id_fallback(monkeypatch, attr_name, expected_id):
-    """_query_local_tpu_device_id checks public then private torch.tpu attr."""
-    import vllm_omni_torchtpu.patches.ring_attention as ring_patches
-
-    if attr_name is None:
-        fake_tpu = SimpleNamespace()
-    else:
-        fake_tpu = SimpleNamespace(**{attr_name: lambda: {"id": expected_id}})
-    monkeypatch.setattr(torch, "tpu", fake_tpu, raising=False)
-
-    if expected_id is None:
-        with pytest.raises(
-            AttributeError,
-            match=r"get_local_device_attributes.*_get_local_device_attributes",
-        ):
-            ring_patches._query_local_tpu_device_id()
-    else:
-        assert ring_patches._query_local_tpu_device_id() == expected_id
+        _validate_ring_mesh_ranks_cached.cache_clear()
+        _ring_ulysses_attention_op.cache_clear()
 
 
 @pytest.fixture
-def _restore_parallel_state_device_order():
-    from vllm_omni.diffusion.distributed import group_coordinator, parallel_state
-
-    import vllm_omni_torchtpu.patches.ring_attention as ring_patches
-    from vllm_omni_torchtpu.attention import (
-        get_ring_cfg_validation_state,
-        set_ring_cfg_validation_state,
-    )
-
-    orig_get_ranks = parallel_state.RankGenerator.get_ranks
-    orig_init_mp = parallel_state._initialize_model_parallel
-    orig_public_init_mp = parallel_state.initialize_model_parallel
-    orig_destroy_mp = parallel_state.destroy_model_parallel
-    orig_all_gather = group_coordinator.GroupCoordinator.all_gather
-    orig_gather = group_coordinator.GroupCoordinator.gather
-    orig_sp_init = group_coordinator.SequenceParallelGroupCoordinator.__init__
-    orig_cached = ring_patches._CACHED_DEVICE_ID_ORDER
-    orig_active = ring_patches._ACTIVE_INIT_MP_DEVICE_ORDER
-    orig_cfg_state = get_ring_cfg_validation_state()
-    try:
-        yield parallel_state, group_coordinator
-    finally:
-        parallel_state.RankGenerator.get_ranks = orig_get_ranks
-        parallel_state._initialize_model_parallel = orig_init_mp
-        parallel_state.initialize_model_parallel = orig_public_init_mp
-        parallel_state.destroy_model_parallel = orig_destroy_mp
-        group_coordinator.GroupCoordinator.all_gather = orig_all_gather
-        group_coordinator.GroupCoordinator.gather = orig_gather
-        group_coordinator.SequenceParallelGroupCoordinator.__init__ = orig_sp_init
-        ring_patches._CACHED_DEVICE_ID_ORDER = orig_cached
-        ring_patches._ACTIVE_INIT_MP_DEVICE_ORDER = orig_active
-        set_ring_cfg_validation_state(orig_cfg_state)
-
-
-@pytest.fixture
-def _restore_diffusion_ring_degree_state(_restore_parallel_state_device_order):
+def _restore_diffusion_ring_degree_state():
     from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
 
     orig_ring_degree = OmniTpuPlatform._diffusion_ring_degree
@@ -2082,426 +1898,6 @@ def test_get_diffusion_worker_cls_wraps_init_device_idempotently(
     assert len(observed_in_orig) == 7
 
 
-def test_init_device_ring_degree_one_leaves_parallel_state_unpatched(
-    _restore_diffusion_ring_degree_state,
-    _restore_parallel_state_device_order,
-):
-    import vllm_omni_torchtpu.patches.ring_attention as ring_patches
-    from vllm_omni_torchtpu.attention import get_ring_cfg_validation_state
-
-    diffusion_worker_cls, _ = _restore_diffusion_ring_degree_state
-    parallel_state, group_coordinator = _restore_parallel_state_device_order
-    marker = ring_patches._PARALLEL_DEVICE_ORDER_PATCHED
-
-    orig_calls: list[int] = []
-    diffusion_worker_cls.init_device = lambda self: orig_calls.append(
-        OmniTpuPlatform._diffusion_ring_degree
-    )
-    OmniTpuPlatform.get_diffusion_worker_cls()
-
-    fake_worker_ring1 = SimpleNamespace(
-        od_config=SimpleNamespace(parallel_config=SimpleNamespace(ring_degree=1))
-    )
-    diffusion_worker_cls.init_device(fake_worker_ring1)
-    assert orig_calls == [1]
-
-    for fn in (
-        parallel_state.RankGenerator.get_ranks,
-        parallel_state._initialize_model_parallel,
-        parallel_state.initialize_model_parallel,
-        parallel_state.destroy_model_parallel,
-        group_coordinator.GroupCoordinator.all_gather,
-        group_coordinator.GroupCoordinator.gather,
-        group_coordinator.SequenceParallelGroupCoordinator.__init__,
-    ):
-        assert not getattr(fn, marker, False)
-
-    rg = parallel_state.RankGenerator(1, 4, 1, 2, 1, order="tp-sp-pp-cfg-dp")
-    assert rg.get_ranks("sp") == [[0, 1, 2, 3], [4, 5, 6, 7]]
-    assert rg.get_ranks("cfg") == [[0, 4], [1, 5], [2, 6], [3, 7]]
-
-    # Even if the patch was installed earlier in the process with cached device IDs,
-    # a subsequent ring_degree == 1 initialize_model_parallel call keeps default layout.
-    observed_groups: dict[str, object] = {}
-
-    def _fake_orig_sp_init(
-        self, group_ranks, local_rank, torch_distributed_backend, **kwargs
-    ):
-        self.rank = 6
-        self.ranks = [6, 7, 4, 5]
-        self.ulysses_world_size = 4
-        self.ring_world_size = 1
-        self.allgather_world_size = 1
-        self.ulysses_rank = 2
-        self.ring_rank = 0
-
-    def _fake_orig_init_mp(**kwargs):
-        gen = parallel_state.RankGenerator(
-            kwargs["tensor_parallel_size"],
-            kwargs["ulysses_degree"] * kwargs["ring_degree"],
-            kwargs["pipeline_parallel_size"],
-            kwargs["cfg_parallel_size"],
-            1,
-            order="tp-sp-pp-cfg-dp",
-        )
-        observed_groups["sp"] = gen.get_ranks("sp")
-        observed_groups["cfg"] = gen.get_ranks("cfg")
-        fake_sp = object.__new__(group_coordinator.SequenceParallelGroupCoordinator)
-        group_coordinator.SequenceParallelGroupCoordinator.__init__(
-            fake_sp,
-            observed_groups["sp"],
-            0,
-            "gloo",
-            ulysses_group="u",
-            ring_group="r",
-            allgather_group="ag",
-        )
-        observed_groups["ulysses_rank"] = fake_sp.ulysses_rank
-        observed_groups["ring_rank"] = fake_sp.ring_rank
-
-    parallel_state._initialize_model_parallel = _fake_orig_init_mp
-    group_coordinator.SequenceParallelGroupCoordinator.__init__ = _fake_orig_sp_init
-    ring_patches._patch_parallel_state_device_order()
-    ring_patches._CACHED_DEVICE_ID_ORDER = (
-        8,
-        [0, 1, 4, 5, 6, 7, 2, 3],
-        [0, 1, 6, 7, 2, 3, 4, 5],
-    )
-
-    parallel_state.initialize_model_parallel(
-        cfg_parallel_size=2, ulysses_degree=4, ring_degree=1
-    )
-    assert observed_groups["sp"] == [[0, 1, 2, 3], [4, 5, 6, 7]]
-    assert observed_groups["cfg"] == [[0, 4], [1, 5], [2, 6], [3, 7]]
-    assert observed_groups["ulysses_rank"] == 2
-    assert observed_groups["ring_rank"] == 0
-    assert get_ring_cfg_validation_state() is None
-
-
-def test_sp_init_ring_degree_two_uses_device_ordered_sp_group(
-    monkeypatch,
-    _restore_parallel_state_device_order,
-):
-    import vllm_omni_torchtpu.patches.ring_attention as ring_patches
-    from vllm_omni_torchtpu.attention import (
-        compute_device_id_group_layout,
-        ranks_ordered_by_device_id,
-    )
-
-    parallel_state, group_coordinator = _restore_parallel_state_device_order
-    device_ids = [0, 1, 4, 5, 6, 7, 2, 3]
-    layout = compute_device_id_group_layout(
-        device_ids, cfg_size=2, ring_size=2, uly_size=2
-    )
-    current_rank = {"val": 0}
-
-    def _fake_orig_sp_init(
-        self, group_ranks, local_rank, torch_distributed_backend, **kwargs
-    ):
-        # Upstream reads the c10d sub-group ranks, which follow sorted global
-        # ranks; poison them so the test sees whether the patch rewrote them.
-        self.rank = current_rank["val"]
-        self.ranks = next(g for g in group_ranks if self.rank in g)
-        self.ulysses_world_size = 2
-        self.ring_world_size = 2
-        self.allgather_world_size = 1
-        self.ulysses_rank = -1
-        self.ring_rank = -1
-
-    observed: dict[int, tuple[list[int], list[int], int, int]] = {}
-
-    def _fake_orig_init_mp(**kwargs):
-        gen = parallel_state.RankGenerator(
-            kwargs["tensor_parallel_size"],
-            kwargs["ulysses_degree"] * kwargs["ring_degree"],
-            kwargs["pipeline_parallel_size"],
-            kwargs["cfg_parallel_size"],
-            1,
-            order="tp-sp-pp-cfg-dp",
-        )
-        sp_groups = gen.get_ranks("sp")
-        assert sp_groups == layout["sp_groups"] == [[0, 1, 6, 7], [2, 3, 4, 5]]
-        for rank in range(8):
-            current_rank["val"] = rank
-            fake_sp = object.__new__(group_coordinator.SequenceParallelGroupCoordinator)
-            group_coordinator.SequenceParallelGroupCoordinator.__init__(
-                fake_sp,
-                sp_groups,
-                0,
-                "gloo",
-                ulysses_group="u",
-                ring_group="r",
-                allgather_group="ag",
-            )
-            observed[rank] = (
-                fake_sp.ulysses_ranks,
-                fake_sp.ring_ranks,
-                fake_sp.ulysses_rank,
-                fake_sp.ring_rank,
-            )
-
-    parallel_state._initialize_model_parallel = _fake_orig_init_mp
-    group_coordinator.SequenceParallelGroupCoordinator.__init__ = _fake_orig_sp_init
-    ring_patches._patch_parallel_state_device_order()
-    monkeypatch.setattr("torch.distributed.is_initialized", lambda: True)
-    monkeypatch.setattr("torch.distributed.get_world_size", lambda: len(device_ids))
-    monkeypatch.setattr(
-        ring_patches,
-        "_resolve_device_ids_by_rank",
-        lambda ws: (device_ids, ranks_ordered_by_device_id(device_ids)),
-    )
-
-    parallel_state.initialize_model_parallel(
-        cfg_parallel_size=2, ring_degree=2, ulysses_degree=2
-    )
-
-    # SP group [0, 1, 6, 7]: Ulysses pairs are consecutive, ring pairs stride 2.
-    assert observed[0] == ([0, 1], [0, 6], 0, 0)
-    assert observed[1] == ([0, 1], [1, 7], 1, 0)
-    assert observed[6] == ([6, 7], [0, 6], 0, 1)
-    assert observed[7] == ([6, 7], [1, 7], 1, 1)
-    assert observed[4] == ([4, 5], [2, 4], 0, 1)
-    for rank, (uly_ranks, ring_ranks, uly_idx, ring_idx) in observed.items():
-        assert uly_ranks in layout["ulysses_groups"]
-        assert ring_ranks in layout["ring_groups"]
-        assert uly_ranks[uly_idx] == rank
-        assert ring_ranks[ring_idx] == rank
-
-
-def test_init_device_ring_degree_two_installs_device_order_patch_once(
-    _restore_diffusion_ring_degree_state,
-    _restore_parallel_state_device_order,
-):
-    from vllm_omni.diffusion.worker import diffusion_worker
-
-    import vllm_omni_torchtpu.patches.ring_attention as ring_patches
-
-    diffusion_worker_cls, _ = _restore_diffusion_ring_degree_state
-    parallel_state, group_coordinator = _restore_parallel_state_device_order
-    marker = ring_patches._PARALLEL_DEVICE_ORDER_PATCHED
-
-    patched_during_orig: list[tuple[bool, bool, bool]] = []
-    mp_calls: list[int] = []
-
-    def _fake_orig_init_mp(**kwargs):
-        mp_calls.append(kwargs["ring_degree"])
-
-    parallel_state._initialize_model_parallel = _fake_orig_init_mp
-
-    def _fake_orig_init_device(self):
-        patched_during_orig.append(
-            (
-                getattr(parallel_state.RankGenerator.get_ranks, marker, False),
-                getattr(parallel_state._initialize_model_parallel, marker, False),
-                getattr(group_coordinator.GroupCoordinator.gather, marker, False),
-            )
-        )
-        # Exercise the exact by-name binding imported by diffusion_worker.py.
-        diffusion_worker.initialize_model_parallel(
-            cfg_parallel_size=2,
-            ulysses_degree=2,
-            ring_degree=self.od_config.parallel_config.ring_degree,
-        )
-
-    diffusion_worker_cls.init_device = _fake_orig_init_device
-    OmniTpuPlatform.get_diffusion_worker_cls()
-
-    fake_worker_ring2 = SimpleNamespace(
-        od_config=SimpleNamespace(parallel_config=SimpleNamespace(ring_degree=2))
-    )
-    diffusion_worker_cls.init_device(fake_worker_ring2)
-
-    first_refs = (
-        parallel_state.RankGenerator.get_ranks,
-        parallel_state._initialize_model_parallel,
-        parallel_state.destroy_model_parallel,
-        group_coordinator.GroupCoordinator.all_gather,
-        group_coordinator.GroupCoordinator.gather,
-        group_coordinator.SequenceParallelGroupCoordinator.__init__,
-    )
-    assert all(getattr(fn, marker, False) for fn in first_refs)
-    assert patched_during_orig == [(True, True, True)]
-    assert mp_calls == [2]
-
-    OmniTpuPlatform.get_diffusion_worker_cls()
-    diffusion_worker_cls.init_device(fake_worker_ring2)
-
-    second_refs = (
-        parallel_state.RankGenerator.get_ranks,
-        parallel_state._initialize_model_parallel,
-        parallel_state.destroy_model_parallel,
-        group_coordinator.GroupCoordinator.all_gather,
-        group_coordinator.GroupCoordinator.gather,
-        group_coordinator.SequenceParallelGroupCoordinator.__init__,
-    )
-    for fn1, fn2 in zip(first_refs, second_refs):
-        assert fn1 is fn2
-    assert patched_during_orig == [(True, True, True), (True, True, True)]
-    assert mp_calls == [2, 2]
-
-
-def test_non_ascending_group_raises_early_and_valid_host_layouts_pass(
-    monkeypatch,
-    _restore_parallel_state_device_order,
-):
-    import vllm_omni_torchtpu.patches.ring_attention as ring_patches
-    from vllm_omni_torchtpu.attention import ranks_ordered_by_device_id
-
-    parallel_state, _ = _restore_parallel_state_device_order
-    orig_calls: list[dict[str, object]] = []
-    parallel_state._initialize_model_parallel = lambda **kw: orig_calls.append(kw)
-    ring_patches._patch_parallel_state_device_order()
-    monkeypatch.setattr("torch.distributed.is_initialized", lambda: True)
-    monkeypatch.setattr("torch.distributed.get_world_size", lambda: 8)
-
-    # 1. Non-ascending ulysses group [1, 0] raises before orig_init_mp.
-    bad_dev_ids = [1, 0, 4, 5, 6, 7, 2, 3]
-    monkeypatch.setattr(
-        ring_patches,
-        "_resolve_device_ids_by_rank",
-        lambda ws: (bad_dev_ids, ranks_ordered_by_device_id(bad_dev_ids)),
-    )
-    with pytest.raises(RuntimeError) as exc_info:
-        parallel_state.initialize_model_parallel(
-            cfg_parallel_size=2, ring_degree=2, ulysses_degree=2
-        )
-    msg = str(exc_info.value)
-    assert "[1, 0, 4, 5, 6, 7, 2, 3]" in msg
-    assert "[1, 0, 6, 7, 2, 3, 4, 5]" in msg
-    assert "[1, 0]" in msg
-    assert orig_calls == []
-
-    # 2. Non-ascending tp / pp groups also raise before orig_init_mp.
-    with pytest.raises(RuntimeError) as tp_exc:
-        parallel_state.initialize_model_parallel(
-            cfg_parallel_size=2,
-            ring_degree=2,
-            ulysses_degree=1,
-            tensor_parallel_size=2,
-        )
-    assert "[1, 0]" in str(tp_exc.value)
-    assert "[1, 0, 4, 5, 6, 7, 2, 3]" in str(tp_exc.value)
-    assert orig_calls == []
-
-    host_dev_ids = [0, 1, 4, 5, 6, 7, 2, 3]
-    monkeypatch.setattr(
-        ring_patches,
-        "_resolve_device_ids_by_rank",
-        lambda ws: (host_dev_ids, ranks_ordered_by_device_id(host_dev_ids)),
-    )
-    with pytest.raises(RuntimeError) as pp_exc:
-        parallel_state.initialize_model_parallel(
-            cfg_parallel_size=1,
-            ring_degree=2,
-            ulysses_degree=2,
-            pipeline_parallel_size=2,
-        )
-    assert "[6, 4]" in str(pp_exc.value)
-    assert "[0, 1, 4, 5, 6, 7, 2, 3]" in str(pp_exc.value)
-    assert orig_calls == []
-
-    # 3. Host mapping [0, 1, 4, 5, 6, 7, 2, 3] with c2r2u2, c2r4u1, and c1r2u4 passes.
-    parallel_state.initialize_model_parallel(
-        cfg_parallel_size=2, ring_degree=2, ulysses_degree=2
-    )
-    parallel_state.initialize_model_parallel(
-        cfg_parallel_size=2, ring_degree=4, ulysses_degree=1
-    )
-    parallel_state.initialize_model_parallel(
-        cfg_parallel_size=1, ring_degree=2, ulysses_degree=4
-    )
-    assert len(orig_calls) == 3
-
-
-def test_group_coordinator_gather_reorders_unsorted_group(
-    _restore_parallel_state_device_order,
-):
-    import vllm_omni_torchtpu.patches.ring_attention as ring_patches
-
-    _, group_coordinator = _restore_parallel_state_device_order
-    ring_patches._patch_parallel_state_device_order()
-
-    # Use a 3-cycle [6, 2, 4] (sorted [2, 4, 6]) so order != inverse(order).
-    t_r2 = torch.tensor([[20.0, 21.0]])
-    t_r4 = torch.tensor([[40.0, 41.0]])
-    t_r6 = torch.tensor([[60.0, 61.0]])
-    observed_dsts: list[int] = []
-
-    def _fake_dist_gather(tensor, gather_list=None, dst=0, group=None):
-        observed_dsts.append(dst)
-        if gather_list is not None:
-            for slot, src_t in zip(gather_list, (t_r2, t_r4, t_r6)):
-                slot.copy_(src_t)
-
-    with patch("torch.distributed.gather", side_effect=_fake_dist_gather):
-        gc_dst0 = SimpleNamespace(
-            ranks=[6, 2, 4],
-            world_size=3,
-            rank_in_group=0,
-            device_group="cfg_pg",
-        )
-        out_dim_neg1 = group_coordinator.GroupCoordinator.gather(
-            gc_dst0, t_r6, dst=0, dim=-1
-        )
-        assert out_dim_neg1 is not None
-        assert torch.equal(out_dim_neg1, torch.cat([t_r6, t_r2, t_r4], dim=-1))
-
-        out_dim0 = group_coordinator.GroupCoordinator.gather(
-            gc_dst0, t_r6, dst=0, dim=0
-        )
-        assert out_dim0 is not None
-        assert torch.equal(out_dim0, torch.cat([t_r6, t_r2, t_r4], dim=0))
-
-        gc_dst2 = SimpleNamespace(
-            ranks=[6, 2, 4],
-            world_size=3,
-            rank_in_group=2,
-            device_group="cfg_pg",
-        )
-        out_dst2 = group_coordinator.GroupCoordinator.gather(
-            gc_dst2, t_r4, dst=2, dim=0
-        )
-        assert out_dst2 is not None
-        assert torch.equal(out_dst2, torch.cat([t_r6, t_r2, t_r4], dim=0))
-
-        gc_non_dst = SimpleNamespace(
-            ranks=[6, 2, 4],
-            world_size=3,
-            rank_in_group=1,
-            device_group="cfg_pg",
-        )
-        assert (
-            group_coordinator.GroupCoordinator.gather(gc_non_dst, t_r2, dst=0, dim=0)
-            is None
-        )
-        assert observed_dsts == [6, 6, 4, 6]
-
-        # Sorted group passes through unchanged without reordering.
-        gc_sorted = SimpleNamespace(
-            ranks=[2, 4, 6],
-            world_size=3,
-            rank_in_group=0,
-            device_group="cfg_pg",
-        )
-        out_sorted = group_coordinator.GroupCoordinator.gather(
-            gc_sorted, t_r2, dst=0, dim=0
-        )
-        assert out_sorted is not None
-        assert torch.equal(out_sorted, torch.cat([t_r2, t_r4, t_r6], dim=0))
-
-    # Empty chunk dimension does not fail on split(0).
-    with patch(
-        "torch.distributed.gather",
-        side_effect=lambda tensor, gather_list=None, dst=0, group=None: None,
-    ):
-        empty_in = torch.empty((2, 0), dtype=torch.float32)
-        out_empty = group_coordinator.GroupCoordinator.gather(
-            gc_dst0, empty_in, dst=0, dim=-1
-        )
-        assert out_empty is not None
-        assert out_empty.shape == (2, 0)
-
-
 def test_can_fuse_tpu_ring_ulysses_requires_strict_ulysses_mode(monkeypatch):
     from vllm_omni.diffusion.forward_context import set_forward_context
 
@@ -2565,50 +1961,3 @@ def test_non_ring_attention_layer_skips_ring_dispatch_work(monkeypatch):
         monkeypatch.setattr(layer, "_get_active_parallel_strategy", _fail)
         monkeypatch.setattr(layer, "_with_kv_cache_dtype", _fail)
         assert layer._forward_impl(q, q, q) == "fallback"
-
-
-def test_group_coordinator_methods_are_audited_for_reorder():
-    """Fail when vLLM-Omni adds a GroupCoordinator method nobody audited.
-
-    With ring_degree > 1 the cfg/dp groups can list ranks out of ascending order
-    (for example [6, 4]) while torch.distributed.new_group sorts them. Every
-    method in ``order_safe`` maps a group-local src/dst through ``self.ranks`` or
-    does not depend on member order. ``all_gather`` and ``gather`` return data in
-    sorted c10d order and are reordered by ``_patch_parallel_state_device_order``.
-    """
-    from vllm_omni.diffusion.distributed import group_coordinator
-
-    order_safe = {
-        "first_rank",
-        "last_rank",
-        "is_first_rank",
-        "is_last_rank",
-        "next_rank",
-        "prev_rank",
-        "group_next_rank",
-        "group_prev_rank",
-        "skip_rank",
-        "group_skip_rank",
-        "all_reduce",
-        "broadcast",
-        "broadcast_object",
-        "broadcast_object_list",
-        "send_object",
-        "recv_object",
-        "broadcast_tensor_dict",
-        "isend_tensor_dict",
-        "irecv_tensor_dict",
-        "send_tensor_dict",
-        "recv_tensor_dict",
-        "barrier",
-        "send",
-        "recv",
-        "destroy",
-    }
-    reordered = {"all_gather", "gather"}
-    members = {
-        name
-        for name, attr in vars(group_coordinator.GroupCoordinator).items()
-        if not name.startswith("__") and (callable(attr) or isinstance(attr, property))
-    }
-    assert members == order_safe | reordered

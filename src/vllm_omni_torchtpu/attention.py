@@ -23,7 +23,6 @@ selects the StableHLO SDPA lowering.
 
 import functools
 import math
-from collections.abc import Mapping, Sequence
 from contextlib import nullcontext
 from functools import cache as run_once
 from typing import Any
@@ -50,225 +49,58 @@ class RingCfgLaneMismatchError(RuntimeError):
     """Raised when ring attention partners do not belong to the same CFG lane."""
 
 
-_RUNTIME_RING_CFG_STATE: dict[str, Any] | None = None
-
-
-def set_ring_cfg_validation_state(state: dict[str, Any] | None) -> None:
-    """Records runtime CFG/ring group layout for same-CFG-lane validation."""
-    global _RUNTIME_RING_CFG_STATE
-    _RUNTIME_RING_CFG_STATE = state
-    _ring_ulysses_attention_op.cache_clear()
-
-
-def get_ring_cfg_validation_state() -> dict[str, Any] | None:
-    """Returns the active runtime CFG/ring group layout state, if any."""
-    return _RUNTIME_RING_CFG_STATE
-
-
-def clear_ring_cfg_validation_state() -> None:
-    """Clears any cached runtime CFG/ring group layout state."""
-    global _RUNTIME_RING_CFG_STATE
-    _RUNTIME_RING_CFG_STATE = None
-    _ring_ulysses_attention_op.cache_clear()
-
-
-def ranks_ordered_by_device_id(device_ids_by_rank: Sequence[int]) -> list[int]:
-    """Returns global ranks ordered by ascending PJRT device ID 0..N-1."""
-    device_ids = [int(d) for d in device_ids_by_rank]
-    n = len(device_ids)
-    if sorted(device_ids) != list(range(n)):
-        raise ValueError(
-            f"device_ids_by_rank {device_ids} is not a permutation of 0..{n - 1}"
-        )
-    return [r for _, r in sorted((dev_id, r) for r, dev_id in enumerate(device_ids))]
-
-
-def _orthogonal_position_groups(
-    sizes: tuple[int, int, int, int, int], axis_index: int
-) -> list[list[int]]:
-    """Builds orthogonal position groups for (tp, sp, pp, cfg, dp)."""
-    grid = np.arange(int(np.prod(sizes)), dtype=np.int64).reshape(sizes, order="F")
-    moved = np.moveaxis(grid, axis_index, -1)
-    return [list(map(int, row)) for row in moved.reshape(-1, sizes[axis_index])]
-
-
-def compute_device_id_group_layout(
-    device_ids_by_rank: Sequence[int],
-    *,
-    cfg_size: int = 1,
-    ring_size: int = 1,
-    uly_size: int = 1,
-    tp_size: int = 1,
-    pp_size: int = 1,
-    dp_size: int | None = None,
-    use_ulysses_low: bool = True,
-) -> dict[str, Any]:
-    """Computes vLLM-Omni parallel group rank lists laid out by PJRT device ID."""
-    world_size = len(device_ids_by_rank)
-    sp_size = ring_size * uly_size
-    non_dp = tp_size * sp_size * pp_size * cfg_size
-    if world_size % non_dp != 0:
-        raise ValueError(
-            f"world_size ({world_size}) is not divisible by non_dp ({non_dp})"
-        )
-    resolved_dp = (world_size // non_dp) if dp_size is None else dp_size
-    if resolved_dp * non_dp != world_size:
-        raise ValueError(
-            f"dp_size ({resolved_dp}) * non_dp ({non_dp}) != world_size ({world_size})"
-        )
-    ranks_by_dev = ranks_ordered_by_device_id(device_ids_by_rank)
-    sizes = (tp_size, sp_size, pp_size, cfg_size, resolved_dp)
-
-    def _map_axis(axis_idx: int) -> list[list[int]]:
-        return [
-            [ranks_by_dev[pos] for pos in group]
-            for group in _orthogonal_position_groups(sizes, axis_idx)
-        ]
-
-    tp_groups = _map_axis(0)
-    sp_groups = _map_axis(1)
-    pp_groups = _map_axis(2)
-    cfg_groups = _map_axis(3)
-    dp_groups = _map_axis(4)
-
-    ulysses_groups: list[list[int]] = []
-    ring_groups: list[list[int]] = []
-    for group_ranks in sp_groups:
-        if use_ulysses_low:
-            for i in range(ring_size):
-                ulysses_groups.append(
-                    list(group_ranks[i * uly_size : (i + 1) * uly_size])
-                )
-            for i in range(uly_size):
-                ring_groups.append(list(group_ranks[i::uly_size]))
-        else:
-            for i in range(uly_size):
-                ring_groups.append(
-                    list(group_ranks[i * ring_size : (i + 1) * ring_size])
-                )
-            for i in range(ring_size):
-                ulysses_groups.append(list(group_ranks[i::ring_size]))
-
-    cfg_lane_by_rank: dict[int, int] = {}
-    for cfg_group in cfg_groups:
-        for lane_idx, r in enumerate(cfg_group):
-            cfg_lane_by_rank[int(r)] = lane_idx
-
-    return {
-        "device_ids_by_rank": [int(d) for d in device_ids_by_rank],
-        "ranks_by_device_id": ranks_by_dev,
-        "cfg_groups": cfg_groups,
-        "sp_groups": sp_groups,
-        "ulysses_groups": ulysses_groups,
-        "ring_groups": ring_groups,
-        "dp_groups": dp_groups,
-        "pp_groups": pp_groups,
-        "tp_groups": tp_groups,
-        "cfg_lane_by_rank": cfg_lane_by_rank,
-    }
-
-
-def validate_ring_cfg_lanes(
-    *,
-    cfg_groups: Sequence[Sequence[int]] | None = None,
-    ring_groups: Sequence[Sequence[int]] | None = None,
-    cfg_lane_by_rank: Mapping[int, int] | Sequence[int] | None = None,
-    device_ids_by_rank: Sequence[int] | None = None,
-    mesh_device_ids: Any | None = None,
-    outer_size: int | None = None,
-    ring_size: int | None = None,
-    uly_size: int | None = None,
+@functools.cache
+def _validate_ring_mesh_ranks_cached(
+    outer_size: int, ring_size: int, uly_size: int
 ) -> None:
-    """Verifies that every ring partner belongs to the same CFG lane."""
-    lane_map: dict[int, int] = {}
-    if cfg_lane_by_rank is not None:
-        if isinstance(cfg_lane_by_rank, Mapping):
-            lane_map = {int(r): int(lane) for r, lane in cfg_lane_by_rank.items()}
-        else:
-            lane_map = {r: int(lane) for r, lane in enumerate(cfg_lane_by_rank)}
-    elif cfg_groups is not None:
-        for cfg_group in cfg_groups:
-            for lane_idx, r in enumerate(cfg_group):
-                lane_map[int(r)] = lane_idx
+    from vllm_omni.diffusion.distributed import parallel_state as ps
 
-    if ring_groups is not None and lane_map:
-        for ring_group in ring_groups:
-            group_list = [int(r) for r in ring_group]
-            lanes = [lane_map[r] for r in group_list]
-            if len(set(lanes)) > 1:
-                raise RingCfgLaneMismatchError(
-                    f"Ring partners {group_list} span multiple CFG lanes {lanes}; "
-                    "every ring partner must be in the same CFG lane."
-                )
-
-    if mesh_device_ids is not None and device_ids_by_rank is not None and lane_map:
-        dev_ids = [int(d) for d in device_ids_by_rank]
-        rank_for_dev = {dev_id: r for r, dev_id in enumerate(dev_ids)}
-        if hasattr(mesh_device_ids, "devices"):
-            grid_objs = mesh_device_ids.devices
-            mesh_shape = grid_objs.shape
-            flat_mesh_devs = [int(d.id) for d in grid_objs.flat]
-        else:
-            arr = np.asarray(mesh_device_ids)
-            flat_mesh_devs = [
-                int(x.id) if hasattr(x, "id") else int(x) for x in arr.flat
-            ]
-            mesh_shape = arr.shape if arr.ndim == 3 else None
-
-        if mesh_shape is None:
-            if outer_size is None or ring_size is None or uly_size is None:
-                raise ValueError(
-                    "outer_size, ring_size, and uly_size are required when "
-                    "mesh_device_ids is flat"
-                )
-            mesh_shape = (outer_size, ring_size, uly_size)
-
-        grid = np.asarray(flat_mesh_devs, dtype=np.int64).reshape(mesh_shape)
-        b_dim, r_dim, u_dim = mesh_shape
-        ring_lookup: dict[int, list[int]] = {}
-        if ring_groups is not None:
-            for rg in ring_groups:
-                rg_list = [int(r) for r in rg]
-                for r in rg_list:
-                    ring_lookup[r] = rg_list
-
-        for b_idx in range(b_dim):
-            for u_idx in range(u_dim):
-                fiber_devs = [int(grid[b_idx, r_idx, u_idx]) for r_idx in range(r_dim)]
-                fiber_ranks = [rank_for_dev[d] for d in fiber_devs]
-                fiber_lanes = [lane_map[r] for r in fiber_ranks]
-                if len(set(fiber_lanes)) > 1:
-                    raise RingCfgLaneMismatchError(
-                        f"Mesh ring fiber (batch={b_idx}, uly={u_idx}) with device IDs "
-                        f"{fiber_devs} maps to ranks {fiber_ranks} across mismatched "
-                        f"CFG lanes {fiber_lanes}; every ring partner must be in the "
-                        "same CFG lane."
-                    )
-                if ring_lookup and fiber_ranks[0] in ring_lookup:
-                    expected = ring_lookup[fiber_ranks[0]]
-                    if fiber_ranks != expected:
-                        raise RingCfgLaneMismatchError(
-                            f"Mesh ring fiber (batch={b_idx}, uly={u_idx}) with device "
-                            f"IDs {fiber_devs} maps to ranks {fiber_ranks}, which does "
-                            f"not match distributed ring group {expected}."
-                        )
-
-
-def _get_device_ordered_pallas_mesh(
-    axis_names: tuple[str, ...],
-    mesh_shape: tuple[int, ...],
-) -> jax.sharding.Mesh:
-    """Builds the Pallas JAX mesh with devices sorted by ascending device ID."""
-    raw_mesh = pallas.get_pallas_mesh(axis_names=axis_names, mesh_shape=mesh_shape)
-    flat_devices = list(raw_mesh.devices.flat)
-    sorted_devices = sorted(flat_devices, key=lambda d: int(d.id))
-    device_ids = [int(d.id) for d in sorted_devices]
-    if device_ids != list(range(len(sorted_devices))):
-        raise ValueError(
-            f"Pallas mesh device IDs {device_ids} are not 0..{len(sorted_devices) - 1}"
+    rank = int(torch.distributed.get_rank())
+    world = int(torch.distributed.get_world_size())
+    if world != outer_size * ring_size * uly_size:
+        raise RingCfgLaneMismatchError(
+            f"World size {world} does not match ring mesh shape "
+            f"({outer_size}, {ring_size}, {uly_size})."
         )
-    devices_grid = np.array(sorted_devices, dtype=object).reshape(mesh_shape)
-    return jax.sharding.Mesh(devices_grid, axis_names, axis_types=raw_mesh.axis_types)
+    sp_group = ps.get_sp_group()
+    ring_ranks = [
+        int(r) for r in torch.distributed.get_process_group_ranks(sp_group.ring_group)
+    ]
+    uly_ranks = [
+        int(r)
+        for r in torch.distributed.get_process_group_ranks(sp_group.ulysses_group)
+    ]
+    mesh = np.arange(world).reshape(outer_size, ring_size, uly_size)
+    b_idx, r_idx, u_idx = np.unravel_index(rank, mesh.shape)
+    ring_fiber = mesh[b_idx, :, u_idx].tolist()
+    uly_fiber = mesh[b_idx, r_idx, :].tolist()
+    if ps.is_cfg_group_initialized():
+        cfg_ranks = [int(r) for r in ps.get_cfg_group().ranks]
+        overlap = sorted(
+            ((set(ring_ranks) | set(ring_fiber)) & set(cfg_ranks)) - {rank}
+        )
+        if overlap:
+            raise RingCfgLaneMismatchError(
+                f"Rank {rank} ring partners {ring_ranks} (mesh fiber {ring_fiber}) "
+                f"span multiple CFG lanes (overlap CFG group {cfg_ranks} on {overlap})."
+            )
+    if ring_ranks != ring_fiber or uly_ranks != uly_fiber:
+        raise RingCfgLaneMismatchError(
+            f"Rank {rank} distributed SP groups (ring={ring_ranks}, uly={uly_ranks}) "
+            f"do not match rank-aligned mesh ({outer_size}, {ring_size}, {uly_size}) "
+            f"fibers (ring={ring_fiber}, uly={uly_fiber})."
+        )
+
+
+def validate_ring_mesh_groups(outer_size: int, ring_size: int, uly_size: int) -> None:
+    """Checks that upstream ring/Ulysses/CFG groups match the rank-aligned mesh."""
+    if ring_size <= 1 or not torch.distributed.is_initialized():
+        return
+    from vllm_omni.diffusion.distributed import parallel_state as ps
+
+    if getattr(ps, "_SP", None) is None:
+        return
+    _validate_ring_mesh_ranks_cached(outer_size, ring_size, uly_size)
 
 
 class TpuSDPAImpl(SDPAImpl):
@@ -423,21 +255,11 @@ def _ring_ulysses_attention_op(
     fuse_ulysses: bool,
 ):
     """Builds the torch custom op wrapping the 2D Ring-Ulysses Pallas kernel."""
-    mesh = _get_device_ordered_pallas_mesh(
+    validate_ring_mesh_groups(outer_size, ring_size, uly_size)
+    mesh = pallas.get_pallas_mesh(
         axis_names=("batch", "ring", "uly"),
         mesh_shape=(outer_size, ring_size, uly_size),
     )
-    if _RUNTIME_RING_CFG_STATE is not None and ring_size > 1:
-        validate_ring_cfg_lanes(
-            cfg_groups=_RUNTIME_RING_CFG_STATE.get("cfg_groups"),
-            ring_groups=_RUNTIME_RING_CFG_STATE.get("ring_groups"),
-            cfg_lane_by_rank=_RUNTIME_RING_CFG_STATE.get("cfg_lane_by_rank"),
-            device_ids_by_rank=_RUNTIME_RING_CFG_STATE.get("device_ids_by_rank"),
-            mesh_device_ids=mesh,
-            outer_size=outer_size,
-            ring_size=ring_size,
-            uly_size=uly_size,
-        )
     spec = PartitionSpec("batch", "ring", "uly", None, None, None, None)
     uly_axis = "uly" if fuse_ulysses else None
 
