@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import os
+import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -33,6 +34,7 @@ from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import (
     ColumnParallelGELU,
     WanSelfAttention,
 )
+from vllm_omni.diffusion.worker import input_batch
 from vllm_omni.diffusion.worker.diffusion_worker import WorkerProc
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
@@ -58,6 +60,16 @@ from vllm_omni_torchtpu.patches import (
     apply_omni_model_specific_patches,
     apply_omni_tpu_patches,
 )
+from vllm_omni_torchtpu.patches import qwen_image as qwen_image_patches
+from vllm_omni_torchtpu.patches.qwen_image import (
+    _QWEN_ENCODER_MASK_CACHE_MAXSIZE,
+    _QWEN_IMAGE_FORWARD_PARAMS,
+    _QWEN_IMAGE_MASK_ONCE_PATCHED,
+    _QWEN_INPUT_BATCH_REFRESH_PATCHED,
+    _STEP_ENTRY_FLUSH_HOOK_REGISTERED,
+    _patch_qwen_image_mask_once,
+    _resolve_qwen_encoder_mask,
+)
 from vllm_omni_torchtpu.patches.wan_vae_multichip import (
     _patch_wan_vae_halo_allgather,
     apply_wan_vae_multichip_patches,
@@ -80,6 +92,10 @@ _UPSTREAM_SDPA_FORWARD = SDPAImpl.forward
 _UPSTREAM_ROPE_FORWARD = ltx2_transformer.LTX2AudioVideoRotaryPosEmbed.forward
 _UPSTREAM_APPLY_SPLIT_ROTARY_EMB = ltx2_transformer.apply_split_rotary_emb
 _UPSTREAM_RESTORE_BWE_FILTER = ltx2_runtime._restore_ltx_bwe_resampler_filter
+_UPSTREAM_QWEN_IMAGE_FORWARD = (
+    qwen_image_transformer.QwenImageTransformer2DModel.forward
+)
+_UPSTREAM_INPUT_BATCH_REFRESH = input_batch.InputBatch._refresh_static_fields
 
 
 def test_register_omni_tpu_platform(monkeypatch):
@@ -498,6 +514,753 @@ def test_qwen_image_rope_txt_freqs_clone(rope_cls_name):
     assert torch.equal(txt_freqs, rope.pos_freqs[1:4])
     assert txt_freqs.dtype == torch.complex64
     assert vid_freqs.shape == (4, 64)
+
+
+def _make_dummy_qwen_image_transformer(
+    *,
+    sp_size: int = 1,
+    mask_sp_padding: bool = True,
+    zero_cond_t: bool = False,
+):
+    cls = qwen_image_transformer.QwenImageTransformer2DModel
+    model = cls.__new__(cls)
+    torch.nn.Module.__init__(model)
+    model.parallel_config = SimpleNamespace(
+        sequence_parallel_size=sp_size,
+        mask_sp_padding=mask_sp_padding,
+    )
+    model.zero_cond_t = zero_cond_t
+    model.image_rope_prepare = lambda h, img_shapes, txt_seq_lens: (
+        h + 1.0,
+        torch.ones(h.shape[1], 4, device=h.device, dtype=h.dtype),
+        torch.ones(1, 4, device=h.device, dtype=h.dtype),
+    )
+    model.txt_norm = lambda e: e
+    model.txt_in = lambda e: e + 0.5
+    model.modulate_index_prepare = lambda t, img_shapes: (
+        (torch.cat([t, t * 0], dim=0), torch.zeros(1, 4, dtype=torch.int))
+        if zero_cond_t
+        else (t, None)
+    )
+    model.time_text_embed = lambda t, h, add_cond=None: t.unsqueeze(-1).expand(
+        t.shape[0], h.shape[-1]
+    )
+
+    seen_masks: list[tuple[torch.Tensor | None, torch.Tensor | None]] = []
+
+    class _DummyBlock(torch.nn.Module):
+        def forward(
+            self,
+            *,
+            hidden_states,
+            encoder_hidden_states,
+            encoder_hidden_states_mask,
+            temb,
+            image_rotary_emb,
+            joint_attention_kwargs,
+            modulate_index,
+            hidden_states_mask,
+        ):
+            seen_masks.append((encoder_hidden_states_mask, hidden_states_mask))
+            out_h = hidden_states + temb[: hidden_states.shape[0]].unsqueeze(1)
+            if encoder_hidden_states_mask is not None:
+                out_h = out_h + encoder_hidden_states_mask.float().mean(
+                    dim=-1, keepdim=True
+                ).unsqueeze(-1)
+            if hidden_states_mask is not None:
+                out_h = out_h * hidden_states_mask.unsqueeze(-1).to(out_h.dtype)
+            return encoder_hidden_states, out_h
+
+    model.transformer_blocks = torch.nn.ModuleList([_DummyBlock(), _DummyBlock()])
+    model.norm_out = lambda h, temb: h + temb.unsqueeze(1)
+    model.proj_out = lambda h: h * 2.0
+    return model, seen_masks
+
+
+@pytest.fixture
+def qwen_mask_once(monkeypatch):
+    cls = qwen_image_transformer.QwenImageTransformer2DModel
+    monkeypatch.setattr(cls, "forward", _UPSTREAM_QWEN_IMAGE_FORWARD)
+    monkeypatch.setattr(
+        input_batch.InputBatch,
+        "_refresh_static_fields",
+        _UPSTREAM_INPUT_BATCH_REFRESH,
+    )
+    _patch_qwen_image_mask_once()
+    assert getattr(cls.forward, _QWEN_IMAGE_MASK_ONCE_PATCHED, False)
+    assert getattr(
+        input_batch.InputBatch._refresh_static_fields,
+        _QWEN_INPUT_BATCH_REFRESH_PATCHED,
+        False,
+    )
+    return cls
+
+
+@pytest.mark.parametrize("inference", [False, True], ids=["grad", "inference"])
+def test_qwen_image_mask_once_caches_encoder_mask(
+    monkeypatch, qwen_mask_once, inference
+):
+    model, seen_masks = _make_dummy_qwen_image_transformer()
+
+    # Calling _patch_qwen_image_mask_once again is a no-op.
+    patched_fn = qwen_mask_once.forward
+    patched_refresh = input_batch.InputBatch._refresh_static_fields
+    _patch_qwen_image_mask_once()
+    assert qwen_mask_once.forward is patched_fn
+    assert input_batch.InputBatch._refresh_static_fields is patched_refresh
+
+    monkeypatch.setattr(
+        qwen_image_transformer,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            sp_original_seq_len=None,
+            sp_padding_size=0,
+            split_text_embed_in_sp=True,
+        ),
+    )
+
+    all_calls = []
+    orig_tensor_all = torch.Tensor.all
+
+    def _spy_all(self, *args, **kwargs):
+        all_calls.append(int(self.data_ptr()))
+        return orig_tensor_all(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "all", _spy_all)
+
+    with torch.inference_mode(inference):
+        h = torch.randn(2, 8, 4)
+        e = torch.randn(2, 6, 4)
+        t = torch.tensor([500.0, 500.0])
+        pos_mask = torch.ones((2, 6), dtype=torch.bool)
+        neg_mask = torch.ones((2, 6), dtype=torch.bool)
+        partial_mask = torch.ones((2, 6), dtype=torch.bool)
+        partial_mask[1, 4:] = False
+
+        # 1. All-True positive & negative masks across 4 steps: .all() runs
+        # once per distinct mask tensor, blocks receive None.
+        for _ in range(4):
+            out_pos = model.forward(
+                h,
+                encoder_hidden_states=e,
+                encoder_hidden_states_mask=pos_mask,
+                timestep=t,
+            ).sample
+            out_neg = model.forward(
+                h,
+                encoder_hidden_states=e,
+                encoder_hidden_states_mask=neg_mask,
+                timestep=t,
+            ).sample
+        assert len(all_calls) == 2
+        assert all(enc_m is None and sp_m is None for enc_m, sp_m in seen_masks)
+
+        want_pos = _UPSTREAM_QWEN_IMAGE_FORWARD(
+            model,
+            h,
+            encoder_hidden_states=e,
+            encoder_hidden_states_mask=pos_mask,
+            timestep=t,
+        ).sample
+        assert torch.equal(out_pos, want_pos)
+        assert torch.equal(out_neg, want_pos)
+
+        # 2. Partial-False mask across 4 steps: wrapper resolves it once (1
+        # call) and passes partial_mask through to upstream forward (which runs
+        # its own .all() once per step, 4 calls); blocks receive partial_mask.
+        all_calls.clear()
+        seen_masks.clear()
+        for _ in range(4):
+            out_partial = model.forward(
+                h,
+                encoder_hidden_states=e,
+                encoder_hidden_states_mask=partial_mask,
+                timestep=t,
+            ).sample
+        assert len(all_calls) == 5
+        assert _resolve_qwen_encoder_mask(model, partial_mask) is partial_mask
+        assert len(all_calls) == 5
+        assert all(enc_m is partial_mask for enc_m, _ in seen_masks)
+
+        want_partial = _UPSTREAM_QWEN_IMAGE_FORWARD(
+            model,
+            h,
+            encoder_hidden_states=e,
+            encoder_hidden_states_mask=partial_mask,
+            timestep=t,
+        ).sample
+        assert torch.equal(out_partial, want_partial)
+
+    if not inference:
+        # In-place mutation of pos_mask invalidates cache: wrapper recomputes
+        # once (1 call) and passes pos_mask through to upstream (3 calls).
+        all_calls.clear()
+        seen_masks.clear()
+        pos_mask[0, -1] = False
+        for _ in range(3):
+            model.forward(
+                h,
+                encoder_hidden_states=e,
+                encoder_hidden_states_mask=pos_mask,
+                timestep=t,
+            )
+        assert len(all_calls) == 4
+        assert _resolve_qwen_encoder_mask(model, pos_mask) is pos_mask
+        assert len(all_calls) == 4
+        assert all(enc_m is pos_mask for enc_m, _ in seen_masks)
+
+
+def test_qwen_image_mask_once_inference_mode_cache_safety(monkeypatch, qwen_mask_once):
+    model, seen_masks = _make_dummy_qwen_image_transformer()
+    monkeypatch.setattr(
+        qwen_image_transformer,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            sp_original_seq_len=None,
+            sp_padding_size=0,
+            split_text_embed_in_sp=True,
+        ),
+    )
+
+    all_calls = []
+    orig_tensor_all = torch.Tensor.all
+
+    def _spy_all(self, *args, **kwargs):
+        all_calls.append(int(self.untyped_storage().data_ptr()))
+        return orig_tensor_all(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "all", _spy_all)
+
+    with torch.inference_mode():
+        h = torch.randn(2, 8, 4)
+        e = torch.randn(2, 4, 4)
+        t = torch.tensor([500.0, 500.0])
+
+        # Inference tensors raise on ._version and views have _base is None.
+        base = torch.tensor(
+            [[True, True, True, True, False, False]] * 2, dtype=torch.bool
+        )
+        assert base.is_inference()
+        with pytest.raises(RuntimeError, match="version"):
+            _ = base._version
+        assert base[:, :4]._base is None
+
+        # Fresh all-True views of the same layout hit without calling .all().
+        for _ in range(3):
+            model.forward(
+                h,
+                encoder_hidden_states=e,
+                encoder_hidden_states_mask=base[:, :4],
+                timestep=t,
+            )
+        assert len(all_calls) == 1
+        assert all(enc_m is None for enc_m, _ in seen_masks)
+
+        # Another slice on the same storage (different storage_offset, contains
+        # False) misses the cache on view_a (+1 wrapper, +1 upstream) and hits
+        # the cache on view_b (+0 wrapper, +1 upstream), forwarding each
+        # caller's exact view object.
+        seen_masks.clear()
+        view_a = base[:, 2:6]
+        view_b = base[:, 2:6]
+        assert view_a is not view_b
+        model.forward(
+            h,
+            encoder_hidden_states=e,
+            encoder_hidden_states_mask=view_a,
+            timestep=t,
+        )
+        model.forward(
+            h,
+            encoder_hidden_states=e,
+            encoder_hidden_states_mask=view_b,
+            timestep=t,
+        )
+        assert len(all_calls) == 4
+        assert seen_masks[0][0] is view_a and seen_masks[2][0] is view_b
+
+        # Bounded LRU eviction across > maxsize temporary inference tensors:
+        # live entries hold strong tensor refs so their addresses cannot be
+        # reused while cached, and cache size stays bounded.
+        for i in range(_QWEN_ENCODER_MASK_CACHE_MAXSIZE + 4):
+            tmp = torch.ones((2, 4), dtype=torch.bool)
+            if i % 2 == 1:
+                tmp[0, -1] = False
+            seen_masks.clear()
+            model.forward(
+                h,
+                encoder_hidden_states=e,
+                encoder_hidden_states_mask=tmp,
+                timestep=t,
+            )
+            want_mask = tmp if i % 2 == 1 else None
+            assert all(enc_m is want_mask for enc_m, _ in seen_masks)
+        assert len(model._tpu_encoder_mask_cache) == _QWEN_ENCODER_MASK_CACHE_MAXSIZE
+
+        # Explicit storage invalidation (resize_(0)) sets data_ptr to 0, so a
+        # freshly allocated mask cannot match the stale cache entry even if the
+        # allocator reuses the freed address.
+        resizable = torch.ones((2, 4), dtype=torch.bool)
+        all_calls.clear()
+        model.forward(
+            h,
+            encoder_hidden_states=e,
+            encoder_hidden_states_mask=resizable,
+            timestep=t,
+        )
+        assert len(all_calls) == 1
+        old_ptr = resizable.untyped_storage().data_ptr()
+        resizable.untyped_storage().resize_(0)
+        cached_tensors = [entry[0] for entry in model._tpu_encoder_mask_cache.values()]
+        assert any(t is resizable for t in cached_tensors)
+        assert resizable.untyped_storage().data_ptr() == 0
+
+        orig_storage_data_ptr = qwen_image_patches._storage_data_ptr
+        fresh = torch.zeros(2, 4, dtype=torch.bool)
+        monkeypatch.setattr(
+            qwen_image_patches,
+            "_storage_data_ptr",
+            lambda tensor: old_ptr
+            if tensor is fresh
+            else orig_storage_data_ptr(tensor),
+        )
+        seen_masks.clear()
+        model.forward(
+            h,
+            encoder_hidden_states=e,
+            encoder_hidden_states_mask=fresh,
+            timestep=t,
+        )
+        # 1 from resizable + 1 wrapper miss on fresh + 1 upstream on fresh.
+        assert len(all_calls) == 3
+        assert all(enc_m is fresh for enc_m, _ in seen_masks)
+
+
+def test_qwen_image_mask_once_wrapper_passes_resolved_mask_upstream(monkeypatch):
+    cls = qwen_image_transformer.QwenImageTransformer2DModel
+    upstream_calls: list[dict[str, object]] = []
+    sentinel = object()
+
+    def _spy_upstream(
+        self,
+        hidden_states,
+        encoder_hidden_states=None,
+        encoder_hidden_states_mask=None,
+        timestep=None,
+        img_shapes=None,
+        txt_seq_lens=None,
+        guidance=None,
+        attention_kwargs=None,
+        additional_t_cond=None,
+        return_dict=True,
+    ):
+        upstream_calls.append(
+            {
+                "self": self,
+                "hidden_states": hidden_states,
+                "encoder_hidden_states": encoder_hidden_states,
+                "encoder_hidden_states_mask": encoder_hidden_states_mask,
+                "timestep": timestep,
+                "img_shapes": img_shapes,
+                "txt_seq_lens": txt_seq_lens,
+                "guidance": guidance,
+                "attention_kwargs": attention_kwargs,
+                "additional_t_cond": additional_t_cond,
+                "return_dict": return_dict,
+            }
+        )
+        return sentinel
+
+    monkeypatch.setattr(cls, "forward", _spy_upstream)
+    monkeypatch.setattr(
+        input_batch.InputBatch,
+        "_refresh_static_fields",
+        _UPSTREAM_INPUT_BATCH_REFRESH,
+    )
+    _patch_qwen_image_mask_once()
+
+    all_calls = []
+    orig_tensor_all = torch.Tensor.all
+
+    def _spy_all(self, *args, **kwargs):
+        all_calls.append(int(self.data_ptr()))
+        return orig_tensor_all(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "all", _spy_all)
+
+    model, _ = _make_dummy_qwen_image_transformer()
+    h = torch.randn(2, 8, 4)
+    e = torch.randn(2, 6, 4)
+    t = torch.tensor([500.0, 500.0])
+    guidance = torch.tensor([3.5, 3.5])
+    img_shapes = [(1, 2, 4)]
+    txt_seq_lens = [6]
+    attention_kwargs = {"scale": 1.0}
+    additional_t_cond = torch.zeros(2, 4)
+    all_true_mask = torch.ones((2, 6), dtype=torch.bool)
+    partial_mask = torch.ones((2, 6), dtype=torch.bool)
+    partial_mask[1, 4:] = False
+
+    # 1. All-True mask is resolved once and None is passed upstream; all other
+    # arguments and the return value are forwarded unchanged.
+    for _ in range(3):
+        out = model.forward(
+            h,
+            encoder_hidden_states=e,
+            encoder_hidden_states_mask=all_true_mask,
+            timestep=t,
+            img_shapes=img_shapes,
+            txt_seq_lens=txt_seq_lens,
+            guidance=guidance,
+            attention_kwargs=attention_kwargs,
+            additional_t_cond=additional_t_cond,
+            return_dict=False,
+        )
+        assert out is sentinel
+    assert len(all_calls) == 1
+    assert len(upstream_calls) == 3
+    for call in upstream_calls:
+        assert call["self"] is model
+        assert call["hidden_states"] is h
+        assert call["encoder_hidden_states"] is e
+        assert call["encoder_hidden_states_mask"] is None
+        assert call["timestep"] is t
+        assert call["img_shapes"] is img_shapes
+        assert call["txt_seq_lens"] is txt_seq_lens
+        assert call["guidance"] is guidance
+        assert call["attention_kwargs"] is attention_kwargs
+        assert call["additional_t_cond"] is additional_t_cond
+        assert call["return_dict"] is False
+
+    # 2. Partial mask is resolved once by the wrapper and passed through
+    # unchanged on every call.
+    upstream_calls.clear()
+    all_calls.clear()
+    for _ in range(3):
+        out = model.forward(
+            h,
+            encoder_hidden_states=e,
+            encoder_hidden_states_mask=partial_mask,
+            timestep=t,
+        )
+        assert out is sentinel
+    assert len(all_calls) == 1
+    assert len(upstream_calls) == 3
+    assert all(
+        call["encoder_hidden_states_mask"] is partial_mask for call in upstream_calls
+    )
+
+    # 3. None mask skips .all() and passes None upstream.
+    upstream_calls.clear()
+    all_calls.clear()
+    model.forward(
+        h,
+        encoder_hidden_states=e,
+        encoder_hidden_states_mask=None,
+        timestep=t,
+    )
+    assert all_calls == []
+    assert upstream_calls[0]["encoder_hidden_states_mask"] is None
+
+
+def test_qwen_image_mask_once_block0_pre_hook_registered_once(
+    monkeypatch, qwen_mask_once
+):
+    model, _ = _make_dummy_qwen_image_transformer()
+    monkeypatch.setattr(
+        qwen_image_transformer,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            sp_original_seq_len=None,
+            sp_padding_size=0,
+            split_text_embed_in_sp=True,
+        ),
+    )
+
+    h = torch.randn(2, 8, 4)
+    e = torch.randn(2, 6, 4)
+    t = torch.tensor([500.0, 500.0])
+
+    block0, block1 = model.transformer_blocks[0], model.transformer_blocks[1]
+    assert len(block0._forward_pre_hooks) == 0
+    assert len(block1._forward_pre_hooks) == 0
+
+    model.forward(h, encoder_hidden_states=e, timestep=t)
+    assert len(block0._forward_pre_hooks) == 1
+    assert len(block1._forward_pre_hooks) == 0
+    assert getattr(block0, _STEP_ENTRY_FLUSH_HOOK_REGISTERED, False) is True
+
+    # Running the patch a second time and invoking forward again must not stack
+    # another pre-hook on block 0.
+    _patch_qwen_image_mask_once()
+    model.forward(h, encoder_hidden_states=e, timestep=t)
+    assert len(block0._forward_pre_hooks) == 1
+    assert len(block1._forward_pre_hooks) == 0
+
+    # Even if the class forward is re-wrapped from upstream, the block-0 marker
+    # prevents duplicate registration on an existing model.
+    monkeypatch.setattr(qwen_mask_once, "forward", _UPSTREAM_QWEN_IMAGE_FORWARD)
+    _patch_qwen_image_mask_once()
+    model.forward(h, encoder_hidden_states=e, timestep=t)
+    assert len(block0._forward_pre_hooks) == 1
+
+    # Missing or empty transformer_blocks skips hook registration without error.
+    qwen_image_patches._ensure_block0_step_entry_flush_hook(SimpleNamespace())
+    qwen_image_patches._ensure_block0_step_entry_flush_hook(
+        SimpleNamespace(transformer_blocks=None)
+    )
+    model_empty, _ = _make_dummy_qwen_image_transformer()
+    model_empty.transformer_blocks = torch.nn.ModuleList()
+    model_empty.forward(h, encoder_hidden_states=e, timestep=t)
+
+
+def test_qwen_image_mask_once_block0_pre_hook_flushes_tpu_tensors(
+    monkeypatch, qwen_mask_once
+):
+    model, _ = _make_dummy_qwen_image_transformer(
+        sp_size=4, mask_sp_padding=True, zero_cond_t=True
+    )
+    monkeypatch.setattr(
+        qwen_image_transformer,
+        "get_forward_context",
+        lambda: SimpleNamespace(
+            sp_original_seq_len=6,
+            sp_padding_size=2,
+            split_text_embed_in_sp=True,
+        ),
+    )
+
+    sync_calls: list[tuple[list[torch.Tensor], bool]] = []
+
+    def _spy_sync(tensors, *, wait=True):
+        sync_calls.append((list(tensors), wait))
+
+    monkeypatch.setattr("vllm_torchtpu.utils.synchronize_tensors", _spy_sync)
+
+    h = torch.randn(2, 8, 4)
+    e = torch.randn(2, 5, 4)
+    t = torch.tensor([250.0, 250.0])
+
+    # 1. CPU tensors: pre-hook is a no-op and synchronize_tensors is not called.
+    model.forward(h, encoder_hidden_states=e, timestep=t)
+    assert len(model.transformer_blocks[0]._forward_pre_hooks) == 1
+    assert sync_calls == []
+
+    # 2. TPU tensors end-to-end: pre-hook on block 0 flushes all step-entry
+    # tensors with wait=False exactly once per forward (not on block 1).
+    block0_kwargs: list[dict[str, object]] = []
+    orig_block0_forward = model.transformer_blocks[0].forward
+
+    def _capture_block0_forward(**kwargs):
+        block0_kwargs.append(kwargs)
+        return orig_block0_forward(**kwargs)
+
+    monkeypatch.setattr(model.transformer_blocks[0], "forward", _capture_block0_forward)
+    monkeypatch.setattr(
+        qwen_image_patches,
+        "_is_tpu_tensor",
+        lambda val: isinstance(val, torch.Tensor),
+    )
+
+    model.forward(h, encoder_hidden_states=e, timestep=t)
+    assert len(sync_calls) == 1
+    synced_tensors, wait = sync_calls[0]
+    assert wait is False
+    kw = block0_kwargs[0]
+    vid_freqs, txt_freqs = kw["image_rotary_emb"]
+    expected = [
+        kw["hidden_states"],
+        kw["encoder_hidden_states"],
+        kw["temb"],
+        vid_freqs,
+        txt_freqs,
+        kw["modulate_index"],
+        kw["hidden_states_mask"],
+    ]
+    assert all(isinstance(x, torch.Tensor) for x in expected)
+    assert len(synced_tensors) == len(expected)
+    assert all(got is want for got, want in zip(synced_tensors, expected))
+
+    # 3. Direct pre-hook checks: filters out CPU tensors and None, handles
+    # positional hidden_states and non-tuple image_rotary_emb, and is a no-op
+    # when hidden_states is not on TPU.
+    sync_calls.clear()
+    tpu_h = torch.randn(1, 4, 4)
+    cpu_e = torch.randn(1, 3, 4)
+    tpu_temb = torch.randn(1, 4)
+    tpu_vid = torch.randn(4, 4)
+    cpu_txt = torch.randn(3, 4)
+    tpu_sp_mask = torch.ones(1, 4, dtype=torch.bool)
+    tpu_ids = {id(tpu_h), id(tpu_temb), id(tpu_vid), id(tpu_sp_mask)}
+    monkeypatch.setattr(
+        qwen_image_patches,
+        "_is_tpu_tensor",
+        lambda val: isinstance(val, torch.Tensor) and id(val) in tpu_ids,
+    )
+
+    qwen_image_patches._step_entry_flush_pre_hook(
+        model.transformer_blocks[0],
+        (),
+        {
+            "hidden_states": tpu_h,
+            "encoder_hidden_states": cpu_e,
+            "temb": tpu_temb,
+            "image_rotary_emb": (tpu_vid, cpu_txt),
+            "modulate_index": None,
+            "hidden_states_mask": tpu_sp_mask,
+        },
+    )
+    assert len(sync_calls) == 1
+    assert sync_calls[0][1] is False
+    assert [id(x) for x in sync_calls[0][0]] == [
+        id(tpu_h),
+        id(tpu_temb),
+        id(tpu_vid),
+        id(tpu_sp_mask),
+    ]
+
+    sync_calls.clear()
+    qwen_image_patches._step_entry_flush_pre_hook(
+        model.transformer_blocks[0],
+        (tpu_h,),
+        {"image_rotary_emb": tpu_vid},
+    )
+    assert len(sync_calls) == 1
+    assert sync_calls[0][1] is False
+    assert [id(x) for x in sync_calls[0][0]] == [id(tpu_h), id(tpu_vid)]
+
+    sync_calls.clear()
+    qwen_image_patches._step_entry_flush_pre_hook(
+        model.transformer_blocks[0],
+        (),
+        {"hidden_states": cpu_e, "temb": tpu_temb},
+    )
+    assert sync_calls == []
+
+
+def test_qwen_image_mask_once_drift_guard(monkeypatch):
+    import inspect
+
+    cls = qwen_image_transformer.QwenImageTransformer2DModel
+    warnings_logged: list[str] = []
+    monkeypatch.setattr(
+        "vllm_omni_torchtpu.patches.qwen_image.logger.warning",
+        lambda msg, *args: warnings_logged.append(msg % args if args else msg),
+    )
+
+    # 1. Upstream forward matches expected signature.
+    assert (
+        tuple(inspect.signature(_UPSTREAM_QWEN_IMAGE_FORWARD).parameters)
+        == _QWEN_IMAGE_FORWARD_PARAMS
+    )
+    monkeypatch.setattr(cls, "forward", _UPSTREAM_QWEN_IMAGE_FORWARD)
+    _patch_qwen_image_mask_once()
+    assert getattr(cls.forward, _QWEN_IMAGE_MASK_ONCE_PATCHED, False)
+    assert warnings_logged == []
+
+    # 2. Signature drift logs a warning and leaves upstream forward in place.
+    def _drifted_sig(self, hidden_states, extra_arg=None):
+        return hidden_states
+
+    monkeypatch.setattr(cls, "forward", _drifted_sig)
+    _patch_qwen_image_mask_once()
+    assert cls.forward is _drifted_sig
+    assert not getattr(cls.forward, _QWEN_IMAGE_MASK_ONCE_PATCHED, False)
+    assert len(warnings_logged) == 1
+    assert "signature drifted" in warnings_logged[0]
+
+
+def test_qwen_image_mask_once_invalidates_on_input_batch_refresh(monkeypatch):
+    cls = qwen_image_transformer.QwenImageTransformer2DModel
+    monkeypatch.setattr(cls, "forward", _UPSTREAM_QWEN_IMAGE_FORWARD)
+    monkeypatch.setattr(qwen_image_patches, "_QWEN_MASK_EPOCH", 0)
+    monkeypatch.setattr(
+        input_batch.InputBatch,
+        "_refresh_static_fields",
+        lambda self, s: self.prompt_embeds_mask[1, 4:].fill_(False),
+    )
+    orig_refresh = input_batch.InputBatch._refresh_static_fields
+    _patch_qwen_image_mask_once()
+    patched_refresh = input_batch.InputBatch._refresh_static_fields
+    assert patched_refresh is not orig_refresh
+    assert getattr(patched_refresh, _QWEN_INPUT_BATCH_REFRESH_PATCHED, False)
+    # Applying the patch twice must not double-wrap _refresh_static_fields.
+    _patch_qwen_image_mask_once()
+    assert input_batch.InputBatch._refresh_static_fields is patched_refresh
+
+    all_calls = []
+    orig_tensor_all = torch.Tensor.all
+
+    def _spy_all(self, *args, **kwargs):
+        all_calls.append(int(self.untyped_storage().data_ptr()))
+        return orig_tensor_all(self, *args, **kwargs)
+
+    monkeypatch.setattr(torch.Tensor, "all", _spy_all)
+
+    model, _ = _make_dummy_qwen_image_transformer()
+    with torch.inference_mode():
+        buf = torch.ones(2, 6, dtype=torch.bool)
+        assert buf.is_inference()
+        # key[0] must remain the storage data pointer; epoch is appended last.
+        key = qwen_image_patches._mask_cache_key(buf)
+        assert key[0] == qwen_image_patches._storage_data_ptr(buf)
+        assert key[-1] == qwen_image_patches._QWEN_MASK_EPOCH == 0
+
+        # 1. First resolve runs .all() and returns None for an all-True mask.
+        assert _resolve_qwen_encoder_mask(model, buf) is None
+        assert len(all_calls) == 1
+
+        # 2. Second resolve at the same epoch hits the cache (no .all() sync).
+        assert _resolve_qwen_encoder_mask(model, buf) is None
+        assert len(all_calls) == 1
+
+        # 3. Patched InputBatch._refresh_static_fields bumps the epoch and
+        # refills buf in place; the next resolve misses and returns buf.
+        batch = SimpleNamespace(prompt_embeds_mask=buf)
+        input_batch.InputBatch._refresh_static_fields(batch, [])
+        assert qwen_image_patches._QWEN_MASK_EPOCH == 1
+        assert not bool(orig_tensor_all(buf))
+        assert _resolve_qwen_encoder_mask(model, buf) is buf
+        assert len(all_calls) == 2
+
+        # 4. Subsequent resolve at the new epoch hits the cache again.
+        assert _resolve_qwen_encoder_mask(model, buf) is buf
+        assert len(all_calls) == 2
+
+        # 5. Must-fail control (documents the bug the fix prevents): running
+        # the same in-place refill under inference_mode without the epoch bump
+        # leaves the cache key unchanged and returns the stale None even though
+        # control_buf now has False padding entries.
+        control_model, _ = _make_dummy_qwen_image_transformer()
+        control_buf = torch.ones(2, 6, dtype=torch.bool)
+        assert _resolve_qwen_encoder_mask(control_model, control_buf) is None
+        control_batch = SimpleNamespace(prompt_embeds_mask=control_buf)
+        orig_refresh(control_batch, [])
+        assert not bool(orig_tensor_all(control_buf))
+        assert _resolve_qwen_encoder_mask(control_model, control_buf) is None
+
+
+def test_qwen_image_mask_once_missing_input_batch_raises(monkeypatch):
+    cls = qwen_image_transformer.QwenImageTransformer2DModel
+    monkeypatch.setattr(cls, "forward", _UPSTREAM_QWEN_IMAGE_FORWARD)
+
+    with monkeypatch.context() as mp:
+        mp.delattr(input_batch.InputBatch, "_refresh_static_fields")
+        with pytest.raises(RuntimeError, match="_refresh_static_fields"):
+            _patch_qwen_image_mask_once()
+    assert cls.forward is _UPSTREAM_QWEN_IMAGE_FORWARD
+
+    with monkeypatch.context() as mp:
+        mp.delattr(input_batch, "InputBatch")
+        with pytest.raises(RuntimeError, match="InputBatch"):
+            _patch_qwen_image_mask_once()
+    assert cls.forward is _UPSTREAM_QWEN_IMAGE_FORWARD
+
+    with monkeypatch.context() as mp:
+        mp.setitem(sys.modules, "vllm_omni.diffusion.worker.input_batch", None)
+        with pytest.raises(RuntimeError, match="InputBatch"):
+            _patch_qwen_image_mask_once()
+    assert cls.forward is _UPSTREAM_QWEN_IMAGE_FORWARD
 
 
 @pytest.mark.parametrize(
