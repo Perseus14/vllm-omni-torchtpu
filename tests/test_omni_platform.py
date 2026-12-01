@@ -58,6 +58,10 @@ from vllm_omni_torchtpu.patches import (
     apply_omni_model_specific_patches,
     apply_omni_tpu_patches,
 )
+from vllm_omni_torchtpu.patches.wan_vae_multichip import (
+    _patch_wan_vae_halo_allgather,
+    apply_wan_vae_multichip_patches,
+)
 from vllm_omni_torchtpu.platform import OmniTpuPlatform
 from vllm_omni_torchtpu.rope import (
     _pair_swap_matrix,
@@ -1010,3 +1014,110 @@ def test_ltx2_split_rope_tables_reused_for_coords_views(ltx2, table_syncs, infer
 def test_supports_talker_mtp_graph_capture_disabled():
     assert OmniTpuPlatform.supports_talker_mtp_graph_capture() is False
     assert OmniTpuPlatform().supports_talker_mtp_graph_capture() is False
+
+
+def test_wan_vae_halo_allgather_patch(monkeypatch):
+    from vllm_omni.diffusion.distributed.autoencoders import wan_spatial_shard
+
+    orig_fn = getattr(
+        wan_spatial_shard,
+        "_tpu_orig_halo_exchange_p2p",
+        wan_spatial_shard._halo_exchange_p2p,
+    )
+    orig_ag = getattr(
+        wan_spatial_shard,
+        "_tpu_orig_all_gather_along_dim",
+        wan_spatial_shard.all_gather_along_dim,
+    )
+    monkeypatch.setattr(wan_spatial_shard, "_halo_exchange_p2p", orig_fn)
+    monkeypatch.setattr(wan_spatial_shard, "all_gather_along_dim", orig_ag)
+    monkeypatch.delattr(wan_spatial_shard, "_tpu_orig_halo_exchange_p2p", raising=False)
+    monkeypatch.delattr(
+        wan_spatial_shard, "_tpu_orig_all_gather_along_dim", raising=False
+    )
+
+    # Only the patch under test; monkeypatch restores both module attributes.
+    _patch_wan_vae_halo_allgather()
+    assert wan_spatial_shard._tpu_orig_halo_exchange_p2p is orig_fn
+    patched = wan_spatial_shard._halo_exchange_p2p
+    assert patched is not orig_fn
+
+    _patch_wan_vae_halo_allgather()
+    assert wan_spatial_shard._halo_exchange_p2p is patched
+    assert wan_spatial_shard._tpu_orig_halo_exchange_p2p is orig_fn
+
+
+def test_wan_vae_multichip_patches_applied(monkeypatch):
+    from vllm_omni.diffusion.distributed.autoencoders import (
+        autoencoder_kl_wan,
+        distributed_vae_executor,
+        wan_spatial_shard,
+    )
+
+    executor_cls = distributed_vae_executor.DistributedVaeExecutor
+    vae_cls = autoencoder_kl_wan.DistributedAutoencoderKLWan
+
+    orig_halo = getattr(
+        wan_spatial_shard,
+        "_tpu_orig_halo_exchange_p2p",
+        wan_spatial_shard._halo_exchange_p2p,
+    )
+    orig_ag = getattr(
+        wan_spatial_shard,
+        "_tpu_orig_all_gather_along_dim",
+        wan_spatial_shard.all_gather_along_dim,
+    )
+    orig_compute = getattr(
+        executor_cls,
+        "_tpu_orig_compute_global_padding_shape",
+        executor_cls._compute_global_padding_shape,
+    )
+    orig_gather = getattr(
+        executor_cls,
+        "_tpu_orig_gather_tensors",
+        executor_cls.gather_tensors,
+    )
+    orig_sync = getattr(
+        executor_cls,
+        "_tpu_orig_sync_final_result",
+        executor_cls._sync_final_result,
+    )
+    orig_encode = getattr(vae_cls, "_tpu_orig_encode", vae_cls._encode)
+    orig_tiled_encode = vae_cls.tiled_encode
+
+    def _clear_attr(target, name):
+        monkeypatch.setattr(target, name, None, raising=False)
+        monkeypatch.delattr(target, name)
+
+    monkeypatch.setattr(wan_spatial_shard, "_halo_exchange_p2p", orig_halo)
+    monkeypatch.setattr(wan_spatial_shard, "all_gather_along_dim", orig_ag)
+    _clear_attr(wan_spatial_shard, "_tpu_orig_halo_exchange_p2p")
+    _clear_attr(wan_spatial_shard, "_tpu_orig_all_gather_along_dim")
+
+    monkeypatch.setattr(executor_cls, "_compute_global_padding_shape", orig_compute)
+    monkeypatch.setattr(executor_cls, "gather_tensors", orig_gather)
+    monkeypatch.setattr(executor_cls, "_sync_final_result", orig_sync)
+    _clear_attr(executor_cls, "_tpu_orig_compute_global_padding_shape")
+    _clear_attr(executor_cls, "_tpu_orig_gather_tensors")
+    _clear_attr(executor_cls, "_tpu_orig_sync_final_result")
+
+    monkeypatch.setattr(vae_cls, "_encode", orig_encode)
+    _clear_attr(vae_cls, "_tpu_orig_encode")
+
+    apply_wan_vae_multichip_patches()
+
+    assert wan_spatial_shard._halo_exchange_p2p is not orig_halo
+    assert wan_spatial_shard._tpu_orig_halo_exchange_p2p is orig_halo
+    assert wan_spatial_shard.all_gather_along_dim is not orig_ag
+    assert wan_spatial_shard._tpu_orig_all_gather_along_dim is orig_ag
+
+    assert executor_cls._compute_global_padding_shape is not orig_compute
+    assert executor_cls._tpu_orig_compute_global_padding_shape is orig_compute
+    assert executor_cls.gather_tensors is not orig_gather
+    assert executor_cls._tpu_orig_gather_tensors is orig_gather
+    assert executor_cls._sync_final_result is not orig_sync
+    assert executor_cls._tpu_orig_sync_final_result is orig_sync
+
+    assert vae_cls._encode is not orig_encode
+    assert vae_cls._tpu_orig_encode is orig_encode
+    assert vae_cls.tiled_encode is orig_tiled_encode
