@@ -346,22 +346,12 @@ def _pallas_ring_attention_op(
     use_fixed_m: bool,
 ):
     """Builds the torch custom op for ICI-DMA Pallas ring attention."""
+    validate_ring_mesh_groups(outer_size, ring_size, uly_size)
     axis_names = ("batch", "ring", "uly")
-    mesh = _get_device_ordered_pallas_mesh(
+    mesh = pallas.get_pallas_mesh(
         axis_names=axis_names,
         mesh_shape=(outer_size, ring_size, uly_size),
     )
-    if _RUNTIME_RING_CFG_STATE is not None and ring_size > 1:
-        validate_ring_cfg_lanes(
-            cfg_groups=_RUNTIME_RING_CFG_STATE.get("cfg_groups"),
-            ring_groups=_RUNTIME_RING_CFG_STATE.get("ring_groups"),
-            cfg_lane_by_rank=_RUNTIME_RING_CFG_STATE.get("cfg_lane_by_rank"),
-            device_ids_by_rank=_RUNTIME_RING_CFG_STATE.get("device_ids_by_rank"),
-            mesh_device_ids=mesh,
-            outer_size=outer_size,
-            ring_size=ring_size,
-            uly_size=uly_size,
-        )
     spec = PartitionSpec("batch", "ring", "uly", None, None, None, None)
     do_fuse = bool(fuse_ulysses and uly_size > 1)
 
@@ -452,22 +442,14 @@ def _short_2d_ring_attention_op(
     scale: float,
 ):
     """Builds intra-chip Ulysses=2 + ppermute ring op for short shards."""
+    # Upstream SP has ring_world_size=ring_size and ulysses_world_size=1; check
+    # against the flattened (outer_size, ring_size, 1) ring slice.
+    validate_ring_mesh_groups(outer_size, ring_size, 1)
     axis_names = ("batch", "ring", "uly")
-    mesh = _get_device_ordered_pallas_mesh(
+    mesh = pallas.get_pallas_mesh(
         axis_names=axis_names,
         mesh_shape=(outer_size, ring_size // 2, 2),
     )
-    if _RUNTIME_RING_CFG_STATE is not None and ring_size > 1:
-        validate_ring_cfg_lanes(
-            cfg_groups=_RUNTIME_RING_CFG_STATE.get("cfg_groups"),
-            ring_groups=_RUNTIME_RING_CFG_STATE.get("ring_groups"),
-            cfg_lane_by_rank=_RUNTIME_RING_CFG_STATE.get("cfg_lane_by_rank"),
-            device_ids_by_rank=_RUNTIME_RING_CFG_STATE.get("device_ids_by_rank"),
-            mesh_device_ids=[int(d.id) for d in mesh.devices.flat],
-            outer_size=outer_size,
-            ring_size=ring_size,
-            uly_size=1,
-        )
     spec = PartitionSpec("batch", "ring", "uly", None, None, None, None)
 
     def _body(q: jax.Array, k: jax.Array, v: jax.Array) -> jax.Array:
