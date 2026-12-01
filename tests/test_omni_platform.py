@@ -3124,3 +3124,110 @@ def test_omni_ring_dispatch_and_env_knobs(monkeypatch: pytest.MonkeyPatch) -> No
         lambda: omni_attn.hardware.TpuVersion.UNKNOWN,
     )
     assert omni_attn._ici_ring_kernel_hw_supported() is False
+
+
+def test_ici_ring_ops_validate_rank_aligned_mesh(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both ICI ring ops use the raw Pallas mesh and enforce rank-only validation."""
+    import jax.sharding
+    import numpy as np
+    from torch_tpu._internal.pallas.pallas import _PallasDevice
+
+    from vllm_omni_torchtpu import attention as omni_attn
+
+    device_ids = [0, 1, 4, 5, 6, 7, 2, 3]
+    mesh_shapes: list[tuple[int, ...]] = []
+    built: list[tuple[str, list[int]]] = []
+
+    def _fake_mesh(*, axis_names: tuple[str, ...], mesh_shape: tuple[int, ...]):
+        mesh_shapes.append(mesh_shape)
+        devs = np.array(
+            [
+                _PallasDevice(id=dev_id, process_index=r, device_kind="TPU7x")
+                for r, dev_id in enumerate(device_ids)
+            ],
+            dtype=object,
+        ).reshape(mesh_shape)
+        return jax.sharding.Mesh(devs, axis_names)
+
+    class _DummyOp:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        def register_fake(self, fn: object) -> None:
+            self.fake_fn = fn
+
+    def _fake_jax_op(op_name: str, *args: object, **kwargs: object) -> _DummyOp:
+        mesh = kwargs["mesh"]
+        built.append((op_name, [int(d.id) for d in mesh.devices.flat]))
+        return _DummyOp(op_name)
+
+    monkeypatch.setattr(omni_attn.pallas, "get_pallas_mesh", _fake_mesh)
+    monkeypatch.setattr(omni_attn.pallas, "jax_op", _fake_jax_op)
+
+    def _clear_caches() -> None:
+        omni_attn._validate_ring_mesh_ranks_cached.cache_clear()
+        omni_attn._pallas_ring_attention_op.cache_clear()
+        omni_attn._short_2d_ring_attention_op.cache_clear()
+
+    _clear_caches()
+    try:
+        # 1. Valid c2r4u1 upstream groups pass for both ICI ops; _short_2d validates
+        # against the flattened (2, 4, 1) ring slice while building a (2, 2, 2) mesh.
+        queries = _patch_fake_dist_groups(
+            monkeypatch,
+            rank=0,
+            world_size=8,
+            ring_ranks=[0, 1, 2, 3],
+            uly_ranks=[0],
+            cfg_ranks=[0, 4],
+        )
+        omni_attn._pallas_ring_attention_op(2, 4, 1, False, 0.125, True)
+        omni_attn._short_2d_ring_attention_op(2, 4, 0.125)
+        assert mesh_shapes == [(2, 4, 1), (2, 2, 2)]
+        assert [ids for _, ids in built] == [device_ids, device_ids]
+        # Both ops share the cached (2, 4, 1) validation check.
+        assert queries == ["ring_pg", "uly_pg"]
+
+        # 2. Ring spanning two CFG lanes raises before mesh/op construction.
+        _clear_caches()
+        mesh_shapes.clear()
+        built.clear()
+        _patch_fake_dist_groups(
+            monkeypatch,
+            rank=0,
+            world_size=8,
+            ring_ranks=[0, 1, 2, 3],
+            uly_ranks=[0],
+            cfg_ranks=[0, 2],
+        )
+        with pytest.raises(omni_attn.RingCfgLaneMismatchError, match="CFG lane"):
+            omni_attn._pallas_ring_attention_op(2, 4, 1, False, 0.125, True)
+        with pytest.raises(omni_attn.RingCfgLaneMismatchError, match="CFG lane"):
+            omni_attn._short_2d_ring_attention_op(2, 4, 0.125)
+        assert mesh_shapes == []
+        assert built == []
+
+        # 3. Mismatched ring group raises before mesh/op construction.
+        _clear_caches()
+        _patch_fake_dist_groups(
+            monkeypatch,
+            rank=0,
+            world_size=8,
+            ring_ranks=[0, 2, 4, 6],
+            uly_ranks=[0],
+            cfg_ranks=[0, 7],
+        )
+        with pytest.raises(
+            omni_attn.RingCfgLaneMismatchError, match="rank-aligned mesh"
+        ):
+            omni_attn._pallas_ring_attention_op(2, 4, 1, False, 0.125, True)
+        with pytest.raises(
+            omni_attn.RingCfgLaneMismatchError, match="rank-aligned mesh"
+        ):
+            omni_attn._short_2d_ring_attention_op(2, 4, 0.125)
+        assert mesh_shapes == []
+        assert built == []
+    finally:
+        _clear_caches()
