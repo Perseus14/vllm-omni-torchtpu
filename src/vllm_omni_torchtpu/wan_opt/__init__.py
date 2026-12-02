@@ -58,6 +58,7 @@ _WORKER_PATCHES: tuple[tuple[str, Callable[[], bool], str], ...] = (
     ("uint8_output", env_bool("VLLM_OMNI_WAN_UINT8_OUTPUT", False), "apply"),
     ("vae_parallel", env_bool("VLLM_OMNI_WAN_VAE_PP_FIX", False), "apply"),
     ("vae_conv_pad", env_bool("VLLM_OMNI_WAN_VAE_CONV_PAD", False), "apply"),
+    ("vae_whole", env_bool("VLLM_OMNI_WAN_VAE_JAX_WHOLE", False), "apply"),
     ("host_schedule", env_bool("VLLM_OMNI_WAN_HOST_SCHEDULE", False), "apply"),
     ("ring_prep", env_bool("VLLM_OMNI_RING_FUSED_PREP", False), "apply"),
     ("mega_ffn", env_bool("VLLM_OMNI_WAN_MEGA_FFN", False), "apply"),
