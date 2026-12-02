@@ -34,6 +34,7 @@ _MAX_ROPE_VIEW_ENTRIES = 16
 _LTX2_PER_BATCH_TIMESTEP_PATCHED = "_tpu_ltx2_per_batch_timestep_patched"
 _LTX2_GUIDANCE_SIGMA_SCALAR_PATCHED = "_tpu_ltx2_guidance_sigma_scalar_patched"
 _LTX2_ASYNC_STEP_PATCHED = "_tpu_ltx2_async_step_patched"
+_LTX2_FAST_ATTENTION_DISPATCH_PATCHED = "_tpu_ltx2_fast_attention_dispatch_patched"
 
 
 def apply_ltx2_patches() -> None:
@@ -42,6 +43,7 @@ def apply_ltx2_patches() -> None:
     _patch_ltx2_per_batch_timestep()
     _patch_ltx2_guidance_sigma_scalar()
     _patch_ltx2_async_guidance_step()
+    _patch_ltx2_fast_attention_dispatch()
 
 
 def _patch_ltx2_split_rope() -> None:
@@ -583,3 +585,70 @@ def _patch_ltx2_async_guidance_step() -> None:
     logger.info(
         "Applied TPU patch: non-blocking async guidance-parallel step boundary."
     )
+
+
+def _patch_ltx2_fast_attention_dispatch() -> None:
+    """Skip per-call ``inspect.signature`` reflection in ``LTX2Attention``.
+
+    Upstream provenance (vllm-omni 0.32.0rc1):
+    ``vllm_omni/diffusion/models/ltx2/ltx2_transformer.py``
+    (``LTX2Attention.forward``).
+
+    Upstream ``LTX2Attention.forward`` calls
+    ``inspect.signature(self.processor.__call__)`` and builds filtered kwargs on
+    all 288 attention calls per step (11,520 calls per 40-step run, about
+    19 ms/step of host time per worker under 8-worker load). The plain 6-arg
+    call on the default ``LTX2AudioVideoAttnProcessor`` (which accepts
+    ``perturbation_mask``) goes straight to the processor. Any other processor,
+    or extra kwargs, delegates to the saved upstream ``forward``.
+
+    REMOVAL / FIX CONDITION:
+    Remove once vLLM-Omni caches the processor signature in
+    ``LTX2Attention.forward``.
+    """
+    from vllm_omni.diffusion.models.ltx2 import ltx2_transformer
+
+    attention_cls = ltx2_transformer.LTX2Attention
+    default_processor_cls = ltx2_transformer.LTX2AudioVideoAttnProcessor
+    if getattr(attention_cls.forward, _LTX2_FAST_ATTENTION_DISPATCH_PATCHED, False):
+        return
+
+    orig_forward = attention_cls.forward
+
+    def _fast_ltx2_attention_forward(
+        self: Any,
+        hidden_states: torch.Tensor,
+        encoder_hidden_states: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+        query_rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
+        key_rotary_emb: tuple[torch.Tensor, torch.Tensor] | None = None,
+        *,
+        perturbation_mask: torch.Tensor | None = None,
+        **kwargs: Any,
+    ) -> torch.Tensor:
+        processor = self.processor
+        if not kwargs and type(processor) is default_processor_cls:
+            return processor(
+                self,
+                hidden_states,
+                encoder_hidden_states,
+                attention_mask,
+                query_rotary_emb,
+                key_rotary_emb,
+                perturbation_mask=perturbation_mask,
+            )
+        if perturbation_mask is not None:
+            kwargs["perturbation_mask"] = perturbation_mask
+        return orig_forward(
+            self,
+            hidden_states,
+            encoder_hidden_states,
+            attention_mask,
+            query_rotary_emb,
+            key_rotary_emb,
+            **kwargs,
+        )
+
+    setattr(_fast_ltx2_attention_forward, _LTX2_FAST_ATTENTION_DISPATCH_PATCHED, True)
+    attention_cls.forward = _fast_ltx2_attention_forward
+    logger.info("Applied TPU patch: fast LTX-2 attention processor dispatch.")
