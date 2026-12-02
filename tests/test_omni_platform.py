@@ -50,17 +50,19 @@ from vllm_omni_torchtpu.patches import (
     _BWE_FILTER_CPU_RESTORE_PATCHED,
     _D2H_STREAM_PATCHED,
     _SDPA_FALLBACK_PATCHED,
-    _SPLIT_ROPE_PATCHED,
     _VOCODER_CPU_INIT_PATCHED,
     _patch_diffusion_startup_warmup_sync,
     _patch_diffusion_worker_d2h_stream,
-    _patch_ltx2_split_rope,
     _patch_ltx2_vocoder_cpu_init,
     _patch_sdpa_fallback_dispatch,
     apply_omni_model_specific_patches,
     apply_omni_tpu_patches,
 )
 from vllm_omni_torchtpu.patches import qwen_image as qwen_image_patches
+from vllm_omni_torchtpu.patches.ltx2 import (
+    _SPLIT_ROPE_PATCHED,
+    _patch_ltx2_split_rope,
+)
 from vllm_omni_torchtpu.patches.qwen_image import (
     _QWEN_ENCODER_MASK_CACHE_MAXSIZE,
     _QWEN_IMAGE_FORWARD_PARAMS,
