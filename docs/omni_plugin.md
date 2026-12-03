@@ -7,6 +7,15 @@ through the `vllm_omni.platform_plugins` entry point `torchtpu_omni`
 `vllm_omni_torchtpu.platform.OmniTpuPlatform` when TPU chips are present.
 Model code comes from vLLM-Omni; TPU fixes are applied as runtime patches.
 
+## Environment Variables
+
+Opt-in runtime patches are controlled by `VLLM_OMNI_*` environment variables
+(all default to OFF):
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `VLLM_OMNI_WAN_FAST_OUTPUT` | `0` | Copies large diffusion output tensors directly from TPU into POSIX shared memory (transferring `bfloat16` as borrowed `uint16` views) and uses a bit-exact fast path in `finalize_diffusion_media` for `BCTHW` `NORMALIZED_FLOAT` NumPy output. |
+
 ## Roadmap
 
 See [ROADMAP.md](ROADMAP.md).
