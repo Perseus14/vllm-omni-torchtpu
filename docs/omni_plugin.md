@@ -7,6 +7,16 @@ through the `vllm_omni.platform_plugins` entry point `torchtpu_omni`
 `vllm_omni_torchtpu.platform.OmniTpuPlatform` when TPU chips are present.
 Model code comes from vLLM-Omni; TPU fixes are applied as runtime patches.
 
+## Environment Variables
+
+Opt-in runtime patches are controlled by `VLLM_OMNI_*` environment variables
+(all default to OFF):
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `VLLM_OMNI_WAN_VAE_FAST_MERGE` | `0` | Replaces per-row/column Python loops in `DistributedAutoencoderKLWan.blend_v`/`blend_h` and `tile_merge` with vectorized blending and a single-graph JAX tile merge (`vllm_omni_torchtpu::vae_tile_merge_list`) on TPU. |
+| `VLLM_OMNI_WAN_VAE_TILE_2X4` | `0` | Uses a 1-tile-per-rank `2x4` tile grid for 1280x720 Wan VAE decoding when `pp_size >= 8`. |
+
 ## Roadmap
 
 See [ROADMAP.md](ROADMAP.md).
