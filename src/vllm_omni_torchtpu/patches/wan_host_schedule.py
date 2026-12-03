@@ -30,23 +30,30 @@ It has been run on TPU for T2V-A14B only; the TI2V per-token timestep path
    ``fresh_buffer`` + ``synchronize_tensors(..., wait=False)``, removing all
    per-step ``sigmas[i].to(device)``, ``.item()`` syncs, and device
    ``linalg.solve`` calls inside ``step()``.
-
-The host-resident timestep is still copied to the device once per transformer
-forward, in ``patches._wrap_fresh_timestep``.
+3. Pre-uploads and caches per-step ``timestep`` device tensors before
+   ``Wan22Pipeline.diffuse`` enters the loop so ``_fresh_timestep_forward``
+   consumes fresh buffers directly without per-step H2D copies or clones
+   (I2V, VACE and S2V keep the per-step copy in ``_wrap_fresh_timestep``).
 """
 
 from __future__ import annotations
 
+import functools
 import importlib
+import inspect
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 from diffusers.schedulers.scheduling_utils import SchedulerOutput
 from diffusers.utils import deprecate
+from diffusers.utils.torch_utils import randn_tensor
 from vllm_torchtpu.envs import env_bool
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
+
+if TYPE_CHECKING:
+    from vllm_omni.diffusion.distributed.pipeline_parallel import AsyncLatents
 
 logger = init_logger(__name__)
 
@@ -55,6 +62,21 @@ _HOST_SCHEDULE_PATCHED = "_tpu_wan_host_schedule_patched"
 _WAN_HOST_SCHEDULE_PIPELINE_MODULES = (
     "vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2",
     "vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2_s2v",
+)
+_WAN_DIFFUSE_EXPECTED_PARAMS = (
+    "self",
+    "latents",
+    "timesteps",
+    "prompt_embeds",
+    "negative_prompt_embeds",
+    "guidance_low",
+    "guidance_high",
+    "boundary_timestep",
+    "dtype",
+    "attention_kwargs",
+    "latent_condition",
+    "first_frame_mask",
+    "generator",
 )
 
 
@@ -608,20 +630,200 @@ def _make_host_unipc_cls(base_cls: type) -> type:
     return _WanHostFlowUniPCMultistepScheduler
 
 
+def _prepare_device_timesteps(
+    owner: Any,
+    timesteps: torch.Tensor,
+    batch_size: int,
+    device: torch.device,
+) -> tuple[torch.Tensor, ...]:
+    """Pre-upload and cache fresh ``storage_offset == 0`` step timesteps."""
+    cache_key = (
+        _tensor_bytes_key(timesteps),
+        int(batch_size),
+        str(device),
+        timesteps.dtype,
+    )
+    cached = getattr(owner, "_tpu_dev_timesteps_cache", None)
+    if cached is not None and cached[0] == cache_key:
+        return cached[1]
+
+    num_steps = int(timesteps.shape[0])
+    cpu_expanded = (
+        timesteps.detach().cpu().reshape(num_steps, 1).expand(num_steps, batch_size)
+    )
+    dev_packed = cpu_expanded.contiguous().to(device=device)
+    dev_timesteps = tuple(fresh_buffer(dev_packed[i]) for i in range(num_steps))
+    if device.type == "tpu" and dev_timesteps:
+        synchronize_tensors(list(dev_timesteps), wait=False)
+    owner._tpu_dev_timesteps_cache = (cache_key, dev_timesteps)
+    return dev_timesteps
+
+
+def _diffuse_host_schedule(
+    self: Any,
+    latents: torch.Tensor,
+    timesteps: torch.Tensor,
+    prompt_embeds: torch.Tensor,
+    negative_prompt_embeds: torch.Tensor | None,
+    guidance_low: float,
+    guidance_high: float,
+    boundary_timestep: float | None,
+    dtype: torch.dtype,
+    attention_kwargs: dict[str, Any],
+    latent_condition: torch.Tensor | None = None,
+    first_frame_mask: torch.Tensor | None = None,
+    generator: torch.Generator | None = None,
+) -> torch.Tensor | AsyncLatents:
+    if attention_kwargs is None:
+        attention_kwargs = {}
+
+    t_host = (
+        timesteps.tolist() if isinstance(timesteps, torch.Tensor) else list(timesteps)
+    )
+    if (
+        not self.is_dmd
+        and timesteps is getattr(self.scheduler, "timesteps", None)
+        and hasattr(self.scheduler, "set_begin_index")
+        and getattr(self.scheduler, "begin_index", None) is None
+        and getattr(self.scheduler, "step_index", None) is None
+        and t_host
+        and t_host.count(t_host[0]) == 1
+    ):
+        self.scheduler.set_begin_index(0)
+
+    dev_timesteps: tuple[torch.Tensor, ...] | None = None
+    if isinstance(timesteps, torch.Tensor) and timesteps.ndim == 1:
+        dev_timesteps = _prepare_device_timesteps(
+            self, timesteps, latents.shape[0], latents.device
+        )
+
+    ensure_sched = getattr(self.scheduler, "_ensure_device_schedule", None)
+    if callable(ensure_sched):
+        ensure_sched(latents.device, latents.dtype)
+
+    with self.progress_bar(total=len(timesteps)) as pbar:
+        for step_idx, t in enumerate(timesteps):
+            t_host_step = t_host[step_idx]
+            self._current_timestep = t
+            self.record_denoise_step(step_idx, t_host_step)
+
+            if boundary_timestep is not None and t_host_step < boundary_timestep:
+                current_guidance_scale = guidance_high
+                if self.transformer_2 is not None:
+                    current_model = self.transformer_2
+                elif self.transformer is not None:
+                    current_model = self.transformer
+                else:
+                    raise RuntimeError("No transformer available for low-noise stage")
+            else:
+                current_guidance_scale = guidance_low
+                if self.transformer is not None:
+                    current_model = self.transformer
+                elif self.transformer_2 is not None:
+                    current_model = self.transformer_2
+                else:
+                    raise RuntimeError("No transformer available for high-noise stage")
+
+            t_dev = dev_timesteps[step_idx] if dev_timesteps is not None else None
+            if self.expand_timesteps and latent_condition is not None:
+                latent_model_input = (
+                    1 - first_frame_mask
+                ) * latent_condition + first_frame_mask * latents
+                latent_model_input = latent_model_input.to(dtype)
+
+                patch_size = self.transformer_config.patch_size
+                patch_height = latents.shape[3] // patch_size[1]
+                patch_width = latents.shape[4] // patch_size[2]
+
+                patch_mask = first_frame_mask[
+                    :, :, :, :: patch_size[1], :: patch_size[2]
+                ]
+                patch_mask = patch_mask[:, :, :, :patch_height, :patch_width]
+                t_scalar = t_dev[0] if t_dev is not None else t
+                temp_ts = (patch_mask[0][0] * t_scalar).flatten()
+                timestep = temp_ts.unsqueeze(0).expand(latents.shape[0], -1)
+            else:
+                latent_model_input = latents.to(dtype)
+                timestep = t_dev if t_dev is not None else t.expand(latents.shape[0])
+
+            do_true_cfg = (
+                current_guidance_scale > 1.0 and negative_prompt_embeds is not None
+            )
+            positive_kwargs = {
+                "hidden_states": latent_model_input,
+                "timestep": timestep,
+                "encoder_hidden_states": prompt_embeds,
+                "attention_kwargs": attention_kwargs,
+                "return_dict": False,
+                "current_model": current_model,
+            }
+            if do_true_cfg:
+                negative_kwargs = {
+                    "hidden_states": latent_model_input,
+                    "timestep": timestep,
+                    "encoder_hidden_states": negative_prompt_embeds,
+                    "attention_kwargs": attention_kwargs,
+                    "return_dict": False,
+                    "current_model": current_model,
+                }
+            else:
+                negative_kwargs = None
+
+            noise_pred = self.predict_noise_maybe_with_cfg(
+                do_true_cfg=do_true_cfg,
+                true_cfg_scale=current_guidance_scale,
+                positive_kwargs=positive_kwargs,
+                negative_kwargs=negative_kwargs,
+                cfg_normalize=False,
+            )
+
+            if self.is_dmd:
+                t_dmd = t_dev[0] if t_dev is not None else t
+                pred_clean = self.scheduler.predict_clean(
+                    noise_pred, latents, t_dmd
+                ).to(noise_pred.dtype)
+                if step_idx + 1 < len(timesteps):
+                    noise = randn_tensor(
+                        latents.shape,
+                        generator=generator,
+                        device=latents.device,
+                        dtype=pred_clean.dtype,
+                    )
+                    next_t_dmd = (
+                        dev_timesteps[step_idx + 1][0]
+                        if dev_timesteps is not None
+                        else timesteps[step_idx + 1]
+                    )
+                    latents = self.scheduler.add_noise(pred_clean, noise, next_t_dmd)
+                else:
+                    latents = pred_clean
+            else:
+                latents = self.scheduler_step_maybe_with_cfg(
+                    noise_pred, t, latents, do_true_cfg
+                )
+            pbar.update()
+
+    return latents
+
+
 def apply_wan_host_schedule_patch() -> bool:
-    """Install host-resident UniPC schedule and precomputed B(h) step constants."""
+    """Install host-resident UniPC schedule and pre-uploaded step timesteps."""
     if not env_bool(ENV, False)():
         return False
 
+    from vllm_omni.diffusion.distributed.pipeline_parallel import AsyncLatents
     from vllm_omni.diffusion.models.schedulers.scheduling_flow_unipc_multistep import (
         FlowUniPCMultistepScheduler,
     )
+    from vllm_omni.diffusion.models.wan2_2 import pipeline_wan2_2
+
+    applied_any = False
 
     modules = [
         importlib.import_module(module_name)
         for module_name in _WAN_HOST_SCHEDULE_PIPELINE_MODULES
     ]
-    if all(
+    if not all(
         getattr(
             getattr(module, "FlowUniPCMultistepScheduler", None),
             _HOST_SCHEDULE_PATCHED,
@@ -629,15 +831,56 @@ def apply_wan_host_schedule_patch() -> bool:
         )
         for module in modules
     ):
-        return False
+        host_cls = _make_host_unipc_cls(FlowUniPCMultistepScheduler)
+        for module in modules:
+            if hasattr(module, "FlowUniPCMultistepScheduler"):
+                module.FlowUniPCMultistepScheduler = host_cls
+        applied_any = True
 
-    host_cls = _make_host_unipc_cls(FlowUniPCMultistepScheduler)
-    for module in modules:
-        if hasattr(module, "FlowUniPCMultistepScheduler"):
-            module.FlowUniPCMultistepScheduler = host_cls
+    wan_cls = getattr(pipeline_wan2_2, "Wan22Pipeline", None)
+    orig_diffuse = getattr(wan_cls, "diffuse", None) if wan_cls is not None else None
+    if callable(orig_diffuse) and not getattr(
+        orig_diffuse, _HOST_SCHEDULE_PATCHED, False
+    ):
+        try:
+            params = tuple(inspect.signature(orig_diffuse).parameters)
+        except (TypeError, ValueError) as exc:
+            logger.warning(
+                "Skipping TPU patch Wan22Pipeline.diffuse: could not inspect "
+                "signature (%s).",
+                exc,
+            )
+            params = ()
+        if params != _WAN_DIFFUSE_EXPECTED_PARAMS:
+            logger.warning(
+                "Skipping TPU patch Wan22Pipeline.diffuse: signature drifted "
+                "(params=%s, expected=%s).",
+                params,
+                _WAN_DIFFUSE_EXPECTED_PARAMS,
+            )
+        else:
+            has_pp_wrapper = hasattr(orig_diffuse, "__wrapped__")
 
-    logger.info(
-        "Applied TPU patch: host-resident UniPC schedule and precomputed "
-        "per-step B(h) constants for Wan2.2."
-    )
-    return True
+            @functools.wraps(orig_diffuse)
+            def _patched_diffuse(self: Any, *args: Any, **kwargs: Any) -> Any:
+                if not has_pp_wrapper:
+                    return _diffuse_host_schedule(self, *args, **kwargs)
+                try:
+                    latents = _diffuse_host_schedule(self, *args, **kwargs)
+                    if isinstance(latents, AsyncLatents):
+                        latents = torch.as_tensor(latents)
+                    return latents
+                finally:
+                    self._sync_pp_send()
+
+            wan_cls._tpu_orig_host_schedule_diffuse = orig_diffuse
+            setattr(_patched_diffuse, _HOST_SCHEDULE_PATCHED, True)
+            wan_cls.diffuse = _patched_diffuse
+            applied_any = True
+
+    if applied_any:
+        logger.info(
+            "Applied TPU patch: host-resident UniPC schedule and pre-uploaded "
+            "per-step constants for Wan2.2."
+        )
+    return applied_any

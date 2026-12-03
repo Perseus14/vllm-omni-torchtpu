@@ -14,7 +14,7 @@ Opt-in runtime patches are controlled by `VLLM_OMNI_*` environment variables
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `VLLM_OMNI_WAN_HOST_SCHEDULE` | `0` | Keeps Wan2.2 `FlowUniPCMultistepScheduler.timesteps` on CPU and precomputes per-step B(h) scalar coefficients into cached `storage_offset == 0` device vectors to eliminate per-step scalar syncs and `linalg.solve` overhead. Applies to the UniPC scheduler of the Wan2.2 T2V, I2V, TI2V, VACE and S2V pipelines; run on TPU for T2V-A14B only (the TI2V per-token timestep path has not been run on TPU). |
+| `VLLM_OMNI_WAN_HOST_SCHEDULE` | `0` | Keeps Wan2.2 `FlowUniPCMultistepScheduler.timesteps` on CPU, precomputes per-step B(h) scalar coefficients into cached `storage_offset == 0` device vectors, pre-uploads per-step `Wan22Pipeline.diffuse` timesteps, and bypasses per-step timestep clones in `_wrap_fresh_timestep` when already fresh. Scheduler patch applies to T2V, I2V, TI2V, VACE and S2V UniPC (run on TPU for T2V-A14B only); pre-upload covers `Wan22Pipeline.diffuse` only. |
 
 ## Roadmap
 

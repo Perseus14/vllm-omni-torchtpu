@@ -38,6 +38,15 @@ from vllm_omni.diffusion.models import wan2_2
 from vllm_omni.diffusion.models.schedulers import FlowUniPCMultistepScheduler
 from vllm_omni.diffusion.models.wan2_2 import pipeline_wan2_2
 from vllm_omni.diffusion.models.wan2_2.scheduling_wan_euler import WanEulerScheduler
+from vllm_omni.diffusion.models.wan2_2.wan2_2_s2v_transformer import (
+    WanS2VTransformer3DModel,
+)
+from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import (
+    WanTransformer3DModel,
+)
+from vllm_omni.diffusion.models.wan2_2.wan2_2_vace_transformer import (
+    WanVACETransformer3DModel,
+)
 from vllm_omni.diffusion.registry import _DIFFUSION_MODELS
 
 from vllm_omni_torchtpu import patches
@@ -81,6 +90,11 @@ def clean_host_schedule(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         pipeline_parallel, "get_pipeline_parallel_world_size", lambda: 1
     )
+    monkeypatch.setattr(pipeline_wan2_2.Wan22Pipeline, "diffuse", _UPSTREAM_DIFFUSE)
+    if hasattr(pipeline_wan2_2.Wan22Pipeline, "_tpu_orig_host_schedule_diffuse"):
+        monkeypatch.delattr(
+            pipeline_wan2_2.Wan22Pipeline, "_tpu_orig_host_schedule_diffuse"
+        )
     for module_name in wan_host_schedule._WAN_HOST_SCHEDULE_PIPELINE_MODULES:
         mod = importlib.import_module(module_name)
         monkeypatch.setattr(mod, "FlowUniPCMultistepScheduler", _UPSTREAM_FLOW_UNIPC)
@@ -617,3 +631,263 @@ def test_upstream_diffuse_loop_with_host_schedule_on_other_device(
     assert len(seen) == 2 * steps
     assert {name for name, _, _ in seen} == {"high", "low"}
     assert all(ts_dev == meta and hs_dev == meta for _, ts_dev, hs_dev in seen)
+
+
+def test_diffuse_signature_drift_guard_skips_cleanly(
+    clean_host_schedule: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del clean_host_schedule
+
+    def _drifted_diffuse(self, latents):
+        return latents
+
+    monkeypatch.setattr(pipeline_wan2_2.Wan22Pipeline, "diffuse", _drifted_diffuse)
+    monkeypatch.setenv(wan_host_schedule.ENV, "1")
+    assert wan_host_schedule.apply_wan_host_schedule_patch() is True
+    assert pipeline_wan2_2.Wan22Pipeline.diffuse is _drifted_diffuse
+
+
+@pytest.mark.parametrize(
+    "cls",
+    [WanTransformer3DModel, WanVACETransformer3DModel, WanS2VTransformer3DModel],
+    ids=["wan", "vace", "s2v"],
+)
+def test_fresh_timestep_host_schedule_paths(
+    monkeypatch: pytest.MonkeyPatch, cls: type
+) -> None:
+    calls: list[tuple[Any, Any, tuple[Any, ...], dict[str, Any]]] = []
+    monkeypatch.setattr(
+        cls,
+        "forward",
+        lambda self, hidden_states, timestep, *args, **kwargs: calls.append(
+            (hidden_states, timestep, args, kwargs)
+        ),
+    )
+    synced: list[tuple[Any, bool]] = []
+    monkeypatch.setattr(
+        "vllm_torchtpu.utils.synchronize_tensors",
+        lambda t, wait=True: synced.append((t, wait)),
+    )
+    patches._wrap_fresh_timestep(cls)
+
+    x_meta = torch.zeros(2, 4, device="meta")
+    host_t = torch.arange(6)[3].expand(2)
+    fresh_meta = torch.tensor([3, 3], device="meta")
+    view_meta = torch.arange(6, device="meta")[2:4]
+
+    # Env OFF: preserves stock clone + synchronize_tensors on every call.
+    monkeypatch.delenv(wan_host_schedule.ENV, raising=False)
+    cls.forward(object(), x_meta, fresh_meta)
+    assert len(synced) == 1
+    assert calls[-1][1] is not fresh_meta
+
+    # Env ON: CPU timestep transfers without sync; fresh buffer passes directly;
+    # non-fresh device view still clones + syncs.
+    monkeypatch.setenv(wan_host_schedule.ENV, "1")
+    synced.clear()
+    cls.forward(object(), x_meta, host_t, return_dict=False)
+    assert len(synced) == 0
+    assert calls[-1][1].device.type == "meta"
+    assert calls[-1][1]._base is None
+    assert calls[-1][1].storage_offset() == 0
+
+    cls.forward(object(), x_meta, fresh_meta)
+    assert len(synced) == 0
+    assert calls[-1][1] is fresh_meta
+
+    cls.forward(object(), x_meta, view_meta)
+    assert len(synced) == 1
+    assert calls[-1][1] is not view_meta
+
+
+@pytest.mark.parametrize("do_cfg", [True, False])
+@pytest.mark.parametrize("solver_order", [2, 3])
+@pytest.mark.parametrize(
+    "solver_type,predict_x0",
+    [
+        ("bh2", True),
+        ("bh1", True),
+        ("bh2", False),
+    ],
+)
+def test_40_step_diffuse_parity_and_zero_loop_syncs(
+    clean_host_schedule: None,
+    monkeypatch: pytest.MonkeyPatch,
+    do_cfg: bool,
+    solver_order: int,
+    solver_type: str,
+    predict_x0: bool,
+) -> None:
+    del clean_host_schedule
+    torch.manual_seed(42)
+    latents_init = torch.randn(1, 4, 2, 4, 4, dtype=torch.float32)
+    prompt = torch.randn(1, 8, 16, dtype=torch.bfloat16)
+    neg = torch.randn(1, 8, 16, dtype=torch.bfloat16) if do_cfg else None
+
+    pipe_ref = _ToyWanPipeline(
+        solver_order=solver_order,
+        solver_type=solver_type,
+        predict_x0=predict_x0,
+        steps=40,
+        scheduler_cls=_UPSTREAM_FLOW_UNIPC,
+    )
+    if not predict_x0 or solver_type == "bh1":
+        pipe_ref.scheduler.sigmas[-1] = 1e-4
+    with set_forward_context():
+        out_ref = _UPSTREAM_DIFFUSE(
+            pipe_ref,
+            latents=latents_init.clone(),
+            timesteps=pipe_ref.scheduler.timesteps.clone(),
+            prompt_embeds=prompt,
+            negative_prompt_embeds=neg,
+            guidance_low=4.0,
+            guidance_high=3.0,
+            boundary_timestep=875.0,
+            dtype=torch.bfloat16,
+            attention_kwargs={},
+        )
+
+    monkeypatch.setenv(wan_host_schedule.ENV, "1")
+    assert wan_host_schedule.apply_wan_host_schedule_patch() is True
+
+    pipe_new = _ToyWanPipeline(
+        solver_order=solver_order,
+        solver_type=solver_type,
+        predict_x0=predict_x0,
+        steps=40,
+        scheduler_cls=pipeline_wan2_2.FlowUniPCMultistepScheduler,
+    )
+    if not predict_x0 or solver_type == "bh1":
+        pipe_new.scheduler.sigmas[-1] = 1e-4
+    with set_forward_context():
+        out_new = pipeline_wan2_2.Wan22Pipeline.diffuse(
+            pipe_new,
+            latents=latents_init.clone(),
+            timesteps=pipe_new.scheduler.timesteps,
+            prompt_embeds=prompt,
+            negative_prompt_embeds=neg,
+            guidance_low=4.0,
+            guidance_high=3.0,
+            boundary_timestep=875.0,
+            dtype=torch.bfloat16,
+            attention_kwargs={},
+        )
+
+    assert torch.isfinite(out_new).all()
+    assert torch.equal(out_new, out_ref)
+    assert [e[:4] for e in pipe_new.trace] == [e[:4] for e in pipe_ref.trace]
+    assert all(e[4] and e[5] == 0 for e in pipe_new.trace)
+
+    # Second run with same schedule: zero scalar syncs and zero H2D copies.
+    pipe_new.scheduler.set_timesteps(40, device="cpu", shift=5.0)
+    if not predict_x0 or solver_type == "bh1":
+        pipe_new.scheduler.sigmas[-1] = 1e-4
+    with set_forward_context(), _LoopSyncAndH2DCounter() as counter:
+        out_warm = pipeline_wan2_2.Wan22Pipeline.diffuse(
+            pipe_new,
+            latents=latents_init.clone(),
+            timesteps=pipe_new.scheduler.timesteps,
+            prompt_embeds=prompt,
+            negative_prompt_embeds=neg,
+            guidance_low=4.0,
+            guidance_high=3.0,
+            boundary_timestep=875.0,
+            dtype=torch.bfloat16,
+            attention_kwargs={},
+        )
+    assert torch.equal(out_warm, out_ref)
+    assert counter.scalar_syncs == 0
+    assert counter.h2d_copies == 0
+
+
+def test_i2v_and_dmd_branches_parity(
+    clean_host_schedule: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del clean_host_schedule
+    torch.manual_seed(7)
+    latents_init = torch.randn(1, 4, 2, 4, 4, dtype=torch.float32)
+    latent_cond = torch.randn(1, 4, 2, 4, 4, dtype=torch.float32)
+    mask = torch.ones(1, 1, 2, 4, 4, dtype=torch.float32)
+    mask[:, :, 0] = 0.0
+    prompt = torch.randn(1, 8, 16, dtype=torch.bfloat16)
+    neg = torch.randn(1, 8, 16, dtype=torch.bfloat16)
+
+    pipe_ref = _ToyWanPipeline(
+        expand_timesteps=True, steps=4, scheduler_cls=_UPSTREAM_FLOW_UNIPC
+    )
+    with set_forward_context():
+        out_ref = _UPSTREAM_DIFFUSE(
+            pipe_ref,
+            latents=latents_init.clone(),
+            timesteps=pipe_ref.scheduler.timesteps,
+            prompt_embeds=prompt,
+            negative_prompt_embeds=neg,
+            guidance_low=4.0,
+            guidance_high=3.0,
+            boundary_timestep=875.0,
+            dtype=torch.bfloat16,
+            attention_kwargs={},
+            latent_condition=latent_cond,
+            first_frame_mask=mask,
+        )
+
+    monkeypatch.setenv(wan_host_schedule.ENV, "1")
+    assert wan_host_schedule.apply_wan_host_schedule_patch() is True
+
+    pipe_new = _ToyWanPipeline(
+        expand_timesteps=True,
+        steps=4,
+        scheduler_cls=pipeline_wan2_2.FlowUniPCMultistepScheduler,
+    )
+    with set_forward_context():
+        out_new = pipeline_wan2_2.Wan22Pipeline.diffuse(
+            pipe_new,
+            latents=latents_init.clone(),
+            timesteps=pipe_new.scheduler.timesteps,
+            prompt_embeds=prompt,
+            negative_prompt_embeds=neg,
+            guidance_low=4.0,
+            guidance_high=3.0,
+            boundary_timestep=875.0,
+            dtype=torch.bfloat16,
+            attention_kwargs={},
+            latent_condition=latent_cond,
+            first_frame_mask=mask,
+        )
+    assert torch.equal(out_new, out_ref)
+
+    dmd_ts = torch.tensor([1000.0, 757.0, 522.0], dtype=torch.float32)
+    pipe_dmd_ref = _ToyWanPipeline(is_dmd=True)
+    gen_ref = torch.Generator(device="cpu").manual_seed(123)
+    with set_forward_context():
+        dmd_ref = _UPSTREAM_DIFFUSE(
+            pipe_dmd_ref,
+            latents=latents_init.clone(),
+            timesteps=dmd_ts.clone(),
+            prompt_embeds=prompt,
+            negative_prompt_embeds=None,
+            guidance_low=1.0,
+            guidance_high=1.0,
+            boundary_timestep=875.0,
+            dtype=torch.bfloat16,
+            attention_kwargs={},
+            generator=gen_ref,
+        )
+
+    pipe_dmd_new = _ToyWanPipeline(is_dmd=True)
+    gen_new = torch.Generator(device="cpu").manual_seed(123)
+    with set_forward_context():
+        dmd_new = pipeline_wan2_2.Wan22Pipeline.diffuse(
+            pipe_dmd_new,
+            latents=latents_init.clone(),
+            timesteps=dmd_ts.clone(),
+            prompt_embeds=prompt,
+            negative_prompt_embeds=None,
+            guidance_low=1.0,
+            guidance_high=1.0,
+            boundary_timestep=875.0,
+            dtype=torch.bfloat16,
+            attention_kwargs={},
+            generator=gen_new,
+        )
+    assert torch.equal(dmd_new, dmd_ref)
