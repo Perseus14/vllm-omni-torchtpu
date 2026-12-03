@@ -46,6 +46,9 @@ from vllm_omni_torchtpu.patches.ulysses import (
 from vllm_omni_torchtpu.patches.wan_vae_multichip import (
     apply_wan_vae_multichip_patches,
 )
+from vllm_omni_torchtpu.patches.wan_vae_whole import (
+    apply_wan_vae_whole_patches,
+)
 
 logger = init_logger(__name__)
 
@@ -109,6 +112,7 @@ def apply_omni_model_specific_patches() -> None:
     _patch_ulysses_inference_all_to_all_4d()
     apply_wan_vae_multichip_patches()
     _patch_ring_attention()
+    apply_wan_vae_whole_patches()
 
 
 def _patch_diffusion_ipc_cpu_pack() -> None:
