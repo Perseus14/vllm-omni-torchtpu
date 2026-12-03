@@ -40,6 +40,9 @@ Model code comes from vLLM-Omni; TPU fixes are applied as runtime patches.
 | `VLLM_OMNI_TPU_WAN_MK_FFN_SNAKE_UP` | `1` | Enable snake traversal across output chunks in `W_up`. |
 | `VLLM_OMNI_TPU_WAN_MK_FFN_F32_BIAS_UP` | `1` | Add `b_up` in FP32 before GELU. |
 | `VLLM_OMNI_TPU_WAN_MK_FFN_{BM,BN,BK,WBUF,EP}_{UP,DN}`, `SUB_M_DN`, `SUB_N_DN`, `SUB_N_UP`, `NORM_ROWS` | v7x defaults | Tile and buffer sizes for `FfnNOuterV2Config`. |
+| `VLLM_OMNI_WAN_VAE_JAX_WHOLE` | `0` | Enable the opt-in 8-rank whole-VAE Pallas Mosaic decoder for Wan2.2 720p decode on TPU. |
+| `VLLM_OMNI_WAN_VAE_JAX_WHOLE_OPT` | `O1` | Scoped XLA optimization level for the whole-VAE `jax_op` (`O0`, `O1`, `O2`, or `O3`). |
+| `VLLM_OMNI_WAN_VAE_JAX_WHOLE_VMEM_KIB` | `60416` | Scoped Mosaic VMEM limit in KiB (`>= 32768`) applied exclusively to the whole-VAE `jax_op`. |
 
 ## Roadmap
 

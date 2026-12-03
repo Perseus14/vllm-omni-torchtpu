@@ -1,0 +1,545 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Standalone CPU unit tests for whole-VAE Pallas kernel and runtime patch.
+
+Ported from upstream PR #54 (credit: Jitendra Jalwaniya).
+"""
+
+from __future__ import annotations
+
+import math
+import sys
+import types
+from types import SimpleNamespace
+from typing import Any
+
+import numpy as np
+import pytest
+import torch
+import torch.nn as nn
+
+jax = pytest.importorskip("jax")
+import jax.numpy as jnp  # noqa: E402
+from jax import lax  # noqa: E402
+
+from vllm_omni_torchtpu.kernels.megakernels import (  # noqa: E402
+    wan_vae_whole as wvk,
+)
+from vllm_omni_torchtpu.patches import wan_vae_whole as wvp  # noqa: E402
+
+
+def _get_or_stub_omni_vae_modules(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[Any, Any]:
+    """Return ``(DistributedAutoencoderKLWan, wan_spatial_shard)``, stubbing."""
+    try:
+        from vllm_omni.diffusion.distributed.autoencoders import wan_spatial_shard
+        from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import (
+            DistributedAutoencoderKLWan,
+        )
+
+        return DistributedAutoencoderKLWan, wan_spatial_shard
+    except ImportError:
+        pass
+
+    class _StubDistributedAutoencoderKLWan:
+        def tiled_decode(self: Any, z: torch.Tensor, return_dict: bool = True) -> Any:
+            del z, return_dict
+            return "stub_orig_tiled"
+
+    def _stub_spatial_shard_decode(
+        vae: Any,
+        z: torch.Tensor,
+        *,
+        group: Any,
+        return_dict: bool = True,
+        split_dim: str = "height",
+        on_chunk: Any = None,
+    ) -> Any:
+        del vae, z, group, return_dict, split_dim, on_chunk
+        return "stub_orig_spatial"
+
+    for name in (
+        "vllm_omni",
+        "vllm_omni.diffusion",
+        "vllm_omni.diffusion.distributed",
+        "vllm_omni.diffusion.distributed.autoencoders",
+    ):
+        if name not in sys.modules:
+            monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+
+    spatial_mod = types.ModuleType(
+        "vllm_omni.diffusion.distributed.autoencoders.wan_spatial_shard"
+    )
+    spatial_mod.spatial_shard_decode = _stub_spatial_shard_decode  # type: ignore[attr-defined]
+    autoenc_mod = types.ModuleType(
+        "vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan"
+    )
+    autoenc_mod.DistributedAutoencoderKLWan = _StubDistributedAutoencoderKLWan  # type: ignore[attr-defined]
+    parent = sys.modules["vllm_omni.diffusion.distributed.autoencoders"]
+    monkeypatch.setattr(parent, "wan_spatial_shard", spatial_mod, raising=False)
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_omni.diffusion.distributed.autoencoders.wan_spatial_shard",
+        spatial_mod,
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan",
+        autoenc_mod,
+    )
+
+    # Also stub diffusers.models.autoencoders.vae.DecoderOutput if absent.
+    try:
+        from diffusers.models.autoencoders.vae import DecoderOutput  # noqa: F401
+    except ImportError:
+        for name in (
+            "diffusers",
+            "diffusers.models",
+            "diffusers.models.autoencoders",
+            "diffusers.models.autoencoders.vae",
+        ):
+            if name not in sys.modules:
+                monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+
+        class _StubDecoderOutput:
+            def __init__(self, sample: torch.Tensor) -> None:
+                self.sample = sample
+
+        sys.modules[
+            "diffusers.models.autoencoders.vae"
+        ].DecoderOutput = _StubDecoderOutput  # type: ignore[attr-defined]
+
+    return _StubDistributedAutoencoderKLWan, spatial_mod
+
+
+@pytest.fixture
+def clean_vae_whole(monkeypatch: pytest.MonkeyPatch) -> tuple[Any, Any, Any, Any]:
+    autoenc_cls, spatial_mod = _get_or_stub_omni_vae_modules(monkeypatch)
+    orig_tiled = getattr(
+        autoenc_cls, wvp._ORIG_TILED_DECODE_ATTR, autoenc_cls.tiled_decode
+    )
+    orig_spatial = getattr(
+        spatial_mod, wvp._ORIG_SPATIAL_DECODE_ATTR, spatial_mod.spatial_shard_decode
+    )
+    monkeypatch.setattr(autoenc_cls, "tiled_decode", orig_tiled)
+    monkeypatch.setattr(spatial_mod, "spatial_shard_decode", orig_spatial)
+    if hasattr(autoenc_cls, wvp._ORIG_TILED_DECODE_ATTR):
+        monkeypatch.delattr(autoenc_cls, wvp._ORIG_TILED_DECODE_ATTR)
+    if hasattr(spatial_mod, wvp._ORIG_SPATIAL_DECODE_ATTR):
+        monkeypatch.delattr(spatial_mod, wvp._ORIG_SPATIAL_DECODE_ATTR)
+    return autoenc_cls, spatial_mod, orig_tiled, orig_spatial
+
+
+def test_pack_and_unpack_nk_bit_exact() -> None:
+    torch.manual_seed(0)
+    for ci, co in [(192, 384), (384, 384), (192, 192), (96, 96)]:
+        w = torch.randn(co, ci, 3, 3, 3, dtype=torch.bfloat16)
+        nk = wvk.pack_conv3d_oidhw_to_nk(w)
+        assert tuple(nk.shape) == (3 * co, 9 * ci)
+        w_dhwio = jnp.asarray(
+            w.permute(2, 3, 4, 1, 0).to(torch.float32).numpy(), jnp.bfloat16
+        )
+        nk_j = jnp.asarray(nk.to(torch.float32).numpy(), jnp.bfloat16)
+        w_f0, w_wl, w_wr = wvk.unpack_nk_slices_jax(nk_j, ci, co)
+        assert bool(jnp.array_equal(w_f0, w_dhwio[2]))
+        assert bool(jnp.array_equal(w_wl, w_dhwio[:, :, 0, :, :]))
+        assert bool(jnp.array_equal(w_wr, w_dhwio[:, :, 2, :, :]))
+
+
+def test_fold_subpixel_2x3_matches_nearest_conv2d() -> None:
+    rng = np.random.default_rng(1)
+    ci, co, h, w = 8, 6, 5, 7
+    w_oihw = rng.standard_normal((co, ci, 3, 3)).astype(np.float32) * 0.2
+    x = rng.standard_normal((1, h + 2, w + 2, ci)).astype(np.float32) * 0.5
+
+    # Exact reference: nearest-exact 2x then valid 3x3 conv (taking inner 1-px halo).
+    xu = np.repeat(np.repeat(x, 2, axis=1), 2, axis=2)[:, 1:-1, 1:-1, :]
+    ref = np.asarray(
+        lax.conv_general_dilated(
+            jnp.asarray(xu),
+            jnp.asarray(w_oihw.transpose(2, 3, 1, 0)),
+            (1, 1),
+            "VALID",
+            dimension_numbers=("NHWC", "HWIO", "NHWC"),
+        )
+    )[0]  # (2*h, 2*w, co)
+
+    folded = wvk.fold_subpixel_2x3_oihw(w_oihw)
+    wt = folded["wt"]  # (2*co, 6*ci)
+    wb = folded["wb"]
+
+    # Build top (dh in 0,1) and bot (dh in 1,2) 2x3 im2col patches of shape (6*ci, h*w)
+    x0 = x[0]
+    r0 = [x0[0:h, dw : dw + w].reshape(h * w, ci).T for dw in range(3)]
+    r1 = [x0[1 : h + 1, dw : dw + w].reshape(h * w, ci).T for dw in range(3)]
+    r2 = [x0[2 : h + 2, dw : dw + w].reshape(h * w, ci).T for dw in range(3)]
+    yt = wt @ np.concatenate(r0 + r1, axis=0)
+    yb = wb @ np.concatenate(r1 + r2, axis=0)
+    y00 = yt[:co].T.reshape(h, w, co)
+    y01 = yt[co:].T.reshape(h, w, co)
+    y10 = yb[:co].T.reshape(h, w, co)
+    y11 = yb[co:].T.reshape(h, w, co)
+    got = np.empty_like(ref)
+    got[0::2, 0::2] = y00
+    got[0::2, 1::2] = y01
+    got[1::2, 0::2] = y10
+    got[1::2, 1::2] = y11
+    np.testing.assert_allclose(got, ref, rtol=0.0, atol=1e-5)
+
+    # Check border tap weights produce exact left (w=0) and right (w=W-1) correction.
+    wl = x0[:, 0, :]  # (h+2, ci)
+    wr = x0[:, -1, :]
+    x_zero = x0.copy()
+    x_zero[:, 0, :] = 0.0
+    x_zero[:, -1, :] = 0.0
+    r0z = [x_zero[0:h, dw : dw + w].reshape(h * w, ci).T for dw in range(3)]
+    r1z = [x_zero[1 : h + 1, dw : dw + w].reshape(h * w, ci).T for dw in range(3)]
+    r2z = [x_zero[2 : h + 2, dw : dw + w].reshape(h * w, ci).T for dw in range(3)]
+    ytz = wt @ np.concatenate(r0z + r1z, axis=0)
+    ybz = wb @ np.concatenate(r1z + r2z, axis=0)
+    c00 = wl[:-2] @ folded["w00_l"][0] + wl[1:-1] @ folded["w00_l"][1]
+    c01 = wr[:-2] @ folded["w01_r"][0] + wr[1:-1] @ folded["w01_r"][1]
+    c10 = wl[1:-1] @ folded["w10_l"][0] + wl[2:] @ folded["w10_l"][1]
+    c11 = wr[1:-1] @ folded["w11_r"][0] + wr[2:] @ folded["w11_r"][1]
+    np.testing.assert_allclose(
+        ytz[:co].T.reshape(h, w, co)[:, 0] + c00, y00[:, 0], atol=1e-5
+    )
+    np.testing.assert_allclose(
+        ytz[co:].T.reshape(h, w, co)[:, -1] + c01, y01[:, -1], atol=1e-5
+    )
+    np.testing.assert_allclose(
+        ybz[:co].T.reshape(h, w, co)[:, 0] + c10, y10[:, 0], atol=1e-5
+    )
+    np.testing.assert_allclose(
+        ybz[co:].T.reshape(h, w, co)[:, -1] + c11, y11[:, -1], atol=1e-5
+    )
+
+
+def test_border_conv2d_exact_matches_lax_conv() -> None:
+    rng = np.random.default_rng(2)
+    s = jnp.asarray(rng.standard_normal((10, 14, 12)) * 0.5, jnp.bfloat16)
+    w = jnp.asarray(rng.standard_normal((3, 3, 12, 16)) * 0.2, jnp.bfloat16)
+    ref = lax.conv_general_dilated(
+        s[None],
+        w,
+        (1, 1),
+        "VALID",
+        dimension_numbers=("NHWC", "HWIO", "NHWC"),
+        preferred_element_type=jnp.float32,
+    )[0]
+    got = wvk._border_conv2d_exact_jax(s, w)
+    np.testing.assert_allclose(np.asarray(got), np.asarray(ref), rtol=0.0, atol=2e-6)
+
+
+def test_fast_time_conv_matches_causal_conv3d() -> None:
+    rng = np.random.default_rng(3)
+    x = jnp.asarray(rng.standard_normal((1, 6, 4, 5, 16)) * 0.5, jnp.bfloat16)
+    w = jnp.asarray(rng.standard_normal((3, 1, 1, 16, 32)) * 0.2, jnp.bfloat16)
+    b = jnp.asarray(rng.standard_normal((32,)) * 0.1, jnp.bfloat16)
+    buf = jnp.pad(x, ((0, 0), (2, 0), (0, 0), (0, 0), (0, 0)))
+    y = (
+        lax.conv_general_dilated(
+            buf,
+            w,
+            (1, 1, 1),
+            "VALID",
+            dimension_numbers=("NDHWC", "DHWIO", "NDHWC"),
+            preferred_element_type=jnp.float32,
+        ).astype(jnp.bfloat16)
+        + b
+    )
+    ref = (
+        y.reshape(1, 6, 4, 5, 2, 16)
+        .transpose(0, 1, 4, 2, 3, 5)
+        .reshape(1, 12, 4, 5, 16)
+    )
+    got = wvk.fast_time_conv_jax(x, w, b)
+    d = np.abs(np.asarray(got, np.float32) - np.asarray(ref, np.float32))
+    assert d.mean() < 1e-4
+
+
+def test_f0_2d_shortcut_is_bit_identical_to_causal_conv3d() -> None:
+    rng = np.random.default_rng(4)
+    x0 = jnp.asarray(rng.standard_normal((1, 1, 8, 9, 12)) * 0.5, jnp.bfloat16)
+    w = jnp.asarray(rng.standard_normal((3, 3, 3, 12, 16)) * 0.2, jnp.bfloat16)
+    ref = lax.conv_general_dilated(
+        jnp.pad(x0, ((0, 0), (2, 0), (0, 0), (0, 0), (0, 0))),
+        w,
+        (1, 1, 1),
+        "VALID",
+        dimension_numbers=("NDHWC", "DHWIO", "NDHWC"),
+        preferred_element_type=jnp.float32,
+    )
+    got = lax.conv_general_dilated(
+        x0[0],
+        w[2],
+        (1, 1),
+        "VALID",
+        dimension_numbers=("NHWC", "HWIO", "NHWC"),
+        preferred_element_type=jnp.float32,
+    )[None]
+    assert bool(jnp.array_equal(got, ref))
+
+
+def test_extract_conv_wb_unwraps_wrapper_and_slices_lane_pad() -> None:
+    raw = nn.Conv3d(96, 128, kernel_size=3)
+    wrapped = SimpleNamespace(conv=SimpleNamespace(conv=raw))
+    wb = wvk._extract_conv_wb(
+        wrapped, expected_shape=(3, 96, 3, 3, 3), allow_out_slice=True
+    )
+    assert wb is not None
+    w, b = wb
+    assert tuple(w.shape) == (3, 96, 3, 3, 3)
+    assert tuple(b.shape) == (3,)
+    assert torch.equal(w, raw.weight.detach()[:3].to(torch.bfloat16))
+    # Without allow_out_slice, shape mismatch cleanly returns None.
+    assert (
+        wvk._extract_conv_wb(
+            wrapped, expected_shape=(3, 96, 3, 3, 3), allow_out_slice=False
+        )
+        is None
+    )
+
+
+def test_extract_rms_gamma_guards() -> None:
+    for ok_bias in (None, 0.0, 0):
+        good = SimpleNamespace(
+            gamma=torch.ones(96, 1, 1, 1), bias=ok_bias, scale=math.sqrt(96)
+        )
+        g = wvk._extract_rms_gamma_f32s(good, 96)
+        assert g is not None and tuple(g.shape) == (96,) and g.dtype == torch.float32
+        assert np.isclose(float(g[0]), math.sqrt(96), atol=1e-4)
+    # Rejects tensor bias, bool/nonzero scalar bias, or mismatched scale.
+    with_bias = SimpleNamespace(
+        gamma=torch.ones(96), bias=torch.zeros(96), scale=math.sqrt(96)
+    )
+    assert wvk._extract_rms_gamma_f32s(with_bias, 96) is None
+    for bad_bias in (0.5, False, True):
+        bad = SimpleNamespace(gamma=torch.ones(96), bias=bad_bias, scale=math.sqrt(96))
+        assert wvk._extract_rms_gamma_f32s(bad, 96) is None
+    bad_scale = SimpleNamespace(gamma=torch.ones(96), bias=0.0, scale=1.0)
+    assert wvk._extract_rms_gamma_f32s(bad_scale, 96) is None
+
+
+def test_env_validation_and_default_off(
+    clean_vae_whole: tuple[Any, Any, Any, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    autoenc_cls, spatial_mod, orig_tiled, orig_spatial = clean_vae_whole
+
+    monkeypatch.delenv(wvp.WAN_VAE_JAX_WHOLE_ENV, raising=False)
+    monkeypatch.delenv(wvp.WAN_VAE_JAX_WHOLE_OPT_ENV, raising=False)
+    monkeypatch.delenv(wvp.WAN_VAE_JAX_WHOLE_VMEM_KIB_ENV, raising=False)
+    assert wvp._read_opt_level() == "O1"
+    assert wvp._read_vmem_kib() == 60416
+    assert wvp.apply_wan_vae_whole_patches() is False
+    assert autoenc_cls.tiled_decode is orig_tiled
+    assert spatial_mod.spatial_shard_decode is orig_spatial
+
+    monkeypatch.setenv(wvp.WAN_VAE_JAX_WHOLE_ENV, "0")
+    assert wvp.apply_wan_vae_whole_patches() is False
+    assert autoenc_cls.tiled_decode is orig_tiled
+    assert spatial_mod.spatial_shard_decode is orig_spatial
+
+    monkeypatch.setenv(wvp.WAN_VAE_JAX_WHOLE_OPT_ENV, "o2")
+    assert wvp._read_opt_level() == "O2"
+
+    monkeypatch.setenv(wvp.WAN_VAE_JAX_WHOLE_OPT_ENV, "O9")
+    with pytest.raises(ValueError):
+        wvp._read_opt_level()
+    monkeypatch.setenv(wvp.WAN_VAE_JAX_WHOLE_VMEM_KIB_ENV, "1024")
+    with pytest.raises(ValueError):
+        wvp._read_vmem_kib()
+
+    monkeypatch.delenv(wvp.WAN_VAE_JAX_WHOLE_OPT_ENV)
+    monkeypatch.delenv(wvp.WAN_VAE_JAX_WHOLE_VMEM_KIB_ENV)
+    monkeypatch.setenv(wvp.WAN_VAE_JAX_WHOLE_ENV, "1")
+    assert wvp.apply_wan_vae_whole_patches() is True
+    patched_tiled = autoenc_cls.tiled_decode
+    patched_spatial = spatial_mod.spatial_shard_decode
+    assert patched_tiled is not orig_tiled
+    assert patched_spatial is not orig_spatial
+    assert getattr(patched_tiled, wvp._PATCHED_ATTR, False) is True
+    assert getattr(patched_spatial, wvp._PATCHED_ATTR, False) is True
+    # Idempotent: second call returns False without re-wrapping.
+    assert wvp.apply_wan_vae_whole_patches() is False
+    assert autoenc_cls.tiled_decode is patched_tiled
+    assert spatial_mod.spatial_shard_decode is patched_spatial
+
+
+def test_can_use_fast_path_rejects_cpu_and_callback() -> None:
+    vae = SimpleNamespace(config=SimpleNamespace(patch_size=None))
+    z = torch.zeros(1, 16, 21, 90, 160, dtype=torch.bfloat16)
+    assert wvp._can_use_whole_vae_fast_path(vae, z, None, None) == (False, -1)
+    assert wvp._can_use_whole_vae_fast_path(vae, z, None, lambda x: x) == (False, -1)
+
+
+def test_weight_keys_unique_and_complete() -> None:
+    keys = wvk._WEIGHT_KEYS
+    assert len(keys) == len(set(keys))
+    assert len(keys) == 115
+    flat_grouped = [k for grp in wvk._WEIGHT_GROUPS for k in grp]
+    assert len(flat_grouped) == len(keys)
+    assert set(flat_grouped) == set(keys)
+    # PyTorch operator dispatcher enforces <= 64 schema arguments
+    # (z_loc + rank_sh + stacked weights = 55 <= 64).
+    assert 2 + len(wvk._WEIGHT_GROUPS) <= 64
+    # Verify exact round-trip pack/unpack across all singleton and stacked groups.
+    tmap = {}
+    for i, grp in enumerate(wvk._WEIGHT_GROUPS):
+        shape = (4,) if len(grp) > 1 else (2, 3)
+        for j, k in enumerate(grp):
+            tmap[k] = torch.full(shape, float(i * 100 + j), dtype=torch.bfloat16)
+    packed = wvk._pack_weight_groups(tmap)
+    assert len(packed) == len(wvk._WEIGHT_GROUPS)
+    unpacked = wvk._unpack_weight_groups(packed)
+    assert set(unpacked.keys()) == set(keys)
+    for k in keys:
+        assert torch.equal(unpacked[k], tmap[k])
+
+
+def test_extract_resample_conv_handles_non_subscriptable() -> None:
+    class _OpaqueResample(nn.Module):
+        pass
+
+    opaque_block = SimpleNamespace(
+        upsamplers=[SimpleNamespace(resample=_OpaqueResample())]
+    )
+    assert wvk._extract_resample_conv(opaque_block, expected_shape=(4, 8, 3, 3)) is None
+    assert (
+        wvk._extract_resample_conv(
+            SimpleNamespace(upsamplers=[]), expected_shape=(4, 8, 3, 3)
+        )
+        is None
+    )
+    short_block = SimpleNamespace(
+        upsamplers=[SimpleNamespace(resample=nn.Sequential(nn.Identity()))]
+    )
+    assert wvk._extract_resample_conv(short_block, expected_shape=(4, 8, 3, 3)) is None
+    conv = nn.Conv2d(8, 4, kernel_size=3)
+    good_us = SimpleNamespace(resample=nn.Sequential(nn.Identity(), conv))
+    got = wvk._extract_resample_conv(
+        SimpleNamespace(upsamplers=[good_us]), expected_shape=(4, 8, 3, 3)
+    )
+    assert got is not None
+    us_out, (w_out, b_out) = got
+    assert us_out is good_us
+    assert torch.equal(w_out, conv.weight.detach().to(torch.bfloat16))
+    assert torch.equal(b_out, conv.bias.detach().to(torch.bfloat16))
+
+
+@pytest.mark.parametrize("rank", [0, 3])
+def test_tiled_decode_precedence_over_tile_mode_and_fallback(
+    clean_vae_whole: tuple[Any, Any, Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    rank: int,
+) -> None:
+    autoenc_cls, _, _, _ = clean_vae_whole
+    orig_calls: list[tuple[int, ...]] = []
+
+    def _sentinel_orig_tiled(
+        self: object, z: torch.Tensor, return_dict: bool = True
+    ) -> object:
+        del self, return_dict
+        orig_calls.append(tuple(z.shape))
+        return "orig_tiled_fallback"
+
+    monkeypatch.setattr(autoenc_cls, "tiled_decode", _sentinel_orig_tiled)
+    monkeypatch.setenv(wvp.WAN_VAE_JAX_WHOLE_ENV, "1")
+    assert wvp.apply_wan_vae_whole_patches() is True
+
+    fake_weight = torch.zeros((1,), dtype=torch.bfloat16)
+    monkeypatch.setattr(wvp, "_get_or_pack_weights", lambda vae: (fake_weight,))
+
+    op_calls: list[tuple[tuple[int, ...], int, int]] = []
+    t_lat = 5
+    t_out = 1 + (t_lat - 1) * 4
+    fake_rank0_out = torch.zeros((1, 3, t_out, 720, 1280), dtype=torch.bfloat16)
+
+    def _fake_build_op(got_t_lat: int, vmem_bytes: int):
+        def _op(z_loc, rank_sh, *weights):
+            del weights
+            op_calls.append((tuple(z_loc.shape), got_t_lat, vmem_bytes))
+            assert int(rank_sh[0]) == rank
+            return fake_rank0_out
+
+        return _op
+
+    monkeypatch.setattr(wvp, "_build_whole_vae_jax_op", _fake_build_op)
+    monkeypatch.setattr(
+        wvp,
+        "_can_use_whole_vae_fast_path",
+        lambda vae, z, group, on_chunk: (
+            z.shape == (1, 16, t_lat, 90, 160) and on_chunk is None,
+            rank,
+        ),
+    )
+
+    class _DummyTensor:
+        def __init__(self, shape: tuple[int, ...]) -> None:
+            self._inner = torch.zeros(shape, dtype=torch.bfloat16)
+            self.shape = self._inner.shape
+            self.dtype = self._inner.dtype
+            self.device = torch.device("cpu")
+
+        def __getitem__(self, item):
+            return self._inner[item]
+
+        def new_zeros(self, *args, **kwargs):
+            return self._inner.new_zeros(*args, **kwargs)
+
+    class _DummyVae:
+        def __init__(self, parallel_size: int = 8) -> None:
+            self.distributed_executor = SimpleNamespace(
+                parallel_size=parallel_size,
+                parallel_mode="tile",
+                group="dummy_group",
+            )
+            self.clear_cache_calls = 0
+
+        def is_distributed_enabled(self) -> bool:
+            return True
+
+        def clear_cache(self) -> None:
+            self.clear_cache_calls += 1
+
+    vae = _DummyVae(parallel_size=8)
+    z = _DummyTensor((1, 16, t_lat, 90, 160))
+    # Avoid creating a TPU tensor for rank_sh on CPU.
+    vae._tpu_wan_vae_jax_whole_rank_cache = {
+        (rank, "cpu"): torch.tensor([rank], dtype=torch.int32)
+    }
+
+    res = autoenc_cls.tiled_decode(vae, z, return_dict=True)
+    assert orig_calls == []
+    assert vae.clear_cache_calls == 1
+    assert len(op_calls) == 1
+    assert op_calls[0][0] == (1, 1, t_lat, 45, 40, 16)
+    assert op_calls[0][1] == t_lat
+    if rank == 0:
+        assert res.sample is fake_rank0_out
+    else:
+        assert res.sample.shape == (0,)
+
+    # Ineligible shape or smaller parallel_size falls back cleanly to orig_tiled_decode.
+    z_small = _DummyTensor((1, 8, 3, 4, 4))
+    assert (
+        autoenc_cls.tiled_decode(vae, z_small, return_dict=False)
+        == "orig_tiled_fallback"
+    )
+    vae_pp4 = _DummyVae(parallel_size=4)
+    assert (
+        autoenc_cls.tiled_decode(vae_pp4, z, return_dict=False) == "orig_tiled_fallback"
+    )
+    assert orig_calls == [(1, 8, 3, 4, 4), (1, 16, t_lat, 90, 160)]
