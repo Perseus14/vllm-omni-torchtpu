@@ -16,7 +16,6 @@ and `torchtpu_omni` (see [installation.md](installation.md#vllm_plugins-setting)
 Model code comes from vLLM-Omni; TPU fixes are applied as runtime patches.
 
 ## Environment variables
-
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `VLLM_OMNI_RING_KERNEL` | `True` | Enables the Pallas ICI-DMA diffusion ring attention kernel on TPU v7. Set this variable to `0` to fall back to the `ppermute` residual ring attention path. |
@@ -26,7 +25,7 @@ Model code comes from vLLM-Omni; TPU fixes are applied as runtime patches.
 | `VLLM_OMNI_RING_FUSED_PREP` | `False` | Fuses Wan self-attention Q/K RMSNorm, interleaved RoPE, head-major padding, Q score scaling, and local row-norm reductions into one Pallas kernel inside the ring attention `shard_map`. |
 | `VLLM_OMNI_FAST_OUTPUT` | `0` | Applies to all diffusion pipelines. Copies large diffusion output tensors directly from TPU into POSIX shared memory (transferring `bfloat16` as borrowed `uint16` views) and uses a bit-exact fast path in `finalize_diffusion_media` for `BCTHW` `NORMALIZED_FLOAT` NumPy output. |
 | `VLLM_OMNI_WAN_VAE_CONV_PAD` | `0` | On TPU, with autograd disabled, zero-pads the weights/bias of every `WanCausalConv3d` with `out_channels == 3` and `groups == 1` (the decoder `conv_out` of any `AutoencoderKLWan` with 3 output channels; not the 12-channel Wan2.2 TI2V-5B VAE) to 128 vector lanes and slices the result back to 3 channels. Applies to the non-sharded and tile-parallel decode paths only; spatial-shard decode (`WanDistCausalConv3d`) is unaffected. |
-| `VLLM_OMNI_WAN_HOST_SCHEDULE` | `0` | Keeps Wan2.2 `FlowUniPCMultistepScheduler.timesteps` on CPU and precomputes per-step B(h) scalar coefficients into cached `storage_offset == 0` device vectors to eliminate per-step scalar syncs and `linalg.solve` overhead. |
+| `VLLM_OMNI_WAN_HOST_SCHEDULE` | `0` | Keeps Wan2.2 `FlowUniPCMultistepScheduler.timesteps` on CPU and precomputes per-step B(h) scalar coefficients into cached `storage_offset == 0` device vectors to eliminate per-step scalar syncs and `linalg.solve` overhead. Applies to the UniPC scheduler of the Wan2.2 T2V, I2V, TI2V, VACE and S2V pipelines; run on TPU for T2V-A14B only (the TI2V per-token timestep path has not been run on TPU). |
 
 ## Roadmap
 
