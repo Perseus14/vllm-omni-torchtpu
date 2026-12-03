@@ -43,6 +43,9 @@ from vllm_omni_torchtpu.patches.safetensors_load import (
 from vllm_omni_torchtpu.patches.ulysses import (
     _patch_ulysses_inference_all_to_all_4d,
 )
+from vllm_omni_torchtpu.patches.wan_uint8_output import (
+    apply_wan_uint8_output_patch,
+)
 from vllm_omni_torchtpu.patches.wan_vae_multichip import (
     apply_wan_vae_multichip_patches,
 )
@@ -109,6 +112,7 @@ def apply_omni_model_specific_patches() -> None:
     _patch_ulysses_inference_all_to_all_4d()
     apply_wan_vae_multichip_patches()
     _patch_ring_attention()
+    apply_wan_uint8_output_patch()
 
 
 def _patch_diffusion_ipc_cpu_pack() -> None:
