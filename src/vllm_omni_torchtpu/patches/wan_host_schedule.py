@@ -15,16 +15,24 @@
 
 Gated on ``VLLM_OMNI_WAN_HOST_SCHEDULE=1`` (default OFF). Eliminates per-step
 host synchronizations and blocking host-to-device scalar transfers inside
-``FlowUniPCMultistepScheduler`` for Wan2.2 pipelines:
+``FlowUniPCMultistepScheduler`` for every Wan2.2 pipeline that builds a UniPC
+scheduler through ``pipeline_wan2_2`` or ``pipeline_wan2_2_s2v`` (T2V, I2V,
+TI2V, VACE and S2V; I2V and VACE reuse ``pipeline_wan2_2.build_wan_scheduler``).
+It has been run on TPU for T2V-A14B only; the TI2V per-token timestep path
+(a device mask multiplied by the host timestep) has not been run on TPU.
 
 1. Keeps ``FlowUniPCMultistepScheduler.timesteps`` on CPU for Wan pipelines so
    the expert-boundary compare and ``index_for_timestep`` lookup stay on host.
 2. Precomputes the entire UniPC B(h) scalar coefficient schedule on the target
-   device once per schedule (matching stock hardware rounding bit-for-bit) and
+   device once per schedule (same operations as stock, so the same rounding;
+   ``torch.equal`` to stock ``step()`` in the CPU tests) and
    materializes independent ``storage_offset() == 0`` device vectors via
    ``fresh_buffer`` + ``synchronize_tensors(..., wait=False)``, removing all
    per-step ``sigmas[i].to(device)``, ``.item()`` syncs, and device
    ``linalg.solve`` calls inside ``step()``.
+
+The host-resident timestep is still copied to the device once per transformer
+forward, in ``patches._wrap_fresh_timestep``.
 """
 
 from __future__ import annotations
