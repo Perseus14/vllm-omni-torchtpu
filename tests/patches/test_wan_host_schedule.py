@@ -19,18 +19,31 @@ import importlib
 import inspect
 import pkgutil
 import sys
+from contextlib import nullcontext
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
+from vllm_omni.diffusion.distributed import pipeline_parallel
+from vllm_omni.diffusion.distributed.cfg_parallel import CFGParallelMixin
+from vllm_omni.diffusion.distributed.pipeline_parallel import PipelineParallelMixin
+from vllm_omni.diffusion.forward_context import (
+    DenoiseProgressMixin,
+    get_forward_context,
+    set_forward_context,
+)
 from vllm_omni.diffusion.models import wan2_2
 from vllm_omni.diffusion.models.schedulers import FlowUniPCMultistepScheduler
 from vllm_omni.diffusion.models.wan2_2 import pipeline_wan2_2
+from vllm_omni.diffusion.models.wan2_2.scheduling_wan_euler import WanEulerScheduler
 from vllm_omni.diffusion.registry import _DIFFUSION_MODELS
 
+from vllm_omni_torchtpu import patches
 from vllm_omni_torchtpu.patches import wan_host_schedule
 
+_UPSTREAM_DIFFUSE = pipeline_wan2_2.Wan22Pipeline.diffuse
 _UPSTREAM_FLOW_UNIPC = FlowUniPCMultistepScheduler
 
 
@@ -65,9 +78,90 @@ class _LoopSyncAndH2DCounter(TorchDispatchMode):
 
 @pytest.fixture
 def clean_host_schedule(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        pipeline_parallel, "get_pipeline_parallel_world_size", lambda: 1
+    )
     for module_name in wan_host_schedule._WAN_HOST_SCHEDULE_PIPELINE_MODULES:
         mod = importlib.import_module(module_name)
         monkeypatch.setattr(mod, "FlowUniPCMultistepScheduler", _UPSTREAM_FLOW_UNIPC)
+
+
+class _ToyTransformer:
+    def __init__(self, name: str, scale: float) -> None:
+        self.name = name
+        self.scale = scale
+        self.do_true_cfg = False
+
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        timestep: torch.Tensor,
+        encoder_hidden_states: torch.Tensor,
+        **kwargs: Any,
+    ) -> tuple[torch.Tensor]:
+        del kwargs
+        ts = timestep.float().mean()
+        cond = encoder_hidden_states.float().mean()
+        pred = hidden_states.float() * self.scale + ts * 1e-3 + cond * 0.1
+        return (pred.to(hidden_states.dtype),)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> tuple[torch.Tensor]:
+        return self.forward(*args, **kwargs)
+
+
+class _ToyWanPipeline(PipelineParallelMixin, CFGParallelMixin, DenoiseProgressMixin):
+    def __init__(
+        self,
+        *,
+        is_dmd: bool = False,
+        expand_timesteps: bool = False,
+        solver_order: int = 2,
+        solver_type: str = "bh2",
+        predict_x0: bool = True,
+        steps: int = 40,
+        scheduler_cls: type = FlowUniPCMultistepScheduler,
+        transformer_cls: type = _ToyTransformer,
+    ) -> None:
+        self.transformer = transformer_cls("high", 0.5)
+        self.transformer_2 = transformer_cls("low", -0.25)
+        self.transformer_config = SimpleNamespace(patch_size=(1, 2, 2))
+        self.is_dmd = is_dmd
+        self.expand_timesteps = expand_timesteps
+        self._current_timestep = None
+        if is_dmd:
+            self.scheduler = WanEulerScheduler(num_train_timesteps=1000, shift=8.0)
+            self.scheduler.set_timesteps(3, device="cpu")
+        else:
+            self.scheduler = scheduler_cls(
+                num_train_timesteps=1000,
+                solver_order=solver_order,
+                solver_type=solver_type,
+                predict_x0=predict_x0,
+                shift=1.0,
+                prediction_type="flow_prediction",
+            )
+            self.scheduler.set_timesteps(steps, device="cpu", shift=5.0)
+        self.trace: list[tuple[int, str, float | None, bool, bool, int]] = []
+
+    def progress_bar(self, total: int) -> Any:
+        del total
+        return nullcontext(SimpleNamespace(update=lambda: None))
+
+    def predict_noise(self, current_model: Any = None, **kwargs: Any) -> torch.Tensor:
+        model = self.transformer if current_model is None else current_model
+        ctx = get_forward_context()
+        ts = kwargs["timestep"]
+        self.trace.append(
+            (
+                len(self.trace),
+                model.name,
+                ctx.denoise_timestep if ctx is not None else None,
+                isinstance(ts, torch.Tensor),
+                ts._base is None,
+                ts.storage_offset(),
+            )
+        )
+        return model(**kwargs)[0]
 
 
 def test_apply_gated_and_idempotent(
@@ -441,3 +535,85 @@ def test_fresh_timestep_moves_cpu_timestep_to_hidden_device(
     out_off = model.forward(hs_meta, ts_cpu)
     assert out_off.device == torch.device("cpu")
     assert len(synced) == 1
+
+
+@pytest.mark.parametrize("expand_timesteps", [False, True])
+def test_upstream_diffuse_loop_with_host_schedule_on_other_device(
+    clean_host_schedule: None,
+    monkeypatch: pytest.MonkeyPatch,
+    expand_timesteps: bool,
+) -> None:
+    """Unmodified upstream ``Wan22Pipeline.diffuse`` with latents off-host.
+
+    The host scheduler leaves ``timesteps`` on CPU while latents live on the
+    device (``meta`` here). Every transformer forward must still receive a
+    timestep on the hidden-state device, which is what the
+    ``_wrap_fresh_timestep`` move provides.
+    """
+    del clean_host_schedule
+    monkeypatch.setenv(wan_host_schedule.ENV, "1")
+    assert wan_host_schedule.apply_wan_host_schedule_patch() is True
+    monkeypatch.setattr(
+        "vllm_torchtpu.utils.synchronize_tensors", lambda tensors, wait=False: None
+    )
+
+    seen: list[tuple[str, torch.device, torch.device]] = []
+
+    class _SameDeviceTransformer(_ToyTransformer):
+        def forward(
+            self,
+            hidden_states: torch.Tensor,
+            timestep: torch.Tensor,
+            encoder_hidden_states: torch.Tensor,
+            **kwargs: Any,
+        ) -> tuple[torch.Tensor]:
+            seen.append((self.name, timestep.device, hidden_states.device))
+            assert timestep.device == hidden_states.device
+            return super().forward(
+                hidden_states, timestep, encoder_hidden_states, **kwargs
+            )
+
+    patches._wrap_fresh_timestep(_SameDeviceTransformer)
+
+    steps = 6
+    pipe = _ToyWanPipeline(
+        steps=steps,
+        expand_timesteps=expand_timesteps,
+        scheduler_cls=pipeline_wan2_2.FlowUniPCMultistepScheduler,
+        transformer_cls=_SameDeviceTransformer,
+    )
+    assert type(pipe.scheduler) is pipeline_wan2_2.FlowUniPCMultistepScheduler
+    pipe.scheduler.set_timesteps(steps, device="meta", shift=5.0)
+    timesteps = pipe.scheduler.timesteps
+    assert timesteps.device.type == "cpu"
+
+    meta = torch.device("meta")
+    latents = torch.empty(1, 4, 2, 4, 4, dtype=torch.float32, device=meta)
+    prompt = torch.empty(1, 8, 16, dtype=torch.bfloat16, device=meta)
+    neg = torch.empty(1, 8, 16, dtype=torch.bfloat16, device=meta)
+    extra: dict[str, Any] = {}
+    if expand_timesteps:
+        extra["latent_condition"] = torch.empty_like(latents)
+        extra["first_frame_mask"] = torch.empty(1, 1, 2, 4, 4, device=meta)
+
+    with set_forward_context():
+        out = _UPSTREAM_DIFFUSE(
+            pipe,
+            latents=latents,
+            timesteps=timesteps,
+            prompt_embeds=prompt,
+            negative_prompt_embeds=neg,
+            guidance_low=4.0,
+            guidance_high=3.0,
+            boundary_timestep=875.0,
+            dtype=torch.bfloat16,
+            attention_kwargs={},
+            **extra,
+        )
+
+    assert out.device == meta
+    assert out.shape == latents.shape
+    # Two forwards (cond + uncond) per step, on both experts, all on-device.
+    assert len(seen) == 2 * steps
+    assert {name for name, _, _ in seen} == {"high", "low"}
+    assert all(ts_dev == meta and hs_dev == meta for _, ts_dev, hs_dev in seen)
