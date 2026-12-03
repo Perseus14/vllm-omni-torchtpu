@@ -19,11 +19,15 @@ import functools
 from typing import Any
 
 import torch
+from vllm_torchtpu.envs import env_bool
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
 _DIFFUSION_INIT_DEVICE_WRAPPED = "_tpu_diffusion_init_device_wrapped"
+_RING_PREP_ENV = "VLLM_OMNI_RING_FUSED_PREP"
+_RING_PREP_PATCHED = "_tpu_wan_ring_prep_patched"
+_RING_PREP_ORIG_ATTR = "_tpu_orig_ring_prep_forward"
 
 
 def _patch_diffusion_worker_init_device() -> None:
@@ -205,3 +209,298 @@ def _patch_ring_attention() -> None:
         setattr(_tpu_attention_forward_impl, _RING_ATTENTION_PATCHED, True)
         Attention._forward_impl = _tpu_attention_forward_impl
     logger.info("Applied TPU patch: Pallas 2D Ring-Ulysses diffusion attention.")
+    _patch_wan_ring_prep()
+
+
+@functools.cache
+def _pallas_ring_prep_attention_op(
+    outer_size: int,
+    ring_size: int,
+    uly_size: int,
+    scale: float,
+    eps_q: float,
+    eps_k: float,
+    use_fixed_m: bool,
+    opt_cfg: Any,
+):
+    """Builds the torch custom op wrapping fused ring prep + ring attention."""
+    import jax
+    import numpy as np
+    from jax.sharding import PartitionSpec
+    from torch_tpu._internal import pallas
+
+    from vllm_omni_torchtpu.attention import (
+        _ring_opt_suffix,
+        validate_ring_mesh_groups,
+    )
+    from vllm_omni_torchtpu.kernels.diffusion_attention.ring_prep import (
+        ring_prep_attention_sharded,
+    )
+
+    validate_ring_mesh_groups(outer_size, ring_size, uly_size)
+    axis_names = ("batch", "ring", "uly")
+    mesh = pallas.get_pallas_mesh(
+        axis_names=axis_names,
+        mesh_shape=(outer_size, ring_size, uly_size),
+    )
+
+    sharded_6d_spec = PartitionSpec("batch", "ring", "uly", None, None, None)
+    sharded_7d_spec = PartitionSpec("batch", "ring", "uly", None, None, None, None)
+    replicated_1d_spec = PartitionSpec(None)
+    prep_kwargs: dict[str, Any] = {
+        "ring_axis": "ring",
+        "axis_names": axis_names,
+        "scale": scale,
+        "eps_q": eps_q,
+        "eps_k": eps_k,
+        "head_dim": 128,
+        "use_fixed_m": use_fixed_m,
+        "uniform_fixed_m": opt_cfg.uniform_fixed_m,
+        "use_dynamic_c": opt_cfg.use_dynamic_c,
+    }
+
+    def _fn(
+        qkv: jax.Array,
+        wq: jax.Array,
+        wk: jax.Array,
+        cos: jax.Array,
+        sin: jax.Array,
+    ) -> jax.Array:
+        return jax.shard_map(
+            functools.partial(ring_prep_attention_sharded, **prep_kwargs),
+            mesh=mesh,
+            in_specs=(
+                sharded_6d_spec,
+                replicated_1d_spec,
+                replicated_1d_spec,
+                sharded_6d_spec,
+                sharded_6d_spec,
+            ),
+            out_specs=sharded_7d_spec,
+            check_vma=False,
+        )(qkv, wq, wk, cos, sin)
+
+    # Resolve postponed annotations (`from __future__ import annotations`) for
+    # `pallas.jax_op` schema inference.
+    _fn.__annotations__ = {
+        "qkv": jax.Array,
+        "wq": jax.Array,
+        "wk": jax.Array,
+        "cos": jax.Array,
+        "sin": jax.Array,
+        "return": jax.Array,
+    }
+
+    def _hex64(val: float) -> str:
+        return f"{int(np.float64(val).view(np.uint64)):016x}"
+
+    fm_tag = "fm1" if use_fixed_m else "fm0"
+    suffix = _ring_opt_suffix(opt_cfg)
+    op_name = (
+        f"pallas::wan_ring_prep_attn_"
+        f"{outer_size}_{ring_size}_{uly_size}_{fm_tag}_"
+        f"{_hex64(scale)}_{_hex64(eps_q)}_{_hex64(eps_k)}{suffix}"
+    )
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(
+        op_name,
+        _fn,
+        mesh=mesh,
+        input_partition_specs=(
+            sharded_6d_spec,
+            replicated_1d_spec,
+            replicated_1d_spec,
+            sharded_6d_spec,
+            sharded_6d_spec,
+        ),
+        output_partition_specs=(sharded_7d_spec,),
+    )
+
+    def _fake(
+        qkv: torch.Tensor,
+        wq: torch.Tensor,
+        wk: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+    ) -> torch.Tensor:
+        del wq, wk, cos, sin
+        head_dim = 128
+        num_heads = (qkv.shape[5] // 3) // head_dim
+        return qkv.new_empty((1, 1, 1, qkv.shape[3], qkv.shape[4], num_heads, head_dim))
+
+    op.register_fake(_fake)
+    return op
+
+
+def can_fuse_ring_prep(
+    attn: Any,
+    hidden_states: torch.Tensor,
+    rotary_emb: tuple[torch.Tensor, torch.Tensor] | None,
+    attn_metadata: Any | None = None,
+) -> bool:
+    """Whether a ``WanSelfAttention`` call fits fused ring prep + ICI ring."""
+    from vllm_omni_torchtpu.attention import (
+        _SHORT_SHARD_2D_RING_MAX,
+        _ici_ring_kernel_hw_supported,
+        _ring_metadata_supported,
+        uses_tpu_flash_diffusion_backend,
+    )
+    from vllm_omni_torchtpu.rope import can_fuse_qk_norm_rope
+
+    if torch.is_grad_enabled():
+        return False
+    if hidden_states.device.type != "tpu" or hidden_states.ndim != 3:
+        return False
+    if not can_fuse_qk_norm_rope(attn, hidden_states, rotary_emb):
+        return False
+    if getattr(attn, "head_dim", None) != 128:
+        return False
+    assert rotary_emb is not None
+    if len(rotary_emb) != 2:
+        return False
+    cos, sin = rotary_emb
+    if cos.device != hidden_states.device or sin.device != hidden_states.device:
+        return False
+    batch_size = int(hidden_states.shape[0])
+    seq_len = int(hidden_states.shape[1])
+    valid_rope = (cos.ndim == 2 and cos.shape == (seq_len, 64)) or (
+        cos.ndim == 4
+        and cos.shape[0] in (1, batch_size)
+        and cos.shape[1] == seq_len
+        and cos.shape[2] == 1
+        and cos.shape[3] == 64
+    )
+    if cos.shape != sin.shape or not valid_rope:
+        return False
+    if (
+        not env_bool("VLLM_OMNI_RING_KERNEL", True)()
+        or not _ici_ring_kernel_hw_supported()
+    ):
+        return False
+
+    attn_layer = getattr(attn, "attn", None)
+    ring_runner = getattr(attn_layer, "ring_runner", None)
+    if (
+        attn_layer is None
+        or not getattr(attn_layer, "use_ring", False)
+        or ring_runner is None
+        or getattr(attn_layer, "causal", False)
+        or getattr(attn_layer, "_explicit_cross_contract", False)
+        or attn_layer.is_paged_kv_active()
+        or not uses_tpu_flash_diffusion_backend(
+            getattr(ring_runner, "attn_backend_pref", None)
+        )
+    ):
+        return False
+
+    strategy = attn_layer._get_active_parallel_strategy()
+    if strategy is getattr(attn_layer, "_no_parallel_strategy", None):
+        return False
+    if getattr(strategy, "name", None) == "ulysses":
+        return False
+
+    sp_group = getattr(ring_runner, "_sp_group", None)
+    ring_size = int(getattr(sp_group, "ring_world_size", 0))
+    uly_size = int(getattr(sp_group, "ulysses_world_size", 1))
+    if ring_size < 2 or uly_size != 1:
+        return False
+
+    if seq_len < 256:
+        return False
+    if ring_size >= 4 and ring_size % 2 == 0 and seq_len <= _SHORT_SHARD_2D_RING_MAX:
+        return False
+
+    checked_meta = attn_layer._with_kv_cache_dtype(attn_metadata)
+    return _ring_metadata_supported(checked_meta)
+
+
+def wan_self_attention_ring_prep(
+    attn: Any,
+    hidden_states: torch.Tensor,
+    rotary_emb: tuple[torch.Tensor, torch.Tensor],
+    attn_metadata: Any | None = None,
+) -> torch.Tensor:
+    """Runs ``WanSelfAttention.forward`` with fused ring prep + ICI ring."""
+    del attn_metadata
+    from vllm_omni_torchtpu.attention import _ring_opt_config
+
+    qkv, _ = attn.to_qkv(hidden_states)
+    batch, seq, _ = qkv.shape
+    cos, sin = rotary_emb
+    cos_t = cos.reshape(1 if cos.ndim == 2 else cos.shape[0], seq, -1)
+    sin_t = sin.reshape(1 if sin.ndim == 2 else sin.shape[0], seq, -1)
+    if not qkv.is_contiguous():
+        qkv = qkv.contiguous()
+    if not cos_t.is_contiguous():
+        cos_t = cos_t.contiguous()
+    if not sin_t.is_contiguous():
+        sin_t = sin_t.contiguous()
+
+    attn_layer = attn.attn
+    sp_group = attn_layer.ring_runner._sp_group
+    ring_size = int(sp_group.ring_world_size)
+    uly_size = int(getattr(sp_group, "ulysses_world_size", 1))
+    world_size = (
+        torch.distributed.get_world_size()
+        if torch.distributed.is_initialized()
+        else ring_size * uly_size
+    )
+    outer_size = max(1, world_size // (ring_size * uly_size))
+    use_fixed_m = env_bool("VLLM_OMNI_RING_FIXED_M", True)()
+    scale = float(attn_layer.softmax_scale)
+
+    op = _pallas_ring_prep_attention_op(
+        outer_size,
+        ring_size,
+        uly_size,
+        scale,
+        float(attn.norm_q.variance_epsilon),
+        float(attn.norm_k.variance_epsilon),
+        use_fixed_m,
+        _ring_opt_config(),
+    )
+    out = op(
+        qkv.unsqueeze(0).unsqueeze(0).unsqueeze(0),
+        attn.norm_q.weight,
+        attn.norm_k.weight,
+        cos_t.unsqueeze(0).unsqueeze(0).unsqueeze(0),
+        sin_t.unsqueeze(0).unsqueeze(0).unsqueeze(0),
+    )
+    out = out.reshape(batch, seq, attn.num_heads * attn.head_dim).type_as(qkv)
+    return attn.dropout(attn.to_out(out))
+
+
+def _patch_wan_ring_prep() -> bool:
+    """Install fused Wan ring-prep hook when ``VLLM_OMNI_RING_FUSED_PREP=1``."""
+    if not env_bool(_RING_PREP_ENV, False)():
+        return False
+
+    from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import (
+        WanSelfAttention,
+    )
+
+    if getattr(WanSelfAttention.forward, _RING_PREP_PATCHED, False):
+        return False
+
+    orig_forward = WanSelfAttention.forward
+
+    def _ring_prep_self_attention_forward(
+        self: Any,
+        hidden_states: torch.Tensor,
+        rotary_emb: Any = None,
+        attn_metadata: Any = None,
+    ) -> torch.Tensor:
+        if not can_fuse_ring_prep(self, hidden_states, rotary_emb, attn_metadata):
+            return orig_forward(self, hidden_states, rotary_emb, attn_metadata)
+        return wan_self_attention_ring_prep(
+            self, hidden_states, rotary_emb, attn_metadata
+        )
+
+    setattr(_ring_prep_self_attention_forward, _RING_PREP_PATCHED, True)
+    setattr(WanSelfAttention, _RING_PREP_ORIG_ATTR, orig_forward)
+    WanSelfAttention.forward = _ring_prep_self_attention_forward
+    logger.info(
+        "Applied TPU patch: fused q/k RMSNorm + RoPE + ring prep (%s=1).",
+        _RING_PREP_ENV,
+    )
+    return True

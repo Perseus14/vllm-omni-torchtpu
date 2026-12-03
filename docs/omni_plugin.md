@@ -15,6 +15,7 @@ Model code comes from vLLM-Omni; TPU fixes are applied as runtime patches.
 | `VLLM_OMNI_RING_FIXED_M` | `True` | Enables hybrid per-head fixed-m softmax in the Pallas ICI-DMA diffusion ring attention kernel. Set this variable to `0` to run online softmax on every head. |
 | `VLLM_OMNI_RING_UNIFORM` | `False` | Enables the uniform all-fixed-m fast path in the Pallas ICI-DMA diffusion ring attention kernel (omitting the `m` VMEM scratch buffer and per-head online branch when all heads satisfy the fixed-m bound, falling back to hybrid via `lax.cond` otherwise). |
 | `VLLM_OMNI_RING_DYNAMIC_C` | `False` | Computes sequence-length-aware fixed-m recenter and safety-bound constants (`get_fixed_m_constants`, assuming `max(\|V\|) <= 256.0`) instead of static defaults in the Pallas ICI-DMA diffusion ring attention kernel. |
+| `VLLM_OMNI_RING_FUSED_PREP` | `False` | Fuses Wan self-attention Q/K RMSNorm, interleaved RoPE, head-major padding, Q score scaling, and local row-norm reductions into one Pallas kernel inside the ring attention `shard_map`. |
 
 ## Roadmap
 
