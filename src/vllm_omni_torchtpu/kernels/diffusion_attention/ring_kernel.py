@@ -123,15 +123,14 @@ def estimate_vmem_bytes(
     *,
     single_buffered_q: bool = True,
     head_dim: int = 128,
-    uniform_fixed_m: bool = False,
 ) -> int:
     """Estimate scoped-VMEM usage in bytes on TPU v7x."""
     if block_kv_compute is None:
         block_kv_compute = block_kv
     scale = head_dim / 128.0
-    ml_bytes_per_row = (1.0 if uniform_fixed_m else 2.0) * NUM_SUBLANES * 4.0
+    ml_bytes_per_row = 2.0 * NUM_SUBLANES * 4.0
     per_row_128 = 1128.8 if single_buffered_q else 1661.9
-    per_row = ml_bytes_per_row + (per_row_128 - 2.0 * NUM_SUBLANES * 4.0) * scale
+    per_row = ml_bytes_per_row + (per_row_128 - ml_bytes_per_row) * scale
     est = (
         per_row * block_q
         + 4.28 * block_q_sub * block_kv_compute
@@ -320,14 +319,20 @@ def _pad_seq(tensor: Any, multiple: int, axis: int) -> Any:
 
 def max_row_norm_per_head(x: Any, *, seq_axis: int = 2) -> Any:
     """Max L2 row norm per head over batch and sequence."""
-    return jnp.sqrt((x.astype(jnp.float32) ** 2).sum(axis=-1).max(axis=(0, seq_axis)))
+    return jnp.sqrt((x.astype(jnp.float32) ** 2).sum(axis=-1)).max(axis=(0, seq_axis))
 
 
 def get_fixed_m_constants(
     kv_seq_len: int,
     v_max_bound: float = DEFAULT_MAX_V_BOUND,
 ) -> tuple[float, float]:
-    """Return exact ``(recenter_C, safe_bound)`` for total KV length ``kv_seq_len``."""
+    """Return exact ``(recenter_C, safe_bound)`` for total KV length ``kv_seq_len``.
+
+    Assumes ``max(|V|) <= v_max_bound`` (default ``DEFAULT_MAX_V_BOUND = 256.0``)
+    so that ``log2(kv_seq_len) + ceil(log2(v_max_bound)) + recenter <= 127.0``
+    prevents FP32 overflow in the unnormalized output accumulator while
+    ``recenter - 2 * safe_bound >= -125.0`` prevents subnormal underflow.
+    """
     if kv_seq_len <= 0:
         raise ValueError(f"kv_seq_len must be positive, got {kv_seq_len}")
     if v_max_bound <= 0.0:
@@ -337,6 +342,12 @@ def get_fixed_m_constants(
     recenter = 128.0 - max_accumulation_bits - output_headroom_bits - 1.0
     safe_window = recenter + 125.0
     safe_bound = float(int(safe_window // 2))
+    if recenter <= 0.0 or safe_bound <= 0.0:
+        raise ValueError(
+            f"No positive fixed-m headroom for kv_seq_len={kv_seq_len}, "
+            f"v_max_bound={v_max_bound} "
+            f"(recenter={recenter}, safe_bound={safe_bound})"
+        )
     return recenter, safe_bound
 
 
@@ -350,15 +361,17 @@ def ring_fixed_m_operands(
     """Build the (2, heads) scalar-prefetch array for hybrid/uniform fixed-m."""
     bound = qn_max * mk_h
     if safe_bound is None and recenter is None:
-        # Keep row 0 constant so scalar prefetch stays off Mosaic's critical path.
-        m = jnp.full_like(bound, float(math.floor(FIXED_M_RING_SAFE_BOUND)))
-        return jnp.stack([m, (bound <= FIXED_M_RING_SAFE_BOUND).astype(jnp.float32)])
-    if safe_bound is not None:
+        eff_safe = FIXED_M_RING_SAFE_BOUND
+    elif safe_bound is not None:
         eff_safe = safe_bound
     else:
         assert recenter is not None
         eff_safe = float(int((recenter + 125.0) // 2))
-    return jnp.stack([jnp.ceil(bound), (bound <= eff_safe).astype(jnp.float32)])
+    # Keep row 0 constant so scalar prefetch stays off Mosaic's critical path
+    # and heads with bound < eff_safe retain 2^(eff_safe - bound) extra |V|
+    # overflow headroom.
+    m = jnp.full_like(bound, float(math.floor(eff_safe)))
+    return jnp.stack([m, (bound <= eff_safe).astype(jnp.float32)])
 
 
 def fixed_m_update(qk: Any, v: Any, m: Any) -> tuple[Any, Any]:
@@ -736,25 +749,30 @@ def _ring_attention_kernel(
         else:
             _for_each_q_chunk(_init_online_chunk)
 
-    def _online_inner(qk: Any, v_chunk: Any, qsl: Any) -> tuple[Any, Any, Any]:
-        assert m_scratch_ref is not None
+    def _online_inner(
+        qk: Any, v_chunk: Any, m_prev: Any, l_prev: Any, o_prev: Any
+    ) -> tuple[Any, Any, Any]:
         step = bkv_compute_in
-        m_prev = m_scratch_ref[:, qsl]
-        l_prev: Any = None
-        o_prev: Any = None
         for c in range(0, qk.shape[0], step):
             m_next, alpha, l_curr, o_curr = online_update(
                 qk[c : c + step], v_chunk[c : c + step], m_prev
             )
-            if o_prev is None:
-                o_prev = o_scratch_ref[:, qsl]
-                l_prev = l_scratch_ref[:, qsl]
             o_prev = alpha[0:1, ...] * o_prev + o_curr
             m_prev, l_prev = m_next, l_curr + alpha * l_prev
-        assert l_prev is not None and o_prev is not None
         return m_prev, l_prev, o_prev
 
-    def _fixed_inner(qk: Any, v_chunk: Any, m_fix: Any) -> tuple[Any, Any]:
+    def _fixed_inner(
+        qk: Any, v_chunk: Any, m_fix: Any, l_prev: Any, o_prev: Any
+    ) -> tuple[Any, Any]:
+        step = bkv_compute_in
+        for c in range(0, qk.shape[0], step):
+            l_curr, o_curr = fixed_m_update(
+                qk[c : c + step], v_chunk[c : c + step], m_fix
+            )
+            l_prev, o_prev = l_prev + l_curr, o_prev + o_curr
+        return l_prev, o_prev
+
+    def _fixed_inner_deferred(qk: Any, v_chunk: Any, m_fix: Any) -> tuple[Any, Any]:
         step = bkv_compute_in
         l_acc: Any = None
         o_acc: Any = None
@@ -780,12 +798,29 @@ def _ring_attention_kernel(
                 k_blk, q_ref[qsl, :], NT_DIM_NUMBERS, preferred_element_type=float32
             )
             if fixed:
-                l_curr, o_curr = _fixed_inner(qk, v_chunk, _m_fixed())
-                l_scratch_ref[:, qsl] = l_scratch_ref[:, qsl] + l_curr
-                o_scratch_ref[:, qsl] = o_scratch_ref[:, qsl] + o_curr
+                if fixed_only:
+                    l_curr, o_curr = _fixed_inner_deferred(qk, v_chunk, _m_fixed())
+                    l_scratch_ref[:, qsl] = l_scratch_ref[:, qsl] + l_curr
+                    o_scratch_ref[:, qsl] = o_scratch_ref[:, qsl] + o_curr
+                else:
+                    l_prev, o_prev = _fixed_inner(
+                        qk,
+                        v_chunk,
+                        _m_fixed(),
+                        l_scratch_ref[:, qsl],
+                        o_scratch_ref[:, qsl],
+                    )
+                    l_scratch_ref[:, qsl] = l_prev
+                    o_scratch_ref[:, qsl] = o_prev
             else:
                 assert m_scratch_ref is not None
-                m_prev, l_prev, o_prev = _online_inner(qk, v_chunk, qsl)
+                m_prev, l_prev, o_prev = _online_inner(
+                    qk,
+                    v_chunk,
+                    m_scratch_ref[:, qsl],
+                    l_scratch_ref[:, qsl],
+                    o_scratch_ref[:, qsl],
+                )
                 m_scratch_ref[:, qsl] = m_prev
                 l_scratch_ref[:, qsl] = l_prev
                 o_scratch_ref[:, qsl] = o_prev
@@ -800,28 +835,31 @@ def _ring_attention_kernel(
 
     def _run_full(fixed: bool) -> None:
         n_iters = bkv // bkv_compute
-        if n_iters == 1:
+        if fixed_only and n_iters == 1:
             _step(0, bkv_compute, fixed)
         else:
             body = compute_body_fixed if fixed else compute_body_online
             lax.fori_loop(0, n_iters, body, None)
 
     def _run_tail(fixed: bool) -> None:
+        body = compute_body_fixed if fixed else compute_body_online
         if kv_seq_len % bkv == 0:
-            _run_full(fixed)
+            if fixed_only:
+                _run_full(fixed)
+            else:
+                lax.fori_loop(0, bkv // bkv_compute, body, None)
             return
         remain = kv_seq_len % bkv
         iter_num = (remain + bkv_compute - 1) // bkv_compute
-        body = compute_body_fixed if fixed else compute_body_online
         if remain % bkv_compute == 0:
-            if iter_num == 1:
+            if fixed_only and iter_num == 1:
                 _step(0, bkv_compute, fixed)
             else:
                 lax.fori_loop(0, iter_num, body, None)
         else:
-            if iter_num == 2:
+            if fixed_only and iter_num == 2:
                 _step(0, bkv_compute, fixed)
-            elif iter_num > 2:
+            elif iter_num > 1:
                 lax.fori_loop(0, iter_num - 1, body, None)
             _step((iter_num - 1) * bkv_compute, remain % bkv_compute, fixed)
 
@@ -1131,8 +1169,10 @@ def ring_attention_sharded(
     head_dim = q_s.shape[-1]
     q_s = (q_s * (scale * LOG2_E)).astype(q_s.dtype)
 
-    dyn_recenter, dyn_safe_bound = get_fixed_m_constants(shard_len * ring_size)
-    recenter = dyn_recenter if use_dynamic_c else FIXED_M_RECENTER
+    recenter = FIXED_M_RECENTER
+    dyn_safe_bound: float | None = None
+    if use_dynamic_c:
+        recenter, dyn_safe_bound = get_fixed_m_constants(shard_len * ring_size)
 
     mk = None
     if use_fixed_m:
