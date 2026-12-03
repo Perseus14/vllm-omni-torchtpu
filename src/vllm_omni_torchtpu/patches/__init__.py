@@ -38,6 +38,9 @@ from vllm_omni_torchtpu.patches.ulysses import (
     _patch_ulysses_inference_all_to_all_4d,
 )
 from vllm_omni_torchtpu.patches.wan_host_schedule import (
+    ENV as _HOST_SCHEDULE_ENV,
+)
+from vllm_omni_torchtpu.patches.wan_host_schedule import (
     apply_wan_host_schedule_patch,
 )
 from vllm_omni_torchtpu.patches.wan_vae_multichip import (
@@ -394,7 +397,6 @@ def _patch_wan_fresh_timestep() -> None:
 
 
 _FRESH_TIMESTEP_PATCHED = "_tpu_fresh_timestep_patched"
-_HOST_SCHEDULE_ENV = "VLLM_OMNI_WAN_HOST_SCHEDULE"
 
 
 def _wrap_fresh_timestep(cls: type) -> None:
