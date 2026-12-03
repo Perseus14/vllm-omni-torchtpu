@@ -25,7 +25,7 @@ import functools
 import math
 from contextlib import nullcontext
 from functools import cache as run_once
-from typing import Any
+from typing import Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -336,14 +336,40 @@ def _ici_ring_kernel_hw_supported() -> bool:
     return supported
 
 
+class _RingOptConfig(NamedTuple):
+    """Environment-gated options for ICI-DMA Pallas ring attention."""
+
+    uniform_fixed_m: bool = False
+    use_dynamic_c: bool = False
+
+
+def _ring_opt_config() -> _RingOptConfig:
+    return _RingOptConfig(
+        uniform_fixed_m=env_bool("VLLM_OMNI_RING_UNIFORM", False)(),
+        use_dynamic_c=env_bool("VLLM_OMNI_RING_DYNAMIC_C", False)(),
+    )
+
+
+def _ring_opt_suffix(cfg: _RingOptConfig) -> str:
+    if cfg == _RingOptConfig():
+        return ""
+    parts: list[str] = []
+    if cfg.uniform_fixed_m:
+        parts.append("u1")
+    if cfg.use_dynamic_c:
+        parts.append("dc1")
+    return "_" + "_".join(parts)
+
+
 @functools.cache
-def _pallas_ring_attention_op(
+def _build_pallas_ring_attention_op(
     outer_size: int,
     ring_size: int,
     uly_size: int,
     fuse_ulysses: bool,
     scale: float,
     use_fixed_m: bool,
+    opt_cfg: _RingOptConfig,
 ):
     """Builds the torch custom op for ICI-DMA Pallas ring attention."""
     validate_ring_mesh_groups(outer_size, ring_size, uly_size)
@@ -354,6 +380,14 @@ def _pallas_ring_attention_op(
     )
     spec = PartitionSpec("batch", "ring", "uly", None, None, None, None)
     do_fuse = bool(fuse_ulysses and uly_size > 1)
+    ring_kwargs: dict[str, Any] = {
+        "ring_axis": "ring",
+        "axis_names": axis_names,
+        "scale": scale,
+        "use_fixed_m": use_fixed_m,
+        "uniform_fixed_m": opt_cfg.uniform_fixed_m,
+        "use_dynamic_c": opt_cfg.use_dynamic_c,
+    }
 
     def _body(q: jax.Array, k: jax.Array, v: jax.Array) -> jax.Array:
         if do_fuse:
@@ -383,10 +417,7 @@ def _pallas_ring_attention_op(
                 jnp.expand_dims(q_u, axis=lead),
                 jnp.expand_dims(k_u, axis=lead),
                 jnp.expand_dims(v_u, axis=lead),
-                ring_axis="ring",
-                axis_names=axis_names,
-                scale=scale,
-                use_fixed_m=use_fixed_m,
+                **ring_kwargs,
             )
             out_s = jax.lax.all_to_all(
                 jnp.squeeze(out_u, axis=lead),
@@ -396,15 +427,7 @@ def _pallas_ring_attention_op(
                 tiled=True,
             )
             return jnp.expand_dims(out_s, axis=lead)
-        return ring_attention_sharded(
-            q,
-            k,
-            v,
-            ring_axis="ring",
-            axis_names=axis_names,
-            scale=scale,
-            use_fixed_m=use_fixed_m,
-        )
+        return ring_attention_sharded(q, k, v, **ring_kwargs)
 
     def _fn(q: jax.Array, k: jax.Array, v: jax.Array) -> jax.Array:
         return jax.shard_map(
@@ -418,9 +441,10 @@ def _pallas_ring_attention_op(
     scale_hex = f"{int(np.float64(scale).view(np.uint64)):016x}"
     fm_tag = "fm1" if use_fixed_m else "fm0"
     mode = "ring_ulysses_ici" if do_fuse else "ring_ici"
+    suffix = _ring_opt_suffix(opt_cfg)
     op_name = (
         f"pallas::diffusion_{mode}_attn_"
-        f"{outer_size}_{ring_size}_{uly_size}_{fm_tag}_{scale_hex}"
+        f"{outer_size}_{ring_size}_{uly_size}_{fm_tag}_{scale_hex}{suffix}"
     )
     # jax_op's stub types partition specs as tuple[tuple[str, ...], ...].
     # pyrefly: ignore[no-matching-overload]
@@ -433,6 +457,29 @@ def _pallas_ring_attention_op(
     )
     op.register_fake(lambda q, k, v: q.new_empty(q.shape))
     return op
+
+
+def _pallas_ring_attention_op(
+    outer_size: int,
+    ring_size: int,
+    uly_size: int,
+    fuse_ulysses: bool,
+    scale: float,
+    use_fixed_m: bool,
+):
+    """Builds the env-configured torch custom op for ICI-DMA Pallas ring attention."""
+    return _build_pallas_ring_attention_op(
+        outer_size,
+        ring_size,
+        uly_size,
+        fuse_ulysses,
+        scale,
+        use_fixed_m,
+        _ring_opt_config(),
+    )
+
+
+_pallas_ring_attention_op.cache_clear = _build_pallas_ring_attention_op.cache_clear  # type: ignore[attr-defined]
 
 
 @functools.cache
@@ -593,6 +640,25 @@ def tpu_ring_flash_attention(
     return out.reshape(*query.shape[:3], value.shape[-1])
 
 
+def _ring_metadata_supported(attn_metadata: Any | None) -> bool:
+    """Whether attention metadata is compatible with the TPU Pallas ring kernel."""
+    if attn_metadata is None:
+        return True
+    if (
+        getattr(attn_metadata, "attn_mask", None) is not None
+        or getattr(attn_metadata, "joint_query", None) is not None
+        or getattr(attn_metadata, "joint_key", None) is not None
+        or getattr(attn_metadata, "joint_value", None) is not None
+    ):
+        return False
+    extra = getattr(attn_metadata, "extra", None) or {}
+    return (
+        extra.get("valid_kv_length") is None
+        and extra.get("gate_compress") is None
+        and extra.get("kv_cache_dtype") in (None, "float")
+    )
+
+
 def can_run_tpu_ring_attention(
     ring_runner: Any,
     query: torch.Tensor,
@@ -624,21 +690,8 @@ def can_run_tpu_ring_attention(
         or value.shape[-1] % 8 != 0
     ):
         return False
-    if attn_metadata is not None:
-        if (
-            getattr(attn_metadata, "attn_mask", None) is not None
-            or getattr(attn_metadata, "joint_query", None) is not None
-            or getattr(attn_metadata, "joint_key", None) is not None
-            or getattr(attn_metadata, "joint_value", None) is not None
-        ):
-            return False
-        extra = getattr(attn_metadata, "extra", None) or {}
-        if (
-            extra.get("valid_kv_length") is not None
-            or extra.get("gate_compress") is not None
-            or extra.get("kv_cache_dtype") not in (None, "float")
-        ):
-            return False
+    if not _ring_metadata_supported(attn_metadata):
+        return False
     sp_group = getattr(ring_runner, "_sp_group", None)
     return int(getattr(sp_group, "ring_world_size", 0)) >= 1
 

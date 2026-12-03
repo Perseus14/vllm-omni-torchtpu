@@ -333,3 +333,213 @@ def test_sharded_ring_on_device_matches_fp32_reference(
         assert np.all(np.isfinite(out))
         rel_l2 = float(np.linalg.norm(out - ref) / np.linalg.norm(ref))
         assert rel_l2 < 7e-3
+
+
+def test_dynamic_fixed_m_constants_and_vmem_estimate() -> None:
+    import jax.numpy as jnp
+
+    recenter, safe_bound = ring_kernel.get_fixed_m_constants(75600)
+    assert recenter == 102.0
+    assert safe_bound == 113.0
+
+    qn = jnp.array([5.0, 11.2, 11.4], dtype=jnp.float32)
+    kn = jnp.array([10.0, 10.0, 10.0], dtype=jnp.float32)
+    mk_dyn = np.asarray(
+        ring_kernel.ring_fixed_m_operands(
+            qn, kn, safe_bound=safe_bound, recenter=recenter
+        )
+    )
+    np.testing.assert_allclose(mk_dyn[0], [50.0, 112.0, 114.0])
+    np.testing.assert_allclose(mk_dyn[1], [1.0, 1.0, 0.0])
+
+    vmem_hybrid = ring_kernel.estimate_vmem_bytes(
+        18944, 4736, 2176, 2176, uniform_fixed_m=False
+    )
+    vmem_uniform = ring_kernel.estimate_vmem_bytes(
+        18944, 4736, 2176, 2176, uniform_fixed_m=True
+    )
+    assert vmem_uniform < vmem_hybrid < ring_kernel.VMEM_LIMIT_BYTES
+
+
+def test_ring4_interpret_uniform_fixed_m_and_dynamic_c() -> None:
+    import jax
+
+    cpu_devices = jax.devices("cpu")
+    if len(cpu_devices) < 4:
+        xla_flags = " ".join(
+            tok
+            for tok in os.environ.get("XLA_FLAGS", "").split()
+            if not tok.startswith("--xla_force_host_platform_device_count=")
+        )
+        env = {
+            **os.environ,
+            "JAX_PLATFORMS": "cpu",
+            "XLA_FLAGS": (
+                f"{xla_flags} --xla_force_host_platform_device_count=8".strip()
+            ),
+        }
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "--noconftest",
+                (
+                    f"{os.path.abspath(__file__)}"
+                    "::test_ring4_interpret_uniform_fixed_m_and_dynamic_c"
+                ),
+                "-q",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+        return
+
+    import jax.numpy as jnp
+    from jax._src.pallas.mosaic.interpret import interpret_pallas_call as ipc
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    rng = np.random.default_rng(7)
+    ring_size = 4
+    shard_len = 310
+    batch = 2
+    seq_len = ring_size * shard_len
+    head_dim = 128
+    scale = head_dim**-0.5
+
+    axis_names = ("batch", "ring", "uly")
+    mesh = Mesh(
+        np.asarray(cpu_devices[:ring_size]).reshape(1, ring_size, 1), axis_names
+    )
+    spec = PartitionSpec(*axis_names)
+    sharding = NamedSharding(mesh, spec)
+
+    def _put(x: object, heads: int) -> object:
+        reshaped = jnp.swapaxes(
+            jnp.asarray(x).reshape(batch, ring_size, shard_len, heads, head_dim), 0, 1
+        )
+        return jax.device_put(reshaped[None, :, None, :, :, :, :], sharding)
+
+    pinned = {
+        "block_q": 256,
+        "block_kv": 128,
+        "block_kv_compute": 128,
+        "block_q_sub": 256,
+    }
+    # Case 1: all heads satisfy dynamic fixed-m -> uniform fast path.
+    # Case 2: head 3 scaled 20x -> falls back to hybrid via lax.cond.
+    for case_name, q_mult in [
+        ("uniform_dynamic_c", 1.0),
+        ("lax_cond_hybrid_fallback", 20.0),
+    ]:
+        q_np = rng.standard_normal((batch, seq_len, 4, head_dim), dtype=np.float32)
+        if q_mult != 1.0:
+            q_np[:, :, 3, :] *= q_mult
+        k_np = rng.standard_normal((batch, seq_len, 2, head_dim), dtype=np.float32)
+        v_np = rng.standard_normal((batch, seq_len, 2, head_dim), dtype=np.float32)
+
+        q_bf16 = jnp.asarray(q_np, dtype=jnp.bfloat16)
+        k_bf16 = jnp.asarray(k_np, dtype=jnp.bfloat16)
+        v_bf16 = jnp.asarray(v_np, dtype=jnp.bfloat16)
+        ref = _fp32_attention_reference(q_bf16, k_bf16, v_bf16, scale)
+        q_in, k_in, v_in = _put(q_bf16, 4), _put(k_bf16, 2), _put(v_bf16, 2)
+
+        pltpu.reset_tpu_interpret_mode_state()
+        base_fn = jax.jit(
+            jax.shard_map(
+                functools.partial(
+                    ring_kernel.ring_attention_sharded,
+                    ring_axis="ring",
+                    axis_names=axis_names,
+                    scale=scale,
+                    use_fixed_m=True,
+                    pinned=pinned,
+                    interpret=pltpu.InterpretParams(detect_races=True),
+                ),
+                mesh=mesh,
+                in_specs=(spec, spec, spec),
+                out_specs=spec,
+                check_vma=False,
+            )
+        )
+        base_sharded = np.asarray(base_fn(q_in, k_in, v_in), dtype=np.float32)[0, :, 0]
+        base_out = np.swapaxes(base_sharded, 0, 1).reshape(batch, seq_len, 4, head_dim)
+
+        pltpu.reset_tpu_interpret_mode_state()
+        fn = jax.jit(
+            jax.shard_map(
+                functools.partial(
+                    ring_kernel.ring_attention_sharded,
+                    ring_axis="ring",
+                    axis_names=axis_names,
+                    scale=scale,
+                    use_fixed_m=True,
+                    uniform_fixed_m=True,
+                    use_dynamic_c=True,
+                    pinned=pinned,
+                    interpret=pltpu.InterpretParams(detect_races=True),
+                ),
+                mesh=mesh,
+                in_specs=(spec, spec, spec),
+                out_specs=spec,
+                check_vma=False,
+            )
+        )
+        out_sharded = np.asarray(fn(q_in, k_in, v_in), dtype=np.float32)[0, :, 0]
+        out = np.swapaxes(out_sharded, 0, 1).reshape(batch, seq_len, 4, head_dim)
+        assert not (ipc.races is not None and ipc.races.races_found), (
+            f"Interpret detected DMA/semaphore race ({case_name})"
+        )
+        assert np.all(np.isfinite(out)), f"Non-finite output ({case_name})"
+        rel_l2_fp32 = float(np.linalg.norm(out - ref) / np.linalg.norm(ref))
+        base_rel_l2_fp32 = float(np.linalg.norm(base_out - ref) / np.linalg.norm(ref))
+        fp32_tol = 7e-3 if q_mult == 1.0 else max(7e-3, base_rel_l2_fp32 + 1e-3)
+        assert rel_l2_fp32 <= fp32_tol, (
+            f"{case_name}: rel_l2_fp32={rel_l2_fp32:.6f} > {fp32_tol:.6f} "
+            f"(base={base_rel_l2_fp32:.6f})"
+        )
+        rel_l2_base = float(np.linalg.norm(out - base_out) / np.linalg.norm(base_out))
+        assert rel_l2_base <= 2e-3, f"{case_name}: rel_l2_base={rel_l2_base:.6f} > 2e-3"
+
+
+def test_ring_opt_config_and_metadata_helper() -> None:
+    code = """
+import os
+from types import SimpleNamespace
+from unittest.mock import patch
+from vllm_omni_torchtpu import attention as omni_attn
+
+assert omni_attn._ring_opt_config() == omni_attn._RingOptConfig()
+assert omni_attn._ring_opt_suffix(omni_attn._RingOptConfig()) == ""
+
+with patch.dict(
+    os.environ,
+    {"VLLM_OMNI_RING_UNIFORM": "1", "VLLM_OMNI_RING_DYNAMIC_C": "1"},
+):
+    cfg = omni_attn._ring_opt_config()
+    assert cfg.uniform_fixed_m is True
+    assert cfg.use_dynamic_c is True
+    assert omni_attn._ring_opt_suffix(cfg) == "_u1_dc1"
+
+assert omni_attn._ring_metadata_supported(None) is True
+assert omni_attn._ring_metadata_supported(SimpleNamespace(extra={})) is True
+assert omni_attn._ring_metadata_supported(SimpleNamespace(attn_mask=object())) is False
+assert (
+    omni_attn._ring_metadata_supported(
+        SimpleNamespace(extra={"kv_cache_dtype": "fp8"})
+    )
+    is False
+)
+"""
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
