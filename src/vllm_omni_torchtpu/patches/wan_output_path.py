@@ -13,7 +13,9 @@
 # limitations under the License.
 """TPU runtime patch for fast bit-exact diffusion output transport & finalize.
 
-When ``VLLM_OMNI_WAN_FAST_OUTPUT=1`` (default OFF):
+When ``VLLM_OMNI_WAN_FAST_OUTPUT=1`` (default OFF). Both hooks are global: they
+apply to every diffusion pipeline served by the process, not only Wan (the flag
+is named after the workload it was measured on):
 
 1. Worker-side: replaces ``vllm_omni.diffusion.ipc._pack_tensor_if_large`` so
    large tensors are copied directly from device into a POSIX shared-memory
@@ -21,7 +23,9 @@ When ``VLLM_OMNI_WAN_FAST_OUTPUT=1`` (default OFF):
    ``uint16`` bits (``torch_dtype_view=True``) and ``borrow_on_unpack=True``.
    The engine's existing ``ipc._tensor_from_shm`` natively borrows that SHM
    mapping and views it back to ``bfloat16`` without copying or widening to
-   ``float32``.
+   ``float32``. The copy is synchronous on the default stream: ``d2h_stream``
+   and ``enable_registered_shm`` are ignored on the fast path. Any failure
+   falls back to the previously installed packer.
 2. Engine-side: installs a post-import hook on
    ``vllm_omni.diffusion.postprocess.media.finalize_diffusion_media`` for
    ``NORMALIZED_FLOAT`` ``BCTHW`` video with ``output_type="np"``: it performs
@@ -72,6 +76,13 @@ class _PostImportLoader(importlib.abc.Loader):
             callbacks = _PENDING.pop(self._name, [])
             if not _PENDING and _FINDER in sys.meta_path:
                 sys.meta_path.remove(_FINDER)
+        # Hand the module back to its real loader so ``importlib.reload`` and
+        # ``__spec__.loader`` introspection behave as if we were never here.
+        spec = getattr(module, "__spec__", None)
+        if spec is not None and spec.loader is self:
+            spec.loader = self._inner
+        if getattr(module, "__loader__", None) is self:
+            module.__loader__ = self._inner
         for callback in callbacks:
             callback(module)
 
@@ -114,73 +125,90 @@ def _when_imported(name: str, callback: Callable[[ModuleType], None]) -> None:
     callback(module)
 
 
-def _fast_pack_tensor_if_large(
-    val: Any,
-    d2h_stream: Any = None,
-    created: list[dict[str, Any]] | None = None,
-    *,
-    enable_registered_shm: bool = False,
-) -> Any:
-    import numpy as np
-    import torch
-    from vllm_omni.diffusion import ipc
+def _make_fast_pack_tensor_if_large(
+    orig_pack: Callable[..., Any],
+) -> Callable[..., Any]:
+    """Build the direct-to-SHM packer; ``orig_pack`` is the fallback."""
 
-    view_bytes = val.nelement() * val.element_size()
-    try:
-        storage_bytes = val.untyped_storage().nbytes()
-    except (RuntimeError, NotImplementedError):
-        storage_bytes = view_bytes
-    if max(view_bytes, storage_bytes) <= ipc._SHM_TENSOR_THRESHOLD:
-        return val.detach().cpu() if val.device.type != "cpu" else val
+    def _fast_pack_tensor_if_large(
+        val: Any,
+        d2h_stream: Any = None,
+        created: list[dict[str, Any]] | None = None,
+        *,
+        enable_registered_shm: bool = False,
+    ) -> Any:
+        import numpy as np
+        import torch
+        from vllm_omni.diffusion import ipc
 
-    original_dtype = val.dtype
-    is_bf16 = original_dtype == torch.bfloat16
-    if is_bf16:
-        numpy_dtype = np.dtype(np.uint16)
-    else:
+        view_bytes = val.nelement() * val.element_size()
         try:
-            numpy_dtype = torch.empty((), dtype=original_dtype).numpy().dtype
-        except TypeError:
-            orig_pack = getattr(ipc, "_tpu_wan_orig_pack_tensor", None)
-            if orig_pack is not None:
-                return orig_pack(
-                    val,
-                    d2h_stream,
-                    created,
-                    enable_registered_shm=enable_registered_shm,
-                )
-            raise
+            storage_bytes = val.untyped_storage().nbytes()
+        except Exception:
+            storage_bytes = view_bytes
+        if max(view_bytes, storage_bytes) <= ipc._SHM_TENSOR_THRESHOLD:
+            return val.detach().cpu() if val.device.type != "cpu" else val
 
-    src = val.detach()
-    if not src.is_contiguous():
-        src = src.contiguous()
+        def _fallback() -> Any:
+            return orig_pack(
+                val,
+                d2h_stream,
+                created,
+                enable_registered_shm=enable_registered_shm,
+            )
 
-    shm, shm_array, handle = ipc._new_shm_array(tuple(src.shape), numpy_dtype)
-    host_tensor = None
-    succeeded = False
-    try:
-        host_tensor = torch.from_numpy(shm_array)
+        original_dtype = val.dtype
+        is_bf16 = original_dtype == torch.bfloat16
         if is_bf16:
-            host_tensor = host_tensor.view(torch.bfloat16)
-        host_tensor.copy_(src)
-        handle.update(
-            {
-                "__tensor_shm__": True,
-                "torch_dtype": str(original_dtype),
-                "borrow_on_unpack": True,
-                **({"torch_dtype_view": True} if is_bf16 else {}),
-            }
-        )
-        succeeded = True
-    finally:
-        del host_tensor, shm_array
-        shm.close()
-        if not succeeded:
-            shm.unlink()
+            numpy_dtype = np.dtype(np.uint16)
+        else:
+            try:
+                numpy_dtype = torch.empty((), dtype=original_dtype).numpy().dtype
+            except TypeError:
+                return _fallback()
 
-    if created is not None:
-        created.append(handle)
-    return handle
+        shm = shm_array = host_tensor = None
+        succeeded = False
+        try:
+            src = val.detach()
+            if not src.is_contiguous():
+                src = src.contiguous()
+            shm, shm_array, handle = ipc._new_shm_array(tuple(src.shape), numpy_dtype)
+            host_tensor = torch.from_numpy(shm_array)
+            if is_bf16:
+                host_tensor = host_tensor.view(torch.bfloat16)
+            host_tensor.copy_(src)
+            handle.update(
+                {
+                    "__tensor_shm__": True,
+                    "torch_dtype": str(original_dtype),
+                    "borrow_on_unpack": True,
+                    **({"torch_dtype_view": True} if is_bf16 else {}),
+                }
+            )
+            succeeded = True
+        except Exception as exc:
+            logger.warning(
+                "Direct-to-SHM output packing failed (%s: %s); "
+                "falling back to the stock packer.",
+                type(exc).__name__,
+                exc,
+            )
+        finally:
+            del host_tensor, shm_array
+            if shm is not None:
+                shm.close()
+                if not succeeded:
+                    shm.unlink()
+        if not succeeded:
+            return _fallback()
+
+        if created is not None:
+            created.append(handle)
+        return handle
+
+    setattr(_fast_pack_tensor_if_large, _OUTPUT_PATH_PATCHED, True)
+    return _fast_pack_tensor_if_large
 
 
 def apply_wan_output_path_patch() -> bool:
@@ -214,9 +242,7 @@ def apply_wan_output_path_patch() -> bool:
         )
         return False
 
-    ipc._tpu_wan_orig_pack_tensor = orig_pack
-    setattr(_fast_pack_tensor_if_large, _OUTPUT_PATH_PATCHED, True)
-    ipc._pack_tensor_if_large = _fast_pack_tensor_if_large
+    ipc._pack_tensor_if_large = _make_fast_pack_tensor_if_large(orig_pack)
     logger.info("Applied TPU patch: direct-to-SHM uint16/borrowed output packing.")
     return True
 
@@ -262,11 +288,10 @@ def _patch_postprocess_media(media_mod: ModuleType) -> None:
         *,
         sampling_params: Any,
     ) -> dict[str, object]:
-        media.validate()
         if not media.prepared_for_transport:
-            raise ValueError(
-                "Diffusion media reached the engine before transport preparation"
-            )
+            # Let upstream validate and raise its own error.
+            return orig_finalize(media, sampling_params=sampling_params)
+        media.validate()
         video = media.video
         output_type = getattr(sampling_params, "output_type", None) or "np"
         if (
@@ -292,17 +317,15 @@ def _patch_postprocess_media(media_mod: ModuleType) -> None:
         }
 
     setattr(_fast_finalize_diffusion_media, _ENGINE_OUTPUT_PATCHED, True)
-    media_mod._tpu_wan_orig_finalize_diffusion_media = orig_finalize
     media_mod.finalize_diffusion_media = _fast_finalize_diffusion_media
 
 
 def _sync_diffusion_engine_binding(engine_mod: ModuleType) -> None:
-    if env_bool(ENV, False)():
-        from vllm_omni.diffusion.postprocess import media as media_mod
+    from vllm_omni.diffusion.postprocess import media as media_mod
 
-        patched = getattr(media_mod, "finalize_diffusion_media", None)
-        if callable(patched) and hasattr(engine_mod, "finalize_diffusion_media"):
-            engine_mod.finalize_diffusion_media = patched
+    patched = getattr(media_mod, "finalize_diffusion_media", None)
+    if callable(patched) and hasattr(engine_mod, "finalize_diffusion_media"):
+        engine_mod.finalize_diffusion_media = patched
 
 
 def apply_wan_output_path_engine_patch() -> bool:
