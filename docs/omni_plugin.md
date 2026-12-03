@@ -29,6 +29,17 @@ Model code comes from vLLM-Omni; TPU fixes are applied as runtime patches.
 | `VLLM_OMNI_WAN_HOST_SCHEDULE` | `0` | Keeps Wan2.2 `FlowUniPCMultistepScheduler.timesteps` on CPU and precomputes per-step B(h) scalar coefficients into cached `storage_offset == 0` device vectors to eliminate per-step scalar syncs and `linalg.solve` overhead. Applies to the UniPC scheduler of the Wan2.2 T2V, I2V, TI2V, VACE and S2V pipelines; run on TPU for T2V-A14B only (the TI2V per-token timestep path has not been run on TPU). |
 | `VLLM_OMNI_WAN_VAE_FAST_MERGE` | `0` | Replaces per-row/column Python loops in `DistributedAutoencoderKLWan.blend_v`/`blend_h` and `tile_merge` with vectorized blending and a single-graph JAX tile merge (`vllm_omni_torchtpu::vae_tile_merge_list`) on TPU; off TPU `tile_merge` stays the stock implementation. The vectorized `blend_v`/`blend_h` also serve `encode_tile_merge` and the non-distributed `tiled_encode`/`tiled_decode` of that class. Bit-exactness in `bfloat16` assumes power-of-two blend extents (e.g. the defaults 64, 32, 8). |
 | `VLLM_OMNI_WAN_VAE_TILE_2X4` | `0` | Uses a `2x4` tile grid (8 tiles; 1 tile per rank at `pp_size == 8`) for 1280x720 Wan VAE decoding when `pp_size == 8`. This moves the tile seams, so the output is not bit-identical to the stock grid. Non-720p inputs, `pp_size != 8` and patchified VAEs (`patch_size` set) keep the stock grid. |
+| `VLLM_OMNI_TPU_WAN_MK_FFN` | `0` | Enable the opt-in Wan2.2 Pallas FFN megakernel (`mouter_up` + rolling `W_dn`) on TPU v7x (skipped if detected chip VMEM < kernel budget). Output is **not** bit-identical to OFF because LN3, tanh-GELU, and `b_up` run in FP32 instead of BF16. With `REPLACE_WEIGHTS=0`, packed FFN weights are held alongside PyTorch weights (~11 GB extra HBM across 40 blocks x 2 experts). |
+| `VLLM_OMNI_TPU_WAN_MK_FFN_MODE` | `mouter_up` | FFN megakernel mode (`mouter_up`). |
+| `VLLM_OMNI_TPU_WAN_MK_FFN_NORM_1PASS` | `0` | Use single-pass FP32 variance in fused LN3 (`one_pass_norm`). |
+| `VLLM_OMNI_TPU_WAN_MK_FFN_REPLACE_WEIGHTS` | `0` | Replace original PyTorch FFN weights with 0-element sentinels after first pack to avoid the ~11 GB extra HBM copy. Leaves the model unable to save (`state_dict()` emits empty weights), reload (`load_state_dict()` fails on shape), or merge LoRA in place (`add_()` raises); any fallback request (`S < 512`, TI2V, autograd) after the first large request raises `RuntimeError` mid-request (small requests before the first large request still work). |
+| `VLLM_OMNI_TPU_WAN_MK_FFN_GELU` | `logistic` | FP32 tanh-GELU implementation (`logistic`, `tanh`, or `exp2`). |
+| `VLLM_OMNI_TPU_WAN_MK_FFN_PREFETCH_W_DN` | auto (`1` for default tiles) | Enable peeled rolling 4D weight prefetch for `W_dn`. |
+| `VLLM_OMNI_TPU_WAN_MK_FFN_VMEM_MIB` | `59` | Mosaic VMEM limit in MiB for the FFN megakernel. |
+| `VLLM_OMNI_TPU_WAN_MK_FFN_LP` | `0` | Enable `XLA_TPU_FORCE_LP_LLO_SCHEDULER` for the FFN megakernel. |
+| `VLLM_OMNI_TPU_WAN_MK_FFN_SNAKE_UP` | `1` | Enable snake traversal across output chunks in `W_up`. |
+| `VLLM_OMNI_TPU_WAN_MK_FFN_F32_BIAS_UP` | `1` | Add `b_up` in FP32 before GELU. |
+| `VLLM_OMNI_TPU_WAN_MK_FFN_{BM,BN,BK,WBUF,EP}_{UP,DN}`, `SUB_M_DN`, `SUB_N_DN`, `SUB_N_UP`, `NORM_ROWS` | v7x defaults | Tile and buffer sizes for `FfnNOuterV2Config`. |
 
 ## Roadmap
 
