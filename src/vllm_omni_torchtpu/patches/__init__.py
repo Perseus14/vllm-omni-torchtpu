@@ -424,13 +424,12 @@ def _wrap_fresh_timestep(cls: type) -> None:
         self: Any, hidden_states: Any, timestep: Any, *args: Any, **kwargs: Any
     ) -> Any:
         if isinstance(timestep, torch.Tensor):
-            if (
-                host_schedule_enabled()
-                and isinstance(hidden_states, torch.Tensor)
-                and timestep.device != hidden_states.device
-            ):
-                timestep = timestep.to(hidden_states.device)
-                return forward(self, hidden_states, timestep, *args, **kwargs)
+            if host_schedule_enabled() and isinstance(hidden_states, torch.Tensor):
+                if timestep.device != hidden_states.device:
+                    timestep = timestep.to(hidden_states.device)
+                    return forward(self, hidden_states, timestep, *args, **kwargs)
+                if timestep._base is None and timestep.storage_offset() == 0:
+                    return forward(self, hidden_states, timestep, *args, **kwargs)
             from vllm_torchtpu.utils import synchronize_tensors
 
             timestep = timestep.clone()
