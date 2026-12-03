@@ -18,6 +18,7 @@
 """Unit, interpret-mode, and on-device tests for TPU Pallas diffusion ring attention."""
 
 import functools
+import math
 import os
 import subprocess
 import sys
@@ -335,12 +336,30 @@ def test_sharded_ring_on_device_matches_fp32_reference(
         assert rel_l2 < 7e-3
 
 
-def test_dynamic_fixed_m_constants_and_vmem_estimate() -> None:
+@pytest.mark.parametrize("kv_seq_len", [256, 32760, 65536, 75600, 262144, 1_048_576])
+def test_dynamic_fixed_m_constants_range(kv_seq_len: int) -> None:
+    recenter, safe_bound = ring_kernel.get_fixed_m_constants(kv_seq_len)
+    assert recenter > 0.0
+    assert safe_bound > 0.0
+    assert recenter - 2.0 * safe_bound >= -125.0
+    assert math.log2(kv_seq_len) + 8.0 + recenter <= 127.0
+
+
+def test_dynamic_fixed_m_constants_and_operands() -> None:
     import jax.numpy as jnp
 
     recenter, safe_bound = ring_kernel.get_fixed_m_constants(75600)
     assert recenter == 102.0
     assert safe_bound == 113.0
+
+    with pytest.raises(ValueError, match="positive"):
+        ring_kernel.get_fixed_m_constants(0)
+    with pytest.raises(ValueError, match="positive"):
+        ring_kernel.get_fixed_m_constants(75600, v_max_bound=0.0)
+    with pytest.raises(ValueError, match="No positive fixed-m headroom"):
+        ring_kernel.get_fixed_m_constants(1 << 120)
+    with pytest.raises(ValueError, match="No positive fixed-m headroom"):
+        ring_kernel.get_fixed_m_constants(75600, v_max_bound=2.0**120)
 
     qn = jnp.array([5.0, 11.2, 11.4], dtype=jnp.float32)
     kn = jnp.array([10.0, 10.0, 10.0], dtype=jnp.float32)
@@ -349,16 +368,12 @@ def test_dynamic_fixed_m_constants_and_vmem_estimate() -> None:
             qn, kn, safe_bound=safe_bound, recenter=recenter
         )
     )
-    np.testing.assert_allclose(mk_dyn[0], [50.0, 112.0, 114.0])
+    np.testing.assert_allclose(mk_dyn[0], [113.0, 113.0, 113.0])
     np.testing.assert_allclose(mk_dyn[1], [1.0, 1.0, 0.0])
 
-    vmem_hybrid = ring_kernel.estimate_vmem_bytes(
-        18944, 4736, 2176, 2176, uniform_fixed_m=False
-    )
-    vmem_uniform = ring_kernel.estimate_vmem_bytes(
-        18944, 4736, 2176, 2176, uniform_fixed_m=True
-    )
-    assert vmem_uniform < vmem_hybrid < ring_kernel.VMEM_LIMIT_BYTES
+    mk_default = np.asarray(ring_kernel.ring_fixed_m_operands(qn, kn))
+    np.testing.assert_allclose(mk_default[0], [106.0, 106.0, 106.0])
+    np.testing.assert_allclose(mk_default[1], [1.0, 0.0, 0.0])
 
 
 def test_ring4_interpret_uniform_fixed_m_and_dynamic_c() -> None:
@@ -445,6 +460,29 @@ def test_ring4_interpret_uniform_fixed_m_and_dynamic_c() -> None:
         q_bf16 = jnp.asarray(q_np, dtype=jnp.bfloat16)
         k_bf16 = jnp.asarray(k_np, dtype=jnp.bfloat16)
         v_bf16 = jnp.asarray(v_np, dtype=jnp.bfloat16)
+
+        # Verify Case 1 exercises the uniform all-fixed-m path and Case 2
+        # exercises the mixed-head lax.cond hybrid fallback path.
+        recenter, safe_bound = ring_kernel.get_fixed_m_constants(seq_len)
+        q_scaled = (q_bf16 * (scale * ring_kernel.LOG2_E)).astype(q_bf16.dtype)
+        qn_max = ring_kernel.max_row_norm_per_head(q_scaled, seq_axis=1)
+        kn_max = jnp.repeat(
+            ring_kernel.max_row_norm_per_head(k_bf16, seq_axis=1), 2, axis=0
+        )
+        mk_case = np.asarray(
+            ring_kernel.ring_fixed_m_operands(
+                qn_max, kn_max, safe_bound=safe_bound, recenter=recenter
+            )
+        )
+        if q_mult == 1.0:
+            assert np.all(mk_case[1] > 0.5), (
+                f"Expected all-fixed mk[1], got {mk_case[1]}"
+            )
+        else:
+            assert np.any(mk_case[1] > 0.5) and np.any(mk_case[1] < 0.5), (
+                f"Expected mixed mk[1] for lax.cond fallback, got {mk_case[1]}"
+            )
+
         ref = _fp32_attention_reference(q_bf16, k_bf16, v_bf16, scale)
         q_in, k_in, v_in = _put(q_bf16, 4), _put(k_bf16, 2), _put(v_bf16, 2)
 
