@@ -14,7 +14,7 @@ Opt-in runtime patches are controlled by `VLLM_OMNI_*` environment variables
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `VLLM_OMNI_WAN_UINT8_OUTPUT` | `0` | Performs on-device fused `BCTHW -> BTHWC` denormalize and `uint8` conversion via `vllm_omni_torchtpu::video_to_uint8`, returning `uint8` `[0, 255]` NumPy frames for `output_type="np"` requests without pending float consumers. |
+| `VLLM_OMNI_WAN_UINT8_OUTPUT` | `0` | On TPU, runs vLLM-Omni's device-side `uint8` video reduction (`reduce_video_to_uint8_frames`: denormalize, `BCTHW -> BTHWC`, scale, round, cast) as one fused op, `vllm_omni_torchtpu::video_to_uint8`. Applies to all video pipelines. Only takes effect when `uint8` transport is enabled upstream with `--video-output-transport '{"enable_device_postprocess": true}'`; the flag itself does not change the output dtype. |
 
 ## Roadmap
 

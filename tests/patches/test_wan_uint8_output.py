@@ -22,7 +22,7 @@ import numpy as np
 import pytest
 import torch
 from vllm_omni.diffusion import ipc
-from vllm_omni.diffusion.data import DiffusionOutput
+from vllm_omni.diffusion.data import DiffusionOutput, VideoOutputTransportConfig
 from vllm_omni.diffusion.media import (
     DiffusionMediaOutput,
     FloatVideoConsumer,
@@ -48,29 +48,14 @@ _ORIG_RUNNER_PREPARE = diffusion_model_runner.prepare_diffusion_media_for_transp
 @pytest.fixture
 def clean_uint8_output(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(device_reduction, "reduce_video_to_uint8_frames", _ORIG_REDUCE)
-    monkeypatch.setattr(
-        device_reduction, "prepare_diffusion_media_for_transport", _ORIG_PREPARE
-    )
-    monkeypatch.setattr(
-        diffusion_model_runner,
-        "prepare_diffusion_media_for_transport",
-        _ORIG_RUNNER_PREPARE,
-    )
-    for attr in (
-        wan_uint8_output._ORIG_REDUCE_ATTR,
-        wan_uint8_output._ORIG_PREPARE_ATTR,
-    ):
-        if hasattr(device_reduction, attr):
-            monkeypatch.delattr(device_reduction, attr)
     yield
-    monkeypatch.setattr(device_reduction, "reduce_video_to_uint8_frames", _ORIG_REDUCE)
-    monkeypatch.setattr(
-        device_reduction, "prepare_diffusion_media_for_transport", _ORIG_PREPARE
-    )
-    monkeypatch.setattr(
-        diffusion_model_runner,
-        "prepare_diffusion_media_for_transport",
-        _ORIG_RUNNER_PREPARE,
+
+
+def _od_config(*, enable_device_postprocess: bool) -> SimpleNamespace:
+    return SimpleNamespace(
+        video_output_transport=VideoOutputTransportConfig(
+            enable_device_postprocess=enable_device_postprocess
+        )
     )
 
 
@@ -81,11 +66,6 @@ def test_uint8_output_apply_gated_and_idempotent(
     monkeypatch.delenv(wan_uint8_output.ENV, raising=False)
     assert wan_uint8_output.apply_wan_uint8_output_patch() is False
     assert device_reduction.reduce_video_to_uint8_frames is _ORIG_REDUCE
-    assert device_reduction.prepare_diffusion_media_for_transport is _ORIG_PREPARE
-    assert (
-        diffusion_model_runner.prepare_diffusion_media_for_transport
-        is _ORIG_RUNNER_PREPARE
-    )
 
     monkeypatch.setenv(wan_uint8_output.ENV, "0")
     assert wan_uint8_output.apply_wan_uint8_output_patch() is False
@@ -93,22 +73,19 @@ def test_uint8_output_apply_gated_and_idempotent(
     monkeypatch.setenv(wan_uint8_output.ENV, "1")
     assert wan_uint8_output.apply_wan_uint8_output_patch() is True
     patched_reduce = device_reduction.reduce_video_to_uint8_frames
-    patched_prepare = device_reduction.prepare_diffusion_media_for_transport
     assert patched_reduce is not _ORIG_REDUCE
-    assert patched_prepare is not _ORIG_PREPARE
-    assert (
-        diffusion_model_runner.prepare_diffusion_media_for_transport is patched_prepare
-    )
     assert (
         getattr(patched_reduce, wan_uint8_output._UINT8_REDUCE_PATCHED, False) is True
     )
+    # Transport preparation is upstream's and stays untouched.
+    assert device_reduction.prepare_diffusion_media_for_transport is _ORIG_PREPARE
     assert (
-        getattr(patched_prepare, wan_uint8_output._UINT8_PREPARE_PATCHED, False) is True
+        diffusion_model_runner.prepare_diffusion_media_for_transport
+        is _ORIG_RUNNER_PREPARE
     )
 
     assert wan_uint8_output.apply_wan_uint8_output_patch() is False
     assert device_reduction.reduce_video_to_uint8_frames is patched_reduce
-    assert device_reduction.prepare_diffusion_media_for_transport is patched_prepare
 
 
 def test_uint8_output_drift_guard_skips_cleanly(
@@ -125,7 +102,6 @@ def test_uint8_output_drift_guard_skips_cleanly(
     )
     assert wan_uint8_output.apply_wan_uint8_output_patch() is False
     assert device_reduction.reduce_video_to_uint8_frames is _drifted_reduce
-    assert device_reduction.prepare_diffusion_media_for_transport is _ORIG_PREPARE
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
@@ -158,19 +134,15 @@ def test_video_to_uint8_jax_matches_upstream_exact(
     assert np.array_equal(got, ref)
 
 
-def test_uint8_output_prepare_and_shm_roundtrip(
-    clean_uint8_output: None, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    del clean_uint8_output
-    monkeypatch.setenv(wan_uint8_output.ENV, "1")
-    assert wan_uint8_output.apply_wan_uint8_output_patch() is True
-
-    torch.manual_seed(3)
-    # Exceeds ipc._SHM_TENSOR_THRESHOLD (1 MB) even after uint8 reduction.
-    vid = torch.randn(1, 3, 17, 128, 192, dtype=torch.bfloat16).clamp(-1.0, 1.0)
-    ref_u8 = _ORIG_REDUCE(vid, do_denormalize=True, preserve_input_dtype=False).numpy()
-
-    media = DiffusionMediaOutput(
+def _float_media(vid: torch.Tensor, *, rife: bool = False) -> DiffusionMediaOutput:
+    constraints = (
+        VideoTransportConstraints(
+            pending_float_consumers=frozenset({FloatVideoConsumer.FRAME_INTERPOLATION})
+        )
+        if rife
+        else VideoTransportConstraints()
+    )
+    return DiffusionMediaOutput(
         video=VideoMediaOutput(
             tensor=vid,
             spec=VideoTensorSpec(
@@ -178,16 +150,62 @@ def test_uint8_output_prepare_and_shm_roundtrip(
                 encoding=VideoTensorEncoding.NORMALIZED_FLOAT,
                 value_range=VideoValueRange.NEGATIVE_ONE_TO_ONE,
             ),
+            constraints=constraints,
         ),
         prepared_for_transport=False,
     )
-    disabled_cfg = SimpleNamespace(
-        video_output_transport=SimpleNamespace(enable_device_postprocess=False)
-    )
+
+
+def test_uint8_output_flag_does_not_override_transport_config(
+    clean_uint8_output: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The env flag only swaps the reduction; the operator's config decides dtype."""
+    del clean_uint8_output
+    monkeypatch.setenv(wan_uint8_output.ENV, "1")
+    assert wan_uint8_output.apply_wan_uint8_output_patch() is True
+
+    vid = torch.randn(1, 3, 5, 16, 20, dtype=torch.bfloat16).clamp(-1.0, 1.0)
     params = OmniDiffusionSamplingParams(output_type="np")
     prepared = device_reduction.prepare_diffusion_media_for_transport(
-        media, od_config=disabled_cfg, sampling_params=params
+        _float_media(vid),
+        od_config=_od_config(enable_device_postprocess=False),
+        sampling_params=params,
     )
+    assert prepared.video.spec.encoding is VideoTensorEncoding.NORMALIZED_FLOAT
+    assert prepared.video.tensor.dtype == torch.bfloat16
+    frames = finalize_diffusion_media(prepared, sampling_params=params)["payload"][
+        "video"
+    ]
+    assert frames.dtype == np.float32
+
+
+def test_uint8_output_prepare_and_shm_roundtrip(
+    clean_uint8_output: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del clean_uint8_output
+    monkeypatch.setenv(wan_uint8_output.ENV, "1")
+    assert wan_uint8_output.apply_wan_uint8_output_patch() is True
+    patched_reduce = device_reduction.reduce_video_to_uint8_frames
+    reduce_calls: list[tuple[int, ...]] = []
+
+    def _spy_reduce(video, **kwargs):
+        reduce_calls.append(tuple(video.shape))
+        return patched_reduce(video, **kwargs)
+
+    monkeypatch.setattr(device_reduction, "reduce_video_to_uint8_frames", _spy_reduce)
+
+    torch.manual_seed(3)
+    # Exceeds ipc._SHM_TENSOR_THRESHOLD (1 MB) even after uint8 reduction.
+    vid = torch.randn(1, 3, 17, 128, 192, dtype=torch.bfloat16).clamp(-1.0, 1.0)
+    ref_u8 = _ORIG_REDUCE(vid, do_denormalize=True, preserve_input_dtype=False).numpy()
+
+    enabled_cfg = _od_config(enable_device_postprocess=True)
+    params = OmniDiffusionSamplingParams(output_type="np")
+    # Upstream's own transport preparation reaches the patched reduction.
+    prepared = device_reduction.prepare_diffusion_media_for_transport(
+        _float_media(vid), od_config=enabled_cfg, sampling_params=params
+    )
+    assert reduce_calls == [(1, 3, 17, 128, 192)]
     assert prepared.prepared_for_transport is True
     assert prepared.video.spec.encoding is VideoTensorEncoding.UINT8_FRAMES
     assert prepared.video.spec.layout is VideoTensorLayout.BTHWC
@@ -208,32 +226,17 @@ def test_uint8_output_prepare_and_shm_roundtrip(
 
     # Non-np output_type or pending float consumers keep NORMALIZED_FLOAT.
     pil_prepared = device_reduction.prepare_diffusion_media_for_transport(
-        media,
-        od_config=disabled_cfg,
+        _float_media(vid),
+        od_config=enabled_cfg,
         sampling_params=OmniDiffusionSamplingParams(output_type="pil"),
     )
     assert pil_prepared.video.spec.encoding is VideoTensorEncoding.NORMALIZED_FLOAT
 
-    rife_media = DiffusionMediaOutput(
-        video=VideoMediaOutput(
-            tensor=vid,
-            spec=VideoTensorSpec(
-                layout=VideoTensorLayout.BCTHW,
-                encoding=VideoTensorEncoding.NORMALIZED_FLOAT,
-                value_range=VideoValueRange.NEGATIVE_ONE_TO_ONE,
-            ),
-            constraints=VideoTransportConstraints(
-                pending_float_consumers=frozenset(
-                    {FloatVideoConsumer.FRAME_INTERPOLATION}
-                )
-            ),
-        ),
-        prepared_for_transport=False,
-    )
     rife_prepared = device_reduction.prepare_diffusion_media_for_transport(
-        rife_media, od_config=disabled_cfg, sampling_params=params
+        _float_media(vid, rife=True), od_config=enabled_cfg, sampling_params=params
     )
     assert rife_prepared.video.spec.encoding is VideoTensorEncoding.NORMALIZED_FLOAT
+    assert len(reduce_calls) == 1
 
 
 def test_uint8_output_non_cpu_routes_to_jax_op(
@@ -280,6 +283,39 @@ def test_uint8_output_non_cpu_routes_to_jax_op(
     )
     assert out_grad.dtype == torch.uint8
     assert len(op_calls) == 1
+
+
+@pytest.mark.parametrize(
+    "fake_video",
+    [
+        SimpleNamespace(device=SimpleNamespace(type="tpu"), ndim=4, numel=lambda: 48),
+        SimpleNamespace(device=SimpleNamespace(type="tpu"), ndim=5, numel=lambda: 0),
+    ],
+    ids=["ndim4", "empty"],
+)
+def test_uint8_output_tpu_non_5d_or_empty_falls_back(
+    monkeypatch: pytest.MonkeyPatch, fake_video: SimpleNamespace
+) -> None:
+    orig_calls: list[tuple[object, bool, bool]] = []
+
+    def _orig_reduce(video, *, do_denormalize=True, preserve_input_dtype=False):
+        orig_calls.append((video, do_denormalize, preserve_input_dtype))
+        return "stock"
+
+    monkeypatch.setattr(device_reduction, "reduce_video_to_uint8_frames", _orig_reduce)
+    monkeypatch.setenv(wan_uint8_output.ENV, "1")
+    assert wan_uint8_output.apply_wan_uint8_output_patch() is True
+
+    def _no_op():
+        raise AssertionError("fused op must not be built for ineligible input")
+
+    monkeypatch.setattr(wan_uint8_output, "_get_video_to_uint8_op", _no_op)
+    with torch.no_grad():
+        out = device_reduction.reduce_video_to_uint8_frames(
+            fake_video, do_denormalize=False, preserve_input_dtype=True
+        )
+    assert out == "stock"
+    assert orig_calls == [(fake_video, False, True)]
 
 
 def test_get_video_to_uint8_op_fake_tensor_trace() -> None:
