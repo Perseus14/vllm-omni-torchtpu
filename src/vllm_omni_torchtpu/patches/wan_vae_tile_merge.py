@@ -20,10 +20,14 @@ eager XLA ops during rank-0 ``tile_merge``.
 Opt-in environment flags (both default OFF):
 - ``VLLM_OMNI_WAN_VAE_FAST_MERGE=1``: patches ``DistributedAutoencoderKLWan``
   with vectorized ``blend_v`` / ``blend_h`` and a single-graph JAX
-  ``tile_merge`` (``vllm_omni_torchtpu::vae_tile_merge_list``) on TPU, with a
-  vectorized PyTorch fallback on CPU.
+  ``tile_merge`` (``vllm_omni_torchtpu::vae_tile_merge_list``) for 5-D tiles
+  on TPU. Any other input goes to the stock ``tile_merge``. The blend
+  overrides are methods of the class, so they also serve
+  ``encode_tile_merge`` and the inherited non-distributed ``tiled_encode`` /
+  ``tiled_decode``.
 - ``VLLM_OMNI_WAN_VAE_TILE_2X4=1``: switches 1280x720 decoding on ``pp_size >= 8``
-  to a 1-tile-per-rank 2x4 tile grid.
+  to a 2x4 tile grid (8 tiles; 1 tile per rank at ``pp_size == 8``). This
+  moves the tile seams, so the output is not bit-identical to the stock grid.
 """
 
 from __future__ import annotations
@@ -46,12 +50,9 @@ _TILE_2X4_ENV_FLAG = "VLLM_OMNI_WAN_VAE_TILE_2X4"
 
 _WAN_PATCH_ATTR = "_tpu_wan_vae_merge_patched"
 _WAN_SPLIT_PATCH_ATTR = "_tpu_wan_vae_split_patched"
-_ORIG_BLEND_V_ATTR = "_tpu_wan_orig_blend_v"
-_ORIG_BLEND_H_ATTR = "_tpu_wan_orig_blend_h"
-_ORIG_TILE_MERGE_ATTR = "_tpu_wan_orig_tile_merge"
-_ORIG_TILE_SPLIT_ATTR = "_tpu_wan_orig_tile_split"
 
-# 1-tile-per-rank geometry for 1280x720 (90x160 latents) on pp_size=8.
+# 2x4 (8-tile) geometry for 1280x720 (90x160 latents): 1 tile per rank at
+# pp_size == 8.
 _TILE_2X4_MIN_H = 432
 _TILE_2X4_STRIDE_H = 368
 _TILE_2X4_MIN_W = 384
@@ -120,74 +121,6 @@ def _blend_h_vectorized(
         )
         b[:, :, :, :, :bw] = a[:, :, :, :, -bw:] * w_a + b[:, :, :, :, :bw] * w_b
     return b
-
-
-def _merge_tiles_torch(
-    coord_tensor_map: dict[tuple[int, ...], torch.Tensor],
-    grid_shape: tuple[int, int],
-    tile_spec: dict[str, Any],
-    patch_size: int = 1,
-) -> torch.Tensor:
-    """Pure-functional vectorized PyTorch tile merge matching ``tile_merge``."""
-    import torch
-
-    grid_h, grid_w = grid_shape
-    stride_h = int(tile_spec["tile_sample_stride_height"])
-    stride_w = int(tile_spec["tile_sample_stride_width"])
-    blend_h = int(tile_spec["blend_height"])
-    blend_w = int(tile_spec["blend_width"])
-    sample_h = int(tile_spec["sample_height"])
-    sample_w = int(tile_spec["sample_width"])
-
-    cur_grid: list[list[torch.Tensor | None]] = [[None] * grid_w for _ in range(grid_h)]
-    rows: list[torch.Tensor] = []
-
-    for i in range(grid_h):
-        row_slices: list[torch.Tensor] = []
-        for j in range(grid_w):
-            tile = coord_tensor_map[(i, j)]
-            if i > 0:
-                above = cur_grid[i - 1][j]
-                assert above is not None
-                bh = min(above.shape[-2], tile.shape[-2], blend_h)
-                if bh > 0:
-                    w_a, w_b = _get_blend_weights_torch(
-                        bh, tile.dtype, tile.device.type, tile.device.index, -2
-                    )
-                    top = above[:, :, :, -bh:, :] * w_a + tile[:, :, :, :bh, :] * w_b
-                    tile = (
-                        top
-                        if bh == tile.shape[-2]
-                        else torch.cat((top, tile[:, :, :, bh:, :]), dim=-2)
-                    )
-            if j > 0:
-                left = cur_grid[i][j - 1]
-                assert left is not None
-                bw = min(left.shape[-1], tile.shape[-1], blend_w)
-                if bw > 0:
-                    w_a, w_b = _get_blend_weights_torch(
-                        bw, tile.dtype, tile.device.type, tile.device.index, -1
-                    )
-                    lhs = left[:, :, :, :, -bw:] * w_a + tile[:, :, :, :, :bw] * w_b
-                    tile = (
-                        lhs
-                        if bw == tile.shape[-1]
-                        else torch.cat((lhs, tile[:, :, :, :, bw:]), dim=-1)
-                    )
-            cur_grid[i][j] = tile
-            row_slices.append(tile[:, :, :, :stride_h, :stride_w])
-        rows.append(
-            row_slices[0] if len(row_slices) == 1 else torch.cat(row_slices, dim=-1)
-        )
-
-    dec = (rows[0] if len(rows) == 1 else torch.cat(rows, dim=3))[
-        :, :, :, :sample_h, :sample_w
-    ]
-    if patch_size > 1:
-        from diffusers.models.autoencoders.autoencoder_kl_wan import unpatchify
-
-        dec = unpatchify(dec, patch_size=patch_size)
-    return torch.clamp(dec, min=-1.0, max=1.0)
 
 
 def _merge_tile_grid_jax(
@@ -313,6 +246,9 @@ def _get_jax_merge_from_tiles_op() -> Any:
     import jax
     from torch_tpu._internal import pallas
 
+    # ``from __future__ import annotations`` leaves string annotations, which
+    # ``pallas.jax_op`` cannot turn into an op schema; set the real types here
+    # (``jax`` is imported lazily, so they cannot be written on the signature).
     _merge_tiles_from_list_jax.__annotations__ = {
         "tiles": list[jax.Array],
         "grid_h": int,
@@ -361,24 +297,27 @@ def _get_jax_merge_from_tiles_op() -> Any:
     return op
 
 
-def _tile_merge_fast(
-    self: Any,
-    coord_tensor_map: dict[tuple[int, ...], torch.Tensor],
-    grid_spec: Any,
-) -> torch.Tensor:
-    """Fast vectorized / single-graph ``DistributedAutoencoderKLWan.tile_merge``."""
-    self.clear_cache()
-    grid_h, grid_w = grid_spec.grid_shape
-    raw_patch = getattr(getattr(self, "config", None), "patch_size", None)
-    patch_size = int(raw_patch) if raw_patch is not None else 1
+def _make_tile_merge_fast(orig_tile_merge: Callable[..., Any]) -> Callable[..., Any]:
+    """Wraps ``DistributedAutoencoderKLWan.tile_merge`` with the JAX merge op."""
 
-    first_tile = coord_tensor_map[(0, 0)]
-    if (
-        _fast_merge_enabled()
-        and first_tile.device.type != "cpu"
-        and first_tile.ndim == 5
-        and len(grid_spec.grid_shape) == 2
-    ):
+    @functools.wraps(orig_tile_merge)
+    def _tile_merge_fast(
+        self: Any,
+        coord_tensor_map: dict[tuple[int, ...], torch.Tensor],
+        grid_spec: Any,
+    ) -> torch.Tensor:
+        first_tile = coord_tensor_map[(0, 0)]
+        if (
+            first_tile.device.type != "tpu"
+            or first_tile.ndim != 5
+            or len(grid_spec.grid_shape) != 2
+        ):
+            return orig_tile_merge(self, coord_tensor_map, grid_spec)
+
+        self.clear_cache()
+        grid_h, grid_w = grid_spec.grid_shape
+        raw_patch = getattr(getattr(self, "config", None), "patch_size", None)
+        patch_size = int(raw_patch) if raw_patch is not None else 1
         tiles = [
             coord_tensor_map[(i, j)].contiguous()
             for i in range(grid_h)
@@ -398,66 +337,53 @@ def _tile_merge_fast(
             patch_size,
         )
 
-    return _merge_tiles_torch(
-        coord_tensor_map,
-        (int(grid_h), int(grid_w)),
-        grid_spec.tile_spec,
-        patch_size=patch_size,
-    )
+    return _tile_merge_fast
 
 
-def _tile_split_2x4(self: Any, z: torch.Tensor) -> Any:
-    """Optionally switches 1280x720 Wan tile split to a 2x4 (1 tile/rank) grid."""
-    from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import (
-        DistributedAutoencoderKLWan,
-    )
+def _make_tile_split_2x4(orig_tile_split: Callable[..., Any]) -> Callable[..., Any]:
+    """Wraps ``tile_split`` to use a 2x4 (8-tile) grid for 1280x720 decode."""
 
-    orig_split = getattr(
-        DistributedAutoencoderKLWan,
-        _ORIG_TILE_SPLIT_ATTR,
-        None,
-    )
-    if orig_split is None:
-        orig_split = getattr(self, _ORIG_TILE_SPLIT_ATTR)
+    @functools.wraps(orig_tile_split)
+    def _tile_split_2x4(self: Any, z: torch.Tensor) -> Any:
+        exec_obj = getattr(self, "distributed_executor", None)
+        pp_size = min(
+            int(getattr(exec_obj, "parallel_size", 1)),
+            int(getattr(exec_obj, "world_size", 1)),
+        )
+        raw_patch = getattr(getattr(self, "config", None), "patch_size", None)
+        spatial_ratio = int(getattr(self, "spatial_compression_ratio", 8))
 
-    exec_obj = getattr(self, "distributed_executor", None)
-    pp_size = min(
-        int(getattr(exec_obj, "parallel_size", 1)),
-        int(getattr(exec_obj, "world_size", 1)),
-    )
-    raw_patch = getattr(getattr(self, "config", None), "patch_size", None)
-    spatial_ratio = int(getattr(self, "spatial_compression_ratio", 8))
+        if (
+            pp_size < 8
+            or raw_patch is not None
+            or spatial_ratio != 8
+            or z.ndim != 5
+            or z.shape[-2] * spatial_ratio != 720
+            or z.shape[-1] * spatial_ratio != 1280
+        ):
+            return orig_tile_split(self, z)
 
-    if (
-        not _tile_2x4_enabled()
-        or pp_size < 8
-        or raw_patch is not None
-        or spatial_ratio != 8
-        or z.ndim != 5
-        or z.shape[-2] * spatial_ratio != 720
-        or z.shape[-1] * spatial_ratio != 1280
-    ):
-        return orig_split(self, z)
-
-    saved = (
-        self.tile_sample_min_height,
-        self.tile_sample_stride_height,
-        self.tile_sample_min_width,
-        self.tile_sample_stride_width,
-    )
-    try:
-        self.tile_sample_min_height = _TILE_2X4_MIN_H
-        self.tile_sample_stride_height = _TILE_2X4_STRIDE_H
-        self.tile_sample_min_width = _TILE_2X4_MIN_W
-        self.tile_sample_stride_width = _TILE_2X4_STRIDE_W
-        return orig_split(self, z)
-    finally:
-        (
+        saved = (
             self.tile_sample_min_height,
             self.tile_sample_stride_height,
             self.tile_sample_min_width,
             self.tile_sample_stride_width,
-        ) = saved
+        )
+        try:
+            self.tile_sample_min_height = _TILE_2X4_MIN_H
+            self.tile_sample_stride_height = _TILE_2X4_STRIDE_H
+            self.tile_sample_min_width = _TILE_2X4_MIN_W
+            self.tile_sample_stride_width = _TILE_2X4_STRIDE_W
+            return orig_tile_split(self, z)
+        finally:
+            (
+                self.tile_sample_min_height,
+                self.tile_sample_stride_height,
+                self.tile_sample_min_width,
+                self.tile_sample_stride_width,
+            ) = saved
+
+    return _tile_split_2x4
 
 
 def apply_wan_vae_tile_merge_patches() -> bool:
@@ -491,12 +417,11 @@ def apply_wan_vae_tile_merge_patches() -> bool:
                 "DistributedAutoencoderKLWan merge methods drifted."
             )
         else:
-            setattr(DistributedAutoencoderKLWan, _ORIG_BLEND_V_ATTR, orig_blend_v)
-            setattr(DistributedAutoencoderKLWan, _ORIG_BLEND_H_ATTR, orig_blend_h)
-            setattr(DistributedAutoencoderKLWan, _ORIG_TILE_MERGE_ATTR, orig_tile_merge)
             DistributedAutoencoderKLWan.blend_v = _blend_v_vectorized
             DistributedAutoencoderKLWan.blend_h = _blend_h_vectorized
-            DistributedAutoencoderKLWan.tile_merge = _tile_merge_fast
+            DistributedAutoencoderKLWan.tile_merge = _make_tile_merge_fast(
+                orig_tile_merge
+            )
             setattr(DistributedAutoencoderKLWan, _WAN_PATCH_ATTR, True)
             logger.info(
                 "Applied TPU patch: vectorized / single-graph Wan VAE tile merge."
@@ -513,10 +438,11 @@ def apply_wan_vae_tile_merge_patches() -> bool:
                 "DistributedAutoencoderKLWan.tile_split drifted."
             )
         else:
-            setattr(DistributedAutoencoderKLWan, _ORIG_TILE_SPLIT_ATTR, orig_tile_split)
-            DistributedAutoencoderKLWan.tile_split = _tile_split_2x4
+            DistributedAutoencoderKLWan.tile_split = _make_tile_split_2x4(
+                orig_tile_split
+            )
             setattr(DistributedAutoencoderKLWan, _WAN_SPLIT_PATCH_ATTR, True)
-            logger.info("Applied TPU patch: 2x4 (1-tile/rank) Wan VAE tile split.")
+            logger.info("Applied TPU patch: 2x4 (8-tile) Wan VAE tile split.")
             changed = True
 
     return changed
