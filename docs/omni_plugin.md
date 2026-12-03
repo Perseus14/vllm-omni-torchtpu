@@ -7,15 +7,15 @@ through the `vllm_omni.platform_plugins` entry point `torchtpu_omni`
 `vllm_omni_torchtpu.platform.OmniTpuPlatform` when TPU chips are present.
 Model code comes from vLLM-Omni; TPU fixes are applied as runtime patches.
 
-## Environment Variables
+## Environment variables
 
 Opt-in runtime patches are controlled by `VLLM_OMNI_*` environment variables
 (all default to OFF):
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `VLLM_OMNI_WAN_VAE_FAST_MERGE` | `0` | Replaces per-row/column Python loops in `DistributedAutoencoderKLWan.blend_v`/`blend_h` and `tile_merge` with vectorized blending and a single-graph JAX tile merge (`vllm_omni_torchtpu::vae_tile_merge_list`) on TPU. |
-| `VLLM_OMNI_WAN_VAE_TILE_2X4` | `0` | Uses a 1-tile-per-rank `2x4` tile grid for 1280x720 Wan VAE decoding when `pp_size >= 8`. |
+| `VLLM_OMNI_WAN_VAE_FAST_MERGE` | `0` | Replaces per-row/column Python loops in `DistributedAutoencoderKLWan.blend_v`/`blend_h` and `tile_merge` with vectorized blending and a single-graph JAX tile merge (`vllm_omni_torchtpu::vae_tile_merge_list`) on TPU; off TPU `tile_merge` stays the stock implementation. The vectorized `blend_v`/`blend_h` also serve `encode_tile_merge` and the non-distributed `tiled_encode`/`tiled_decode` of that class. |
+| `VLLM_OMNI_WAN_VAE_TILE_2X4` | `0` | Uses a `2x4` tile grid (8 tiles; 1 tile per rank at `pp_size == 8`) for 1280x720 Wan VAE decoding when `pp_size >= 8`. This moves the tile seams, so the output is not bit-identical to the stock grid. |
 
 ## Roadmap
 
