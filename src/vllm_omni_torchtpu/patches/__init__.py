@@ -107,9 +107,6 @@ def apply_omni_model_specific_patches() -> None:
     apply_wan_output_path_patch()
 
 
-_IPC_CPU_PACK_PATCHED = "_tpu_diffusion_ipc_cpu_pack_patched"
-
-
 def _patch_diffusion_ipc_cpu_pack() -> None:
     # -------------------------------------------------------------------------
     # Upstream torch_tpu Root Cause Tracking:
@@ -131,13 +128,10 @@ def _patch_diffusion_ipc_cpu_pack() -> None:
     from vllm_omni.diffusion import ipc
 
     orig_pack_tensor = ipc._pack_tensor_if_large
-    if getattr(orig_pack_tensor, _IPC_CPU_PACK_PATCHED, False):
-        return
 
     def _safe_pack_tensor_if_large(val: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
         return orig_pack_tensor(val.cpu(), *args, **kwargs)
 
-    setattr(_safe_pack_tensor_if_large, _IPC_CPU_PACK_PATCHED, True)
     ipc._pack_tensor_if_large = _safe_pack_tensor_if_large
     logger.info("Applied TPU patch: safe CPU serialization for diffusion IPC tensors.")
 

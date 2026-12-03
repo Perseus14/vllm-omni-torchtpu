@@ -13,6 +13,8 @@
 # limitations under the License.
 from __future__ import annotations
 
+import importlib
+import sys
 import types
 
 import pytest
@@ -30,7 +32,7 @@ from vllm_omni.diffusion.media import (
 from vllm_omni.diffusion.postprocess.media import finalize_diffusion_media
 from vllm_omni.inputs.data import OmniDiffusionSamplingParams
 
-from vllm_omni_torchtpu.patches import _patch_diffusion_ipc_cpu_pack, wan_output_path
+from vllm_omni_torchtpu.patches import wan_output_path
 
 _ORIG_PACK = ipc._pack_tensor_if_large
 
@@ -38,9 +40,22 @@ _ORIG_PACK = ipc._pack_tensor_if_large
 @pytest.fixture
 def clean_ipc(monkeypatch):
     monkeypatch.setattr(ipc, "_pack_tensor_if_large", _ORIG_PACK)
-    if hasattr(ipc, "_tpu_wan_orig_pack_tensor"):
-        monkeypatch.delattr(ipc, "_tpu_wan_orig_pack_tensor")
     yield ipc
+
+
+@pytest.fixture
+def stub_orig_pack(clean_ipc, monkeypatch):
+    """Install a recording stand-in for the stock packer, then the fast pack."""
+    calls: list[tuple] = []
+
+    def _orig_pack(val, d2h_stream=None, created=None, *, enable_registered_shm=False):
+        calls.append((val, d2h_stream, created, enable_registered_shm))
+        return {"fallback": val.dtype}
+
+    monkeypatch.setattr(clean_ipc, "_pack_tensor_if_large", _orig_pack)
+    monkeypatch.setenv(wan_output_path.ENV, "1")
+    assert wan_output_path.apply_wan_output_path_patch() is True
+    return calls
 
 
 def test_apply_gated_and_idempotent(clean_ipc, monkeypatch):
@@ -59,14 +74,6 @@ def test_apply_gated_and_idempotent(clean_ipc, monkeypatch):
     assert getattr(patched_fn, wan_output_path._OUTPUT_PATH_PATCHED, False) is True
     assert wan_output_path.apply_wan_output_path_patch() is False
     assert clean_ipc._pack_tensor_if_large is patched_fn
-
-
-def test_ipc_cpu_pack_idempotent(clean_ipc):
-    _patch_diffusion_ipc_cpu_pack()
-    first = clean_ipc._pack_tensor_if_large
-    assert first is not _ORIG_PACK
-    _patch_diffusion_ipc_cpu_pack()
-    assert clean_ipc._pack_tensor_if_large is first
 
 
 def test_worker_drift_guards_skip_cleanly(clean_ipc, monkeypatch):
@@ -156,29 +163,31 @@ def test_small_tensor_and_non_contiguous_view(clean_ipc, monkeypatch):
     assert torch.equal(restored, big)
 
 
-def test_unsupported_numpy_dtype_falls_back_to_orig_pack(clean_ipc, monkeypatch):
-    fallback_calls: list[torch.Tensor] = []
-
-    def _orig_pack(val, d2h_stream=None, created=None, *, enable_registered_shm=False):
-        del d2h_stream, created, enable_registered_shm
-        fallback_calls.append(val)
-        return {"fallback": val.dtype}
-
-    monkeypatch.setattr(clean_ipc, "_pack_tensor_if_large", _orig_pack)
-    monkeypatch.setenv(wan_output_path.ENV, "1")
-    assert wan_output_path.apply_wan_output_path_patch() is True
-
+def test_unsupported_numpy_dtype_falls_back_to_orig_pack(clean_ipc, stub_orig_pack):
     fp8 = torch.empty(1024, 1024, dtype=torch.float8_e4m3fn)
     out = clean_ipc._pack_tensor_if_large(fp8)
     assert out == {"fallback": torch.float8_e4m3fn}
-    assert fallback_calls == [fp8]
+    assert [call[0] for call in stub_orig_pack] == [fp8]
 
 
-def test_direct_shm_unlinks_on_copy_error(clean_ipc, monkeypatch):
-    from multiprocessing import shared_memory
-
+def test_storage_probe_error_matches_stock(clean_ipc, monkeypatch):
+    """Stock ipc tolerates any untyped_storage() failure; so must the fast pack."""
     monkeypatch.setenv(wan_output_path.ENV, "1")
-    wan_output_path.apply_wan_output_path_patch()
+    assert wan_output_path.apply_wan_output_path_patch() is True
+
+    def _raise(self):
+        raise ValueError("no storage")
+
+    monkeypatch.setattr(torch.Tensor, "untyped_storage", _raise)
+    small = torch.randn(2, 4)
+    assert _ORIG_PACK(small) is small
+    assert clean_ipc._pack_tensor_if_large(small) is small
+
+
+def test_direct_shm_copy_error_unlinks_and_falls_back(
+    clean_ipc, stub_orig_pack, monkeypatch
+):
+    from multiprocessing import shared_memory
 
     created_names: list[str] = []
     orig_new_shm = clean_ipc._new_shm_array
@@ -196,12 +205,119 @@ def test_direct_shm_unlinks_on_copy_error(clean_ipc, monkeypatch):
     )
 
     big = torch.randn(1, 3, 17, 128, 128, dtype=torch.bfloat16)
-    with pytest.raises(RuntimeError, match="boom"):
-        clean_ipc._pack_tensor_if_large(big)
+    created: list[dict] = []
+    stream = object()
+    out = clean_ipc._pack_tensor_if_large(
+        big, stream, created, enable_registered_shm=True
+    )
 
+    # The failed segment is gone and the stock packer got the original call.
+    assert out == {"fallback": torch.bfloat16}
+    assert len(stub_orig_pack) == 1
+    val, d2h_stream, got_created, registered = stub_orig_pack[0]
+    assert val is big
+    assert d2h_stream is stream
+    assert got_created is created
+    assert registered is True
+    assert created == []
     assert len(created_names) == 1
     with pytest.raises(FileNotFoundError):
         shared_memory.SharedMemory(name=created_names[0])
+
+
+def test_shm_alloc_error_falls_back(clean_ipc, stub_orig_pack, monkeypatch):
+    def _fail_new_shm(shape, dtype):
+        raise OSError("no space left on /dev/shm")
+
+    monkeypatch.setattr(clean_ipc, "_new_shm_array", _fail_new_shm)
+    big = torch.randn(1, 3, 17, 128, 128, dtype=torch.float32)
+    assert clean_ipc._pack_tensor_if_large(big) == {"fallback": torch.float32}
+    assert len(stub_orig_pack) == 1
+
+
+def test_pack_value_roundtrip_non_media_containers(clean_ipc, monkeypatch):
+    """The packer is global: it also serves tuple/dict/list pipeline outputs."""
+    monkeypatch.setenv(wan_output_path.ENV, "1")
+    assert wan_output_path.apply_wan_output_path_patch() is True
+
+    torch.manual_seed(1)
+    big_bf16 = torch.randn(1, 3, 17, 128, 128, dtype=torch.bfloat16)
+    big_f32 = torch.randn(600, 600, dtype=torch.float32)
+    small = torch.randn(4, 4)
+    value = ({"video": big_bf16, "meta": small, "fps": 16}, [big_f32])
+
+    created: list[dict] = []
+    packed = clean_ipc._pack_value_if_large(value, created=created)
+    assert len(created) == 2
+    assert packed[0]["video"]["__tensor_shm__"] is True
+    assert packed[0]["video"]["torch_dtype_view"] is True
+    assert packed[1][0]["__tensor_shm__"] is True
+    assert packed[0]["meta"] is small
+    assert packed[0]["fps"] == 16
+
+    unpacked = clean_ipc._unpack_if_shm_handle(packed)
+    assert unpacked[0]["video"].dtype == torch.bfloat16
+    assert torch.equal(unpacked[0]["video"], big_bf16)
+    assert unpacked[1][0].dtype == torch.float32
+    assert torch.equal(unpacked[1][0], big_f32)
+
+
+@pytest.fixture
+def clean_post_import(monkeypatch, tmp_path):
+    monkeypatch.setattr(wan_output_path, "_PENDING", {})
+    monkeypatch.syspath_prepend(str(tmp_path))
+    names: list[str] = []
+
+    def _make(name: str, body: str) -> str:
+        (tmp_path / f"{name}.py").write_text(body)
+        names.append(name)
+        importlib.invalidate_caches()
+        return name
+
+    yield _make
+    for name in names:
+        sys.modules.pop(name, None)
+    if wan_output_path._FINDER in sys.meta_path:
+        sys.meta_path.remove(wan_output_path._FINDER)
+
+
+def test_post_import_hook_fires_once_and_uninstalls(clean_post_import):
+    name = clean_post_import("tpu_post_import_probe_ok", "VALUE = 7\n")
+    seen: list[types.ModuleType] = []
+    wan_output_path._when_imported(name, seen.append)
+    assert seen == []
+    assert wan_output_path._FINDER in sys.meta_path
+
+    module = importlib.import_module(name)
+    assert seen == [module]
+    assert module.VALUE == 7
+    assert wan_output_path._PENDING == {}
+    assert wan_output_path._FINDER not in sys.meta_path
+    # The real loader is restored, so reload / introspection see no wrapper.
+    assert not isinstance(module.__spec__.loader, wan_output_path._PostImportLoader)
+    assert not isinstance(module.__loader__, wan_output_path._PostImportLoader)
+
+    importlib.reload(module)
+    assert seen == [module]
+
+    # Already-imported modules get the callback immediately.
+    wan_output_path._when_imported(name, seen.append)
+    assert seen == [module, module]
+    assert wan_output_path._FINDER not in sys.meta_path
+
+
+def test_post_import_hook_stays_pending_when_import_fails(clean_post_import):
+    name = clean_post_import(
+        "tpu_post_import_probe_bad", "raise RuntimeError('import boom')\n"
+    )
+    seen: list[types.ModuleType] = []
+    wan_output_path._when_imported(name, seen.append)
+
+    with pytest.raises(RuntimeError, match="import boom"):
+        importlib.import_module(name)
+    assert seen == []
+    assert name in wan_output_path._PENDING
+    assert wan_output_path._FINDER in sys.meta_path
 
 
 def test_engine_output_path_drift_guard():
@@ -227,8 +343,6 @@ def test_engine_output_path_gated_and_bit_identical(monkeypatch):
     orig_finalize = media_mod.finalize_diffusion_media
     monkeypatch.setattr(media_mod, "finalize_diffusion_media", orig_finalize)
     monkeypatch.setattr(diffusion_engine, "finalize_diffusion_media", orig_finalize)
-    if hasattr(media_mod, "_tpu_wan_orig_finalize_diffusion_media"):
-        monkeypatch.delattr(media_mod, "_tpu_wan_orig_finalize_diffusion_media")
 
     monkeypatch.delenv(wan_output_path.ENV, raising=False)
     assert wan_output_path.apply_wan_output_path_engine_patch() is False
