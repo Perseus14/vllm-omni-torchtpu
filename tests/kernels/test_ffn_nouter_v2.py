@@ -1,0 +1,347 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Standalone CPU-interpret unit tests for ``ffn_nouter_v2`` Pallas kernels.
+
+Ported from upstream PR #54 (credit: Jitendra Jalwaniya).
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import jax
+import jax.numpy as jnp
+import numpy as np
+import pytest
+import torch
+from jax import lax
+
+from vllm_omni_torchtpu.kernels.megakernels import ffn_nouter_v2
+
+
+def _bf16_jax(
+    rng: np.random.Generator, shape: tuple[int, ...], scale: float = 1.0
+) -> jax.Array:
+    return jnp.asarray(
+        rng.standard_normal(shape, dtype=np.float32) * scale, dtype=jnp.bfloat16
+    )
+
+
+def _pack_kn_chunks(w_nk: jax.Array, chunk: int) -> jax.Array:
+    """Pack ``(N, K)`` into contiguous ``(N // chunk, K, chunk)``."""
+    n, k = w_nk.shape
+    return jnp.transpose(w_nk.reshape(n // chunk, chunk, k), (0, 2, 1))
+
+
+def _pack_kn_subchunks(w_nk: jax.Array, chunk: int, sub: int) -> jax.Array:
+    """Pack ``(N, K)`` into contiguous ``(N // chunk, chunk // sub, K, sub)``."""
+    n, k = w_nk.shape
+    return jnp.transpose(w_nk.reshape(n // chunk, chunk // sub, sub, k), (0, 1, 3, 2))
+
+
+def _tiled_dot_f32(a: jax.Array, w_kn: jax.Array, bk: int) -> jax.Array:
+    """Match kernel's exact K-tiled FP32 accumulation order."""
+    n_k = a.shape[-1] // bk
+    acc = lax.dot_general(
+        a[:, :, 0:bk],
+        w_kn[0:bk, :],
+        (((2,), (0,)), ((), ())),
+        preferred_element_type=jnp.float32,
+    )
+    for ki in range(1, n_k):
+        sl = slice(ki * bk, (ki + 1) * bk)
+        acc = acc + lax.dot_general(
+            a[:, :, sl],
+            w_kn[sl, :],
+            (((2,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
+    return acc
+
+
+def _small_cfg(
+    *,
+    bm: int = 256,
+    bk_up: int = 128,
+    bk_dn: int = 128,
+    bn_dn: int = 256,
+    sub_m_dn: int = 256,
+    sub_n_dn: int = 256,
+    prefetch_w_dn: bool = False,
+    gelu_impl: str = "logistic",
+    one_pass_norm: bool = False,
+) -> ffn_nouter_v2.FfnNOuterV2Config:
+    return ffn_nouter_v2.FfnNOuterV2Config(
+        bm_up=bm,
+        bn_up=256,
+        bk_up=bk_up,
+        w_buf_up=2,
+        bm_dn=bm,
+        bn_dn=bn_dn,
+        bk_dn=bk_dn,
+        w_buf_dn=1,
+        ep_rows_up=64,
+        ep_rows_dn=64,
+        sub_m_dn=sub_m_dn,
+        sub_n_dn=sub_n_dn,
+        prefetch_w_dn=prefetch_w_dn,
+        lp_scheduler=False,
+        gelu_impl=gelu_impl,
+        sub_n_up=256,
+        norm_rows=16,
+        snake_up=True,
+        f32_bias_up=True,
+        one_pass_norm=one_pass_norm,
+    )
+
+
+@pytest.mark.parametrize("impl", ["tanh", "logistic", "exp2"])
+def test_exact_gelu_f32_edge_cases(impl: str) -> None:
+    xs = jnp.asarray(
+        [
+            -1e4,
+            -1e3,
+            -100.0,
+            -10.0,
+            -3.0,
+            -1.0,
+            -0.1,
+            0.0,
+            0.1,
+            1.0,
+            3.0,
+            10.0,
+            100.0,
+            1e4,
+        ],
+        dtype=jnp.float32,
+    )
+    y = ffn_nouter_v2.exact_gelu_f32(xs, impl)
+    assert bool(jnp.all(jnp.isfinite(y)))
+    ref = ffn_nouter_v2.exact_gelu_f32(xs, "tanh")
+    np.testing.assert_allclose(np.asarray(y), np.asarray(ref), rtol=1e-6, atol=1e-6)
+    assert float(y[0]) == 0.0
+    assert float(y[-1]) == 1e4
+
+
+@pytest.mark.parametrize("n_m", [1, 3])
+@pytest.mark.parametrize("gate_dtype", [jnp.bfloat16, jnp.float32])
+def test_wan_ffn_dn_v2_peeled_prefetch_bit_exact(n_m: int, gate_dtype: Any) -> None:
+    from jax._src.pallas.mosaic.interpret import interpret_pallas_call as ipc
+    from jax.experimental.pallas import tpu as pltpu
+
+    rng = np.random.default_rng(100 + n_m)
+    bm_dn, bn_dn, sub_n = 256, 512, 256
+    seq_len, dim, ffn_dim = n_m * bm_dn, 1024, 256
+    cfg = _small_cfg(
+        bm=bm_dn, bn_dn=bn_dn, sub_m_dn=256, sub_n_dn=sub_n, prefetch_w_dn=True
+    )
+    g = _bf16_jax(rng, (1, seq_len, ffn_dim), scale=1.5)
+    x_res = _bf16_jax(rng, (1, seq_len, dim), scale=3.0)
+    w_nk = _bf16_jax(rng, (dim, ffn_dim), scale=1.0 / np.sqrt(ffn_dim))
+    b_dn = _bf16_jax(rng, (dim,), scale=0.3)
+    gate = jnp.asarray(
+        rng.standard_normal((1, 1, dim), dtype=np.float32) * 0.7, dtype=gate_dtype
+    )
+    w_kn = w_nk.T
+    w_sub = _pack_kn_subchunks(w_nk, bn_dn, sub_n)
+    interp = pltpu.InterpretParams(detect_races=True)
+
+    pltpu.reset_tpu_interpret_mode_state()
+    out = ffn_nouter_v2.wan_ffn_dn_v2(
+        g, x_res, gate, w_sub, b_dn, cfg=cfg, interpret=interp
+    )
+    assert not (ipc.races is not None and ipc.races.races_found)
+    if gate_dtype == jnp.bfloat16:
+        acc_f32 = _tiled_dot_f32(g, w_kn, cfg.bk_dn)
+        lin_bf16 = acc_f32.astype(jnp.bfloat16) + b_dn[None, None, :]
+        ref = x_res + lin_bf16 * gate
+    else:
+
+        @jax.jit
+        def _jit_ref(a, x, gt, w, b):
+            acc = _tiled_dot_f32(a, w, cfg.bk_dn)
+            lin = acc.astype(jnp.bfloat16) + b[None, None, :]
+            return (x.astype(jnp.float32) + lin.astype(jnp.float32) * gt).astype(
+                jnp.bfloat16
+            )
+
+        ref = _jit_ref(g, x_res, gate, w_kn, b_dn)
+    assert out.dtype == jnp.bfloat16
+    assert bool(jnp.array_equal(out, ref))
+
+
+@pytest.mark.parametrize("one_pass_norm", [False, True])
+def test_wan_ffn_up_v2_mouter_fused_norm_exact(one_pass_norm: bool) -> None:
+    from jax._src.pallas.mosaic.interpret import interpret_pallas_call as ipc
+    from jax.experimental.pallas import tpu as pltpu
+
+    rng = np.random.default_rng(77 + int(one_pass_norm))
+    seq_len, dim, ffn_dim = 768, 256, 512
+    cfg = _small_cfg(bm=256, one_pass_norm=one_pass_norm)
+    x = _bf16_jax(rng, (1, seq_len, dim), scale=1.5)
+    scale = _bf16_jax(rng, (1, 1, dim), scale=0.2)
+    shift = _bf16_jax(rng, (1, 1, dim), scale=0.2)
+    wu_nk = _bf16_jax(rng, (ffn_dim, dim), scale=1.0 / np.sqrt(dim))
+    bu = _bf16_jax(rng, (ffn_dim,), scale=0.1)
+    wu_ck = _pack_kn_chunks(wu_nk, cfg.bn_up)
+    wu_kn = wu_nk.T
+
+    pltpu.reset_tpu_interpret_mode_state()
+    out = ffn_nouter_v2.wan_ffn_up_v2(
+        x,
+        scale,
+        shift,
+        wu_ck,
+        bu,
+        eps=1e-6,
+        cfg=cfg,
+        interpret=pltpu.InterpretParams(detect_races=True),
+    )
+    assert not (ipc.races is not None and ipc.races.races_found)
+
+    @jax.jit
+    def _jit_ref(xi, sc, sh, w, b):
+        xf = xi.astype(jnp.float32)
+        mean = jnp.sum(xf, axis=-1, keepdims=True) * jnp.float32(1.0 / dim)
+        diff = xf - mean
+        var = jnp.sum(diff * diff, axis=-1, keepdims=True) * jnp.float32(1.0 / dim)
+        xn = (
+            diff
+            * lax.rsqrt(var + jnp.float32(1e-6))
+            * (jnp.float32(1.0) + sc.astype(jnp.float32))
+            + sh.astype(jnp.float32)
+        ).astype(jnp.bfloat16)
+        acc = _tiled_dot_f32(xn, w, cfg.bk_up)
+        h = acc + b.astype(jnp.float32)
+        return ffn_nouter_v2.exact_gelu_f32(h, "logistic").astype(jnp.bfloat16)
+
+    ref = _jit_ref(x, scale, shift, wu_kn, bu)
+    out_f = np.asarray(out, dtype=np.float64)
+    ref_f = np.asarray(ref, dtype=np.float64)
+    assert float(np.abs(out_f - ref_f).mean()) < 1e-6
+    cos = float(
+        np.dot(out_f.ravel(), ref_f.ravel())
+        / (np.linalg.norm(out_f) * np.linalg.norm(ref_f))
+    )
+    assert cos > 0.99999999
+
+
+@pytest.mark.parametrize("one_pass_norm", [False, True])
+def test_wan_ffn_nouter_v2_non_512_multiple_seq_len_exact(one_pass_norm: bool) -> None:
+    """Verify S=600 (bm=512) matches padded rows 0..599 bit-for-bit."""
+    from jax._src.pallas.mosaic.interpret import interpret_pallas_call as ipc
+    from jax.experimental.pallas import tpu as pltpu
+
+    rng = np.random.default_rng(19 + int(one_pass_norm))
+    seq_len, padded_len, dim, ffn_dim = 600, 1024, 512, 512
+    cfg = _small_cfg(
+        bm=512,
+        bn_dn=512,
+        sub_m_dn=512,
+        sub_n_dn=256,
+        prefetch_w_dn=True,
+        one_pass_norm=one_pass_norm,
+    )
+
+    x_s = _bf16_jax(rng, (1, seq_len, dim), scale=1.5)
+    # Append non-zero arbitrary tail rows to prove rows 0..S-1 are 100% isolated.
+    x_tail = _bf16_jax(rng, (1, padded_len - seq_len, dim), scale=5.0)
+    x_full = jnp.concatenate([x_s, x_tail], axis=1)
+
+    scale = _bf16_jax(rng, (1, 1, dim), scale=0.2)
+    shift = _bf16_jax(rng, (1, 1, dim), scale=0.2)
+    gate = _bf16_jax(rng, (1, 1, dim), scale=0.5)
+    wu_nk = _bf16_jax(rng, (ffn_dim, dim), scale=1.0 / np.sqrt(dim))
+    bu = _bf16_jax(rng, (ffn_dim,), scale=0.1)
+    wd_nk = _bf16_jax(rng, (dim, ffn_dim), scale=1.0 / np.sqrt(ffn_dim))
+    bd = _bf16_jax(rng, (dim,), scale=0.1)
+
+    wu_ck = _pack_kn_chunks(wu_nk, cfg.bn_up)
+    wd_sub = _pack_kn_subchunks(wd_nk, cfg.bn_dn, cfg.sub_n_dn)
+    interp = pltpu.InterpretParams(detect_races=True)
+
+    pltpu.reset_tpu_interpret_mode_state()
+    out_s = ffn_nouter_v2.wan_ffn_nouter_v2(
+        x_s,
+        scale,
+        shift,
+        gate,
+        wu_ck,
+        bu,
+        wd_sub,
+        bd,
+        eps=1e-6,
+        cfg=cfg,
+        interpret=interp,
+    )
+    assert not (ipc.races is not None and ipc.races.races_found)
+    out_full = ffn_nouter_v2.wan_ffn_nouter_v2(
+        x_full,
+        scale,
+        shift,
+        gate,
+        wu_ck,
+        bu,
+        wd_sub,
+        bd,
+        eps=1e-6,
+        cfg=cfg,
+        interpret=True,
+    )
+    assert out_s.shape == (1, seq_len, dim)
+    assert out_s.dtype == jnp.bfloat16
+    assert bool(jnp.all(jnp.isfinite(out_s)))
+    # Strictly token-wise: rows 0..599 must be bit-identical regardless of tail rows.
+    assert bool(jnp.array_equal(out_s, out_full[:, :seq_len, :]))
+
+    # Check FP32 reference parity on S=600.
+    xf = x_s.astype(jnp.float32)
+    mean = jnp.mean(xf, axis=-1, keepdims=True)
+    var = jnp.mean((xf - mean) ** 2, axis=-1, keepdims=True)
+    xn = (xf - mean) * lax.rsqrt(var + jnp.float32(1e-6))
+    xn = xn * (jnp.float32(1.0) + scale.astype(jnp.float32)) + shift.astype(jnp.float32)
+    h = jnp.einsum(
+        "bsk,nk->bsn", xn, wu_nk.astype(jnp.float32), precision=lax.Precision.HIGHEST
+    ) + bu.astype(jnp.float32)
+    gf = ffn_nouter_v2.exact_gelu_f32(h, "tanh")
+    o = jnp.einsum(
+        "bsk,nk->bsn", gf, wd_nk.astype(jnp.float32), precision=lax.Precision.HIGHEST
+    ) + bd.astype(jnp.float32)
+    ref = xf + o * gate.astype(jnp.float32)
+    out_np = np.asarray(out_s, dtype=np.float32)
+    ref_np = np.asarray(ref, dtype=np.float32)
+    cos = float(
+        np.dot(out_np.ravel(), ref_np.ravel())
+        / (np.linalg.norm(out_np) * np.linalg.norm(ref_np))
+    )
+    assert cos > 0.99995
+
+
+def test_wan_ffn_nouter_v2_op_fake_tensor_trace() -> None:
+    pytest.importorskip("torch_tpu._internal.pallas")
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    cfg = ffn_nouter_v2.FfnNOuterV2Config(one_pass_norm=True)
+    op = ffn_nouter_v2.wan_ffn_nouter_v2_op(cfg, chunk_packed=True)
+    with FakeTensorMode():
+        x = torch.empty((1, 18900, 5120), dtype=torch.bfloat16)
+        mod = torch.empty((1, 1, 5120), dtype=torch.bfloat16)
+        w_up = torch.empty((9, 5120, 1536), dtype=torch.bfloat16)
+        b_up = torch.empty((13824,), dtype=torch.bfloat16)
+        w_dn = torch.empty((5, 2, 13824, 512), dtype=torch.bfloat16)
+        b_dn = torch.empty((5120,), dtype=torch.bfloat16)
+        out = op(x, mod, mod, mod, w_up, b_up, w_dn, b_dn, 1e-6)
+    assert out.shape == (1, 18900, 5120)
+    assert out.dtype == torch.bfloat16
