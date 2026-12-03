@@ -19,7 +19,7 @@ Computes the full ``WanTransformerBlock`` feed-forward sub-block in two flat
 2D-grid Pallas kernels without materializing normalized activations in HBM:
 
 1. ``wan_ffn_up_v2`` (``mouter_up``): M-outer fused ``LN3 + AdaLN3 -> W_up ->
-   exact FP32 GELU`` reading ``x`` once into VMEM, peeling ``ci == 0``
+   FP32 tanh-GELU`` reading ``x`` once into VMEM, peeling ``ci == 0``
    (norm + dot) from ``ci > 0`` (branch-free steady dot), and optionally using
    single-pass FP32 variance (``one_pass_norm=True``) and snake ``ci`` traversal.
 2. ``wan_ffn_dn_v2``: flat 2D-grid N-outer ``W_dn + bias + gate * residual``
@@ -37,7 +37,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-import logging
+import hashlib
 import math
 from typing import Any
 
@@ -49,8 +49,6 @@ from jax.experimental.layout import Layout, with_layout_constraint
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_omni_torchtpu.kernels.diffusion_attention.block_sizes import detect_spec
-
-_logger = logging.getLogger(__name__)
 
 NUM_SUBLANES = 8
 NUM_LANES = 128
@@ -92,6 +90,11 @@ class FfnNOuterV2Config:
     norm_rows: int = 16
     snake_up: bool = True
     f32_bias_up: bool = True
+    # Single-pass FP32 variance (E[x^2] - mean^2) instead of two-pass centered
+    # sum((x - mean)^2). Matches two-pass closely near zero mean, but cancels
+    # when |mean| >> std (in interpret mode, up-kernel one-pass vs two-pass
+    # rel_l2 is ~1.6e-5 at mean=0/std=1.5, ~6.2e-4 at mean=8/std=0.5, and
+    # ~5.4e-3 at mean=30/std=0.05).
     one_pass_norm: bool = False
 
 
@@ -99,7 +102,7 @@ DEFAULT_NOUTER_V2_CONFIG = FfnNOuterV2Config()
 
 
 def exact_gelu_f32(y: jax.Array, impl: str = "tanh") -> jax.Array:
-    """100% exact FP32 tanh-GELU ``0.5 * y * (1 + tanh(u))``."""
+    """FP32 tanh-GELU ``0.5 * y * (1 + tanh(u))`` (exact to FP32 formula)."""
     if impl == "logistic":
         # Exact identity: 0.5 * (1 + tanh(u)) == sigmoid(2u), folding exact
         # power-of-2 factor 2 into C0/C1 (zero extra rounding, -1 VALU op).
@@ -134,9 +137,14 @@ def _mouter_norm_up_kernel(
     eps: float,
     gelu_impl: str,
     f32_bias: bool,
+    # Single-pass FP32 variance (E[x^2] - mean^2) instead of two-pass centered
+    # sum((x - mean)^2). Matches two-pass closely near zero mean, but cancels
+    # when |mean| >> std (in interpret mode, up-kernel one-pass vs two-pass
+    # rel_l2 is ~1.6e-5 at mean=0/std=1.5, ~6.2e-4 at mean=8/std=0.5, and
+    # ~5.4e-3 at mean=30/std=0.05).
     one_pass_norm: bool = False,
 ) -> None:
-    """M-outer fused ``LN3 + AdaLN3 -> W_up -> exact FP32 GELU`` (1x x read).
+    """M-outer fused ``LN3 + AdaLN3 -> W_up -> FP32 tanh-GELU`` (1x x read).
 
     Peels ``ci == 0`` (norm + dot) from ``ci > 0`` (branch-free steady dot) so
     Mosaic overlaps LN3+AdaLN3 with the first chunk's dot instead of inserting
@@ -413,13 +421,11 @@ def _cparams(
     if not interpret:
         spec = detect_spec()
         if cfg.vmem_limit_bytes > spec.vmem_bytes:
-            _logger.warning(
-                "ffn_nouter_v2: requested vmem_limit_bytes=%d MiB exceeds "
-                "detected %s VMEM (%d MiB); Mosaic compilation may fail on "
-                "non-v7x chips.",
-                cfg.vmem_limit_bytes // (1024 * 1024),
-                spec.name,
-                spec.vmem_bytes // (1024 * 1024),
+            req_mib = cfg.vmem_limit_bytes // (1024 * 1024)
+            spec_mib = spec.vmem_bytes // (1024 * 1024)
+            raise ValueError(
+                f"ffn_nouter_v2 requires {req_mib} MiB VMEM, which exceeds "
+                f"detected {spec.name} VMEM ({spec_mib} MiB)."
             )
         kw["vmem_limit_bytes"] = cfg.vmem_limit_bytes
         kw["disable_bounds_checks"] = True
@@ -585,7 +591,11 @@ def wan_ffn_dn_v2(
     cfg: FfnNOuterV2Config = DEFAULT_NOUTER_V2_CONFIG,
     interpret: bool = False,
 ) -> jax.Array:
-    """``x_res + gate * (g @ W_dn + b_dn)`` via flat 2D-grid Pallas."""
+    """``x_res + gate * (g @ W_dn + b_dn)`` via flat 2D-grid Pallas.
+
+    When ``cfg.prefetch_w_dn=True``, ``w_dn`` must be 4D
+    ``(n_c, n_s, ffn_dim, sub_n_dn)`` (2D/3D weights are rejected).
+    """
     batch, seq_len, ffn_dim = g.shape
     dim = x_res.shape[-1]
     _check_cfg(seq_len, dim, ffn_dim, cfg)
@@ -753,7 +763,11 @@ def wan_ffn_nouter_v2_op(
     cfg: FfnNOuterV2Config = DEFAULT_NOUTER_V2_CONFIG,
     chunk_packed: bool = True,
 ) -> Any:
-    """Build the torch custom op wrapping ``wan_ffn_nouter_v2``."""
+    """Build the torch custom op wrapping ``wan_ffn_nouter_v2``.
+
+    ``chunk_packed`` only tags the registered op name; callers must supply
+    matching packed weights (4D ``w_dn`` when ``cfg.prefetch_w_dn=True``).
+    """
     from torch_tpu._internal import pallas
 
     def _fn(
@@ -772,9 +786,11 @@ def wan_ffn_nouter_v2_op(
         )
 
     tag = "ck" if chunk_packed else "kn"
+    cfg_hash = hashlib.sha256(repr(dataclasses.astuple(cfg)).encode()).hexdigest()[:8]
     fn_tag = (
         f"_fn1_su{cfg.sub_n_up}_nr{cfg.norm_rows}"
         f"_sn{int(cfg.snake_up)}_fb{int(cfg.f32_bias_up)}_1p{int(cfg.one_pass_norm)}"
+        f"_{cfg_hash}"
     )
     name = (
         f"pallas::wan_ffn_v2_{tag}_u{cfg.bm_up}x{cfg.bn_up}x{cfg.bk_up}b{cfg.w_buf_up}"
