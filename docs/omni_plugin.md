@@ -7,7 +7,7 @@ through the `vllm_omni.platform_plugins` entry point `torchtpu_omni`
 `vllm_omni_torchtpu.platform.OmniTpuPlatform` when TPU chips are present.
 Model code comes from vLLM-Omni; TPU fixes are applied as runtime patches.
 
-## Environment Variables
+## Environment variables
 
 Opt-in runtime patches are controlled by `VLLM_OMNI_*` environment variables
 (all default to OFF):
