@@ -46,6 +46,9 @@ from vllm_omni_torchtpu.patches.wan_output_path import (
     apply_wan_output_path_engine_patch,
     apply_wan_output_path_patch,
 )
+from vllm_omni_torchtpu.patches.wan_vae_conv_pad import (
+    apply_wan_vae_conv_pad_patch,
+)
 from vllm_omni_torchtpu.patches.wan_vae_multichip import (
     apply_wan_vae_multichip_patches,
 )
@@ -115,6 +118,7 @@ def apply_omni_model_specific_patches() -> None:
     apply_wan_vae_multichip_patches()
     _patch_ring_attention()
     apply_wan_output_path_patch()
+    apply_wan_vae_conv_pad_patch()
 
 
 def apply_omni_general_plugin_patches() -> None:

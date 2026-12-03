@@ -16,6 +16,7 @@ and `torchtpu_omni` (see [installation.md](installation.md#vllm_plugins-setting)
 Model code comes from vLLM-Omni; TPU fixes are applied as runtime patches.
 
 ## Environment variables
+
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `VLLM_OMNI_RING_KERNEL` | `True` | Enables the Pallas ICI-DMA diffusion ring attention kernel on TPU v7. Set this variable to `0` to fall back to the `ppermute` residual ring attention path. |
@@ -24,6 +25,7 @@ Model code comes from vLLM-Omni; TPU fixes are applied as runtime patches.
 | `VLLM_OMNI_RING_DYNAMIC_C` | `False` | Computes sequence-length-aware fixed-m recenter and safety-bound constants (`get_fixed_m_constants`, assuming `max(\|V\|) <= 256.0`) instead of static defaults in the Pallas ICI-DMA diffusion ring attention kernel. |
 | `VLLM_OMNI_RING_FUSED_PREP` | `False` | Fuses Wan self-attention Q/K RMSNorm, interleaved RoPE, head-major padding, Q score scaling, and local row-norm reductions into one Pallas kernel inside the ring attention `shard_map`. |
 | `VLLM_OMNI_FAST_OUTPUT` | `0` | Applies to all diffusion pipelines. Copies large diffusion output tensors directly from TPU into POSIX shared memory (transferring `bfloat16` as borrowed `uint16` views) and uses a bit-exact fast path in `finalize_diffusion_media` for `BCTHW` `NORMALIZED_FLOAT` NumPy output. |
+| `VLLM_OMNI_WAN_VAE_CONV_PAD` | `0` | Zero-pads the 3-channel Wan VAE decoder `conv_out` weights/bias to 128 TPU vector lanes and slices back to 3 channels. |
 
 ## Roadmap
 
