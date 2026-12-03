@@ -345,3 +345,130 @@ def test_wan_ffn_nouter_v2_op_fake_tensor_trace() -> None:
         out = op(x, mod, mod, mod, w_up, b_up, w_dn, b_dn, 1e-6)
     assert out.shape == (1, 18900, 5120)
     assert out.dtype == torch.bfloat16
+
+
+@pytest.mark.parametrize("one_pass_norm", [False, True])
+def test_wan_ffn_up_v2_offset_mean_cancellation(one_pass_norm: bool) -> None:
+    """Verify two-pass norm stays accurate at |mean| >> std; bound one-pass drift."""
+    from jax.experimental.pallas import tpu as pltpu
+
+    rng = np.random.default_rng(177 + int(one_pass_norm))
+    seq_len, dim, ffn_dim = 512, 256, 512
+    cfg = _small_cfg(bm=256, one_pass_norm=one_pass_norm)
+    x = jnp.asarray(
+        8.0 + rng.standard_normal((1, seq_len, dim), dtype=np.float32) * 0.5,
+        dtype=jnp.bfloat16,
+    )
+    scale = _bf16_jax(rng, (1, 1, dim), scale=0.2)
+    shift = _bf16_jax(rng, (1, 1, dim), scale=0.2)
+    wu_nk = _bf16_jax(rng, (ffn_dim, dim), scale=1.0 / np.sqrt(dim))
+    bu = _bf16_jax(rng, (ffn_dim,), scale=0.1)
+    wu_ck = _pack_kn_chunks(wu_nk, cfg.bn_up)
+
+    pltpu.reset_tpu_interpret_mode_state()
+    out = ffn_nouter_v2.wan_ffn_up_v2(
+        x, scale, shift, wu_ck, bu, eps=1e-6, cfg=cfg, interpret=True
+    )
+    xf = x.astype(jnp.float32)
+    mean = jnp.sum(xf, axis=-1, keepdims=True) * jnp.float32(1.0 / dim)
+    diff = xf - mean
+    var = jnp.sum(diff * diff, axis=-1, keepdims=True) * jnp.float32(1.0 / dim)
+    xn = (
+        diff
+        * lax.rsqrt(var + jnp.float32(1e-6))
+        * (jnp.float32(1.0) + scale.astype(jnp.float32))
+        + shift.astype(jnp.float32)
+    ).astype(jnp.bfloat16)
+    acc = _tiled_dot_f32(xn, wu_nk.T, cfg.bk_up)
+    ref = ffn_nouter_v2.exact_gelu_f32(acc + bu.astype(jnp.float32), "logistic").astype(
+        jnp.bfloat16
+    )
+
+    out_f = np.asarray(out, dtype=np.float64)
+    ref_f = np.asarray(ref, dtype=np.float64)
+    rel_l2 = float(np.linalg.norm(out_f - ref_f) / np.linalg.norm(ref_f))
+    if not one_pass_norm:
+        assert rel_l2 < 1e-4
+    else:
+        # E[x^2] - mean^2 cancels at mean=8, std=0.5 (~6e-4 vs ~1.6e-5 at mean=0).
+        assert 1e-4 < rel_l2 < 2e-3
+
+
+def test_cparams_rejects_small_vmem_chip(monkeypatch: pytest.MonkeyPatch) -> None:
+    import dataclasses
+
+    from vllm_omni_torchtpu.kernels.diffusion_attention import block_sizes
+
+    small = dataclasses.replace(
+        block_sizes.V7_SPEC, name="v5e", vmem_bytes=16 * 1024 * 1024
+    )
+    monkeypatch.setattr(ffn_nouter_v2, "detect_spec", lambda: small)
+    with pytest.raises(ValueError, match="59 MiB VMEM.*v5e.*16 MiB"):
+        ffn_nouter_v2._cparams(ffn_nouter_v2.DEFAULT_NOUTER_V2_CONFIG, interpret=False)
+
+
+def test_wan_ffn_nouter_v2_batch2_vmap_matches_batch1() -> None:
+    from jax.experimental.pallas import tpu as pltpu
+
+    rng = np.random.default_rng(311)
+    seq_len, dim, ffn_dim = 512, 256, 256
+    cfg = _small_cfg(bm=256, bn_dn=256, sub_m_dn=256, sub_n_dn=256, prefetch_w_dn=True)
+    x = _bf16_jax(rng, (2, seq_len, dim), scale=1.5)
+    scale = _bf16_jax(rng, (2, 1, dim), scale=0.2)
+    shift = _bf16_jax(rng, (2, 1, dim), scale=0.2)
+    gate = _bf16_jax(rng, (2, 1, dim), scale=0.5)
+    wu_nk = _bf16_jax(rng, (ffn_dim, dim), scale=1.0 / np.sqrt(dim))
+    bu = _bf16_jax(rng, (ffn_dim,), scale=0.1)
+    wd_nk = _bf16_jax(rng, (dim, ffn_dim), scale=1.0 / np.sqrt(ffn_dim))
+    bd = _bf16_jax(rng, (dim,), scale=0.1)
+    wu_ck = _pack_kn_chunks(wu_nk, cfg.bn_up)
+    wd_sub = _pack_kn_subchunks(wd_nk, cfg.bn_dn, cfg.sub_n_dn)
+
+    pltpu.reset_tpu_interpret_mode_state()
+    out_b2 = ffn_nouter_v2.wan_ffn_nouter_v2(
+        x, scale, shift, gate, wu_ck, bu, wd_sub, bd, eps=1e-6, cfg=cfg, interpret=True
+    )
+    out_0 = ffn_nouter_v2.wan_ffn_nouter_v2(
+        x[0:1],
+        scale[0:1],
+        shift[0:1],
+        gate[0:1],
+        wu_ck,
+        bu,
+        wd_sub,
+        bd,
+        eps=1e-6,
+        cfg=cfg,
+        interpret=True,
+    )
+    out_1 = ffn_nouter_v2.wan_ffn_nouter_v2(
+        x[1:2],
+        scale[1:2],
+        shift[1:2],
+        gate[1:2],
+        wu_ck,
+        bu,
+        wd_sub,
+        bd,
+        eps=1e-6,
+        cfg=cfg,
+        interpret=True,
+    )
+    assert bool(jnp.array_equal(out_b2[0:1], out_0))
+    assert bool(jnp.array_equal(out_b2[1:2], out_1))
+
+
+def test_wan_ffn_nouter_v2_op_distinct_names_for_all_cfg_fields() -> None:
+    import dataclasses
+
+    pytest.importorskip("torch_tpu._internal.pallas")
+    base = ffn_nouter_v2.DEFAULT_NOUTER_V2_CONFIG
+    op_base = ffn_nouter_v2.wan_ffn_nouter_v2_op(base)
+    for field, val in (
+        ("ep_rows_up", 128),
+        ("ep_rows_dn", 128),
+        ("vmem_limit_bytes", 48 * 1024 * 1024),
+    ):
+        other = dataclasses.replace(base, **{field: val})
+        op_other = ffn_nouter_v2.wan_ffn_nouter_v2_op(other)
+        assert op_other._qualname != op_base._qualname
