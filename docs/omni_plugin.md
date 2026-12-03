@@ -14,7 +14,7 @@ Opt-in runtime patches are controlled by `VLLM_OMNI_*` environment variables
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `VLLM_OMNI_WAN_FAST_OUTPUT` | `0` | Copies large diffusion output tensors directly from TPU into POSIX shared memory (transferring `bfloat16` as borrowed `uint16` views) and uses a bit-exact fast path in `finalize_diffusion_media` for `BCTHW` `NORMALIZED_FLOAT` NumPy output. |
+| `VLLM_OMNI_WAN_FAST_OUTPUT` | `0` | Applies to all diffusion pipelines, not only Wan. Copies large diffusion output tensors directly from TPU into POSIX shared memory (transferring `bfloat16` as borrowed `uint16` views) and uses a bit-exact fast path in `finalize_diffusion_media` for `BCTHW` `NORMALIZED_FLOAT` NumPy output. |
 
 ## Roadmap
 
