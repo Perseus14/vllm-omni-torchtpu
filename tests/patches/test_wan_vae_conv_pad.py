@@ -29,14 +29,15 @@ _UPSTREAM_WAN_CONV_FORWARD = WanCausalConv3d._conv_forward
 @pytest.fixture
 def clean_vae_conv_pad(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(WanCausalConv3d, "_conv_forward", _UPSTREAM_WAN_CONV_FORWARD)
-    for attr in ("_tpu_padded_weight_src", "_tpu_orig_conv_forward"):
-        if hasattr(WanCausalConv3d, attr):
-            monkeypatch.delattr(WanCausalConv3d, attr)
     yield
     monkeypatch.setattr(WanCausalConv3d, "_conv_forward", _UPSTREAM_WAN_CONV_FORWARD)
-    for attr in ("_tpu_padded_weight_src", "_tpu_orig_conv_forward"):
-        if hasattr(WanCausalConv3d, attr):
-            monkeypatch.delattr(WanCausalConv3d, attr)
+
+
+@pytest.fixture
+def pad_on_cpu(monkeypatch: pytest.MonkeyPatch):
+    """Lets the TPU-only padded path run on CPU for the parity tests."""
+    monkeypatch.setattr(wan_vae_conv_pad, "_PAD_DEVICE_TYPES", frozenset({"cpu"}))
+    yield
 
 
 def _assert_conv_close(out: torch.Tensor, ref: torch.Tensor) -> None:
@@ -79,13 +80,14 @@ def test_vae_conv_pad_apply_gated_and_idempotent(
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_vae_conv_pad_matches_reference(
     clean_vae_conv_pad: None,
+    pad_on_cpu: None,
     monkeypatch: pytest.MonkeyPatch,
     out_channels: int,
     cached_frames: int | None,
     frames: int,
     dtype: torch.dtype,
 ) -> None:
-    del clean_vae_conv_pad
+    del clean_vae_conv_pad, pad_on_cpu
     torch.manual_seed(0)
     conv = WanCausalConv3d(96, out_channels, kernel_size=3, padding=1).to(dtype=dtype)
     x = torch.randn(1, 96, frames, 8, 8, dtype=dtype)
@@ -114,9 +116,9 @@ def test_vae_conv_pad_matches_reference(
 
 
 def test_vae_conv_pad_weight_cache_and_groups_bypass(
-    clean_vae_conv_pad: None, monkeypatch: pytest.MonkeyPatch
+    clean_vae_conv_pad: None, pad_on_cpu: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    del clean_vae_conv_pad
+    del clean_vae_conv_pad, pad_on_cpu
     monkeypatch.setenv(wan_vae_conv_pad.ENV, "1")
     assert wan_vae_conv_pad.apply_wan_vae_conv_pad_patch() is True
 
@@ -166,6 +168,70 @@ def test_vae_conv_pad_weight_cache_and_groups_bypass(
         )
     torch.testing.assert_close(out_g, ref_g, rtol=0, atol=0)
     assert "_tpu_padded_weight" not in vars(grouped)
+
+
+def test_vae_conv_pad_skips_when_conv_forward_missing(
+    clean_vae_conv_pad: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del clean_vae_conv_pad
+    monkeypatch.setattr(WanCausalConv3d, "_conv_forward", None)
+    monkeypatch.setenv(wan_vae_conv_pad.ENV, "1")
+    assert wan_vae_conv_pad.apply_wan_vae_conv_pad_patch() is False
+    assert WanCausalConv3d._conv_forward is None
+
+
+def test_vae_conv_pad_bypasses_non_tpu_device_by_default(
+    clean_vae_conv_pad: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del clean_vae_conv_pad
+    assert "cpu" not in wan_vae_conv_pad._PAD_DEVICE_TYPES
+    torch.manual_seed(2)
+    conv = WanCausalConv3d(96, 3, kernel_size=3, padding=1)
+    x = torch.randn(1, 96, 2, 8, 8)
+    with torch.inference_mode():
+        ref = conv(x)
+
+    monkeypatch.setenv(wan_vae_conv_pad.ENV, "1")
+    assert wan_vae_conv_pad.apply_wan_vae_conv_pad_patch() is True
+    with torch.inference_mode():
+        out = conv(x)
+    torch.testing.assert_close(out, ref, rtol=0, atol=0)
+    assert "_tpu_padded_weight" not in vars(conv)
+    assert "_tpu_padded_weight_src" not in vars(conv)
+
+
+def test_vae_conv_pad_bypasses_grad_enabled(
+    clean_vae_conv_pad: None, pad_on_cpu: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    del clean_vae_conv_pad, pad_on_cpu
+    torch.manual_seed(3)
+    conv = WanCausalConv3d(96, 3, kernel_size=3, padding=1)
+    x = torch.randn(1, 96, 2, 8, 8)
+    ref = conv(x)
+
+    monkeypatch.setenv(wan_vae_conv_pad.ENV, "1")
+    assert wan_vae_conv_pad.apply_wan_vae_conv_pad_patch() is True
+    assert torch.is_grad_enabled()
+    out = conv(x)
+    assert out.requires_grad
+    torch.testing.assert_close(out, ref, rtol=0, atol=0)
+    assert "_tpu_padded_weight" not in vars(conv)
+
+    # The same module is padded once autograd is off.
+    with torch.no_grad():
+        out_ng = conv(x)
+    assert conv._tpu_padded_weight.shape == (128, 96, 3, 3, 3)
+    _assert_conv_close(out_ng, ref.detach())
+
+
+def test_tensor_cache_key_includes_device_and_shape() -> None:
+    weight = torch.zeros(3, 96, 3, 3, 3)
+    key = wan_vae_conv_pad._tensor_cache_key(weight)
+    assert key is not None
+    assert weight.device in key
+    assert tuple(weight.shape) in key
+    assert key != wan_vae_conv_pad._tensor_cache_key(weight.view(3, -1))
+    assert wan_vae_conv_pad._tensor_cache_key(None) is None
 
 
 def test_storage_data_ptr_runtime_error_fallback() -> None:
