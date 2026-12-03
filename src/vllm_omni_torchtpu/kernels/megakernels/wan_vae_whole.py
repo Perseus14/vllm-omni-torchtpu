@@ -19,6 +19,28 @@ Strictly **100% math-exact** (BF16 weights/activations, FP32 accumulation, exact
 FP32 RMSNorm+SiLU, exact causal padding, exact 2D (2x4) spatial inter-TC halos
 and corner pixels). Runtime hooks and env-var gating live in
 ``vllm_omni_torchtpu.patches.wan_vae_whole``.
+
+Design summary (TPU v7x):
+  - Two-pass exact causal chunking: frame ``f0`` (1 latent frame, exact 2D
+    ``dt=2`` convs since ``dt=0,1`` see zero causal pad) produces causal
+    temporal caches for ``f1..f20`` (20 latent frames -> 80 output frames).
+  - Packed zero-duplication layout ``(nh, T, C, M)`` with ``M = bh * W`` an
+    exact multiple of 128 lanes (``2,052 GB/s`` contiguous DMA vs ``~430 GB/s``
+    for narrow minor dims) and RHS-``M`` matmuls ``(3*C_out, 9*C_in) @ (9*C_in, M)``
+    (``734-897 TFLOP/s`` vs ``~366 TFLOP/s`` XLA conv3d).
+  - ``up_blocks.1`` (``40x90x80`` padded to ``96``, exact bottom halo spliced
+    into row 90), ``up_blocks.2`` (``80x180x160``), ``up_blocks.3``
+    (``80x360x320``, ``8+1`` ``K=768`` split for exact 256-MXU fill), and
+    ``conv_out`` (``96->3`` padded to 8 sublanes) all fuse ``RMSNorm+SiLU``,
+    causal temporal streaming, residual addition, exact FP32 horizontal border
+    halo injection, and tiny ``edge_lr`` side-outputs (eliminating full-tensor
+    reshape copies).
+  - ``up_blocks.2`` 2x spatial upsampler uses an exact algebraically folded
+    2x2 sub-pixel Pallas kernel emitting direct BF16 ``(45, 80, 96, 2560)`` via
+    ``u32`` packing + ``pltpu.bitcast`` transpose interleave.
+  - ``time_conv`` (``3x1x1`` causal) uses 3 exact FP32-accumulated 1x1 dots.
+  - ``mid_block`` self-attention runs T-sharded across all 8 TCs with exact
+    online-softmax tiled attention (zero multi-GiB logit materialization).
 """
 
 from __future__ import annotations

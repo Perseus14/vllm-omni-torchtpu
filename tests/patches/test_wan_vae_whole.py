@@ -543,3 +543,298 @@ def test_tiled_decode_precedence_over_tile_mode_and_fallback(
         autoenc_cls.tiled_decode(vae_pp4, z, return_dict=False) == "orig_tiled_fallback"
     )
     assert orig_calls == [(1, 8, 3, 4, 4), (1, 16, t_lat, 90, 160)]
+
+
+class _FakeTpuLatents:
+    """Stand-in for a TPU latent tensor (only what the eligibility check reads)."""
+
+    def __init__(
+        self,
+        shape: tuple[int, ...] = (1, 16, 21, 90, 160),
+        dtype: torch.dtype = torch.bfloat16,
+        device_type: str = "tpu",
+    ) -> None:
+        self.shape = shape
+        self.ndim = len(shape)
+        self.dtype = dtype
+        self.device = SimpleNamespace(type=device_type)
+
+
+def _fake_dist(
+    *,
+    initialized: bool = True,
+    world_size: int = 8,
+    ranks: list[int] | None = None,
+    rank: int = 5,
+) -> SimpleNamespace:
+    group_ranks = list(range(8)) if ranks is None else ranks
+    return SimpleNamespace(
+        is_initialized=lambda: initialized,
+        get_world_size=lambda: world_size,
+        get_process_group_ranks=lambda group: group_ranks,
+        get_rank=lambda group: rank,
+        group=SimpleNamespace(WORLD="world"),
+    )
+
+
+def _stub_pixel_policy(monkeypatch: pytest.MonkeyPatch, policy: object) -> None:
+    mod = types.ModuleType("vllm_omni.diffusion.models.lingbot_world.pixel_output")
+    mod.current_pixel_output_policy = lambda: policy  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, mod.__name__, mod)
+
+
+def _canonical_vae_stub() -> SimpleNamespace:
+    return SimpleNamespace(config=SimpleNamespace(patch_size=None))
+
+
+def test_can_use_fast_path_accepts_canonical_720p(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(wvp, "dist", _fake_dist(rank=5))
+    _stub_pixel_policy(monkeypatch, None)
+    vae = _canonical_vae_stub()
+    for t_lat in (5, 7, 21):
+        z = _FakeTpuLatents((1, 16, t_lat, 90, 160))
+        assert wvp._can_use_whole_vae_fast_path(vae, z, "world", None) == (True, 5)
+    assert not hasattr(vae, wvp._FALLBACK_LOGGED_ATTR)
+
+
+@pytest.mark.parametrize(
+    ("case", "match"),
+    [
+        ("on_chunk", "on_chunk"),
+        ("cpu", "TPU device"),
+        ("float32", "BF16"),
+        ("ndim", "5D"),
+        ("batch", "latent shape"),
+        ("channels", "latent shape"),
+        ("480p", "latent shape"),
+        ("t_lat_1", "frame count"),
+        ("t_lat_3", "frame count"),
+        ("t_lat_even", "frame count"),
+        ("patch_size", "patch_size"),
+        ("dist_uninit", "world size"),
+        ("world_4", "world size"),
+        ("subgroup", "process group"),
+        ("pixel_policy", "pixel output policy"),
+    ],
+)
+def test_can_use_fast_path_declines_and_logs_reason(
+    monkeypatch: pytest.MonkeyPatch, case: str, match: str
+) -> None:
+    dist_kwargs: dict[str, Any] = {}
+    z_kwargs: dict[str, Any] = {}
+    vae = _canonical_vae_stub()
+    on_chunk = None
+    policy: object = None
+    if case == "on_chunk":
+        on_chunk = lambda x: x  # noqa: E731
+    elif case == "cpu":
+        z_kwargs["device_type"] = "cpu"
+    elif case == "float32":
+        z_kwargs["dtype"] = torch.float32
+    elif case == "ndim":
+        z_kwargs["shape"] = (16, 21, 90, 160)
+    elif case == "batch":
+        z_kwargs["shape"] = (2, 16, 21, 90, 160)
+    elif case == "channels":
+        z_kwargs["shape"] = (1, 48, 21, 90, 160)
+    elif case == "480p":
+        z_kwargs["shape"] = (1, 16, 21, 60, 104)
+    elif case == "t_lat_1":
+        z_kwargs["shape"] = (1, 16, 1, 90, 160)
+    elif case == "t_lat_3":
+        z_kwargs["shape"] = (1, 16, 3, 90, 160)
+    elif case == "t_lat_even":
+        z_kwargs["shape"] = (1, 16, 6, 90, 160)
+    elif case == "patch_size":
+        vae.config.patch_size = 2
+    elif case == "dist_uninit":
+        dist_kwargs["initialized"] = False
+    elif case == "world_4":
+        dist_kwargs["world_size"] = 4
+    elif case == "subgroup":
+        dist_kwargs["ranks"] = [0, 1, 2, 3]
+    elif case == "pixel_policy":
+        policy = object()
+    monkeypatch.setattr(wvp, "dist", _fake_dist(**dist_kwargs))
+    _stub_pixel_policy(monkeypatch, policy)
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        wvp.logger, "warning", lambda msg, *args: warnings.append(msg % args)
+    )
+
+    z = _FakeTpuLatents(**z_kwargs)
+    assert wvp._can_use_whole_vae_fast_path(vae, z, "world", on_chunk) == (False, -1)
+    assert wvp._can_use_whole_vae_fast_path(vae, z, "world", on_chunk) == (False, -1)
+    # Logged once per VAE and reason, not once per decode.
+    assert len(warnings) == 1
+    assert match in warnings[0]
+
+
+def test_runtime_unsupported_reason(monkeypatch: pytest.MonkeyPatch) -> None:
+    import dataclasses
+
+    from vllm_omni_torchtpu.kernels.diffusion_attention import block_sizes
+
+    pytest.importorskip("torch.tpu.pallas")
+    vmem_limit_bytes = 56 * 1024 * 1024
+
+    monkeypatch.setattr(block_sizes, "detect_spec", lambda: block_sizes.V7_SPEC)
+    assert wvp._runtime_unsupported_reason(vmem_limit_bytes) is None
+
+    small = dataclasses.replace(
+        block_sizes.V7_SPEC, name="small", vmem_bytes=32 * 1024 * 1024
+    )
+    monkeypatch.setattr(block_sizes, "detect_spec", lambda: small)
+    reason = wvp._runtime_unsupported_reason(vmem_limit_bytes)
+    assert reason is not None
+    assert "56 MiB" in reason and "small VMEM 32 MiB" in reason
+
+    monkeypatch.setattr(block_sizes, "detect_spec", lambda: block_sizes.V7_SPEC)
+    monkeypatch.setattr(torch.tpu, "pallas", SimpleNamespace())
+    monkeypatch.setitem(sys.modules, "torch.tpu.pallas", SimpleNamespace())
+    reason = wvp._runtime_unsupported_reason(vmem_limit_bytes)
+    assert reason is not None and "get_pallas_mesh" in reason
+
+
+def test_small_vmem_chip_falls_back_to_original_decode(
+    clean_vae_whole: tuple[Any, Any, Any, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import dataclasses
+
+    from vllm_omni_torchtpu.kernels.diffusion_attention import block_sizes
+
+    pytest.importorskip("torch.tpu.pallas")
+    autoenc_cls, _, _, _ = clean_vae_whole
+    orig_calls: list[tuple[int, ...]] = []
+
+    def _sentinel_orig_tiled(
+        self: object, z: torch.Tensor, return_dict: bool = True
+    ) -> object:
+        del self, return_dict
+        orig_calls.append(tuple(z.shape))
+        return "orig_tiled_fallback"
+
+    monkeypatch.setattr(autoenc_cls, "tiled_decode", _sentinel_orig_tiled)
+    monkeypatch.setenv(wvp.WAN_VAE_JAX_WHOLE_ENV, "1")
+    assert wvp.apply_wan_vae_whole_patches() is True
+
+    small = dataclasses.replace(
+        block_sizes.V7_SPEC, name="small", vmem_bytes=32 * 1024 * 1024
+    )
+    monkeypatch.setattr(block_sizes, "detect_spec", lambda: small)
+    monkeypatch.setattr(
+        wvp, "_can_use_whole_vae_fast_path", lambda vae, z, group, on_chunk: (True, 0)
+    )
+
+    def _must_not_run(*args: object, **kwargs: object) -> object:
+        raise AssertionError("kernel path must not be reached on a small-VMEM chip")
+
+    monkeypatch.setattr(wvp, "_get_or_pack_weights", _must_not_run)
+    monkeypatch.setattr(wvp, "_build_whole_vae_jax_op", _must_not_run)
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        wvp.logger, "warning", lambda msg, *args: warnings.append(msg % args)
+    )
+
+    vae = SimpleNamespace(
+        distributed_executor=SimpleNamespace(parallel_size=8, group="dummy_group"),
+        is_distributed_enabled=lambda: True,
+    )
+    z = torch.zeros((1, 16, 5, 90, 160), dtype=torch.bfloat16)
+    for _ in range(2):
+        assert (
+            autoenc_cls.tiled_decode(vae, z, return_dict=False) == "orig_tiled_fallback"
+        )
+    assert orig_calls == [(1, 16, 5, 90, 160)] * 2
+    assert len(warnings) == 1
+    assert "exceeds detected small VMEM 32 MiB" in warnings[0]
+
+
+def test_pack_vae_weights_canonical_decoder_and_topology_guard() -> None:
+    diffusers = pytest.importorskip("diffusers")
+
+    torch.manual_seed(0)
+    vae = diffusers.AutoencoderKLWan()
+    packed = wvk._pack_vae_weights(vae)
+    assert packed is not None
+    assert len(packed) == len(wvk._WEIGHT_GROUPS) == 53
+    assert {t.dtype for t in packed} <= {torch.bfloat16, torch.float32}
+    unpacked = wvk._unpack_weight_groups(packed)
+    assert set(unpacked) == set(wvk._WEIGHT_KEYS)
+
+    # A decoder with a different width must be rejected, not mis-packed.
+    assert wvk._pack_vae_weights(diffusers.AutoencoderKLWan(base_dim=16)) is None
+
+
+_TRACE_SMOKE_SCRIPT = r"""
+import jax
+import jax.numpy as jnp
+import torch
+from diffusers import AutoencoderKLWan
+from jax.sharding import PartitionSpec as P
+
+from vllm_omni_torchtpu.kernels.megakernels import wan_vae_whole as wvk
+
+assert len(jax.devices()) == 8, jax.devices()
+t_lat = 5
+weights = wvk._pack_vae_weights(AutoencoderKLWan())
+assert weights is not None
+to_jnp = {torch.bfloat16: jnp.bfloat16, torch.float32: jnp.float32}
+w_specs = [jax.ShapeDtypeStruct(tuple(t.shape), to_jnp[t.dtype]) for t in weights]
+mesh = jax.make_mesh((8,), ("sp",), axis_types=(jax.sharding.AxisType.Auto,))
+in_specs = (P("sp", None, None, None, None, None), P("sp"))
+in_specs += (P(),) * len(weights)
+body = wvk._make_whole_decode_shard_fn(t_lat, 56 * 1024 * 1024)
+
+
+def fn(z, rank, *w):
+    return jax.shard_map(
+        body,
+        mesh=mesh,
+        in_specs=in_specs,
+        out_specs=P("sp", None, None, None, None),
+        check_vma=False,
+    )(z, rank, *w)
+
+
+jaxpr = jax.make_jaxpr(fn)(
+    jax.ShapeDtypeStruct((8, 1, t_lat, 45, 40, 16), jnp.bfloat16),
+    jax.ShapeDtypeStruct((8,), jnp.int32),
+    *w_specs,
+)
+(out,) = jaxpr.jaxpr.outvars
+n_kernels = str(jaxpr).count("pallas_call")
+print("TRACE_OK", tuple(out.aval.shape), out.aval.dtype, n_kernels)
+"""
+
+
+def test_whole_decode_shard_body_traces_on_8_host_devices() -> None:
+    """Trace (not execute) every Pallas kernel body of the whole-VAE decode.
+
+    The Mosaic kernels only run on TPU; tracing under ``shard_map`` on 8 host
+    devices still exercises weight packing, all kernel-body Python and the
+    halo/collective plumbing, and pins the output contract. It needs
+    ``--xla_force_host_platform_device_count=8`` before JAX initializes, hence
+    the subprocess.
+    """
+    import os
+    import subprocess
+
+    pytest.importorskip("diffusers")
+    env = dict(os.environ)
+    env["JAX_PLATFORMS"] = "cpu"
+    env["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
+    proc = subprocess.run(
+        [sys.executable, "-c", _TRACE_SMOKE_SCRIPT],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=900,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr[-4000:]
+    lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("TRACE_OK")]
+    assert lines == ["TRACE_OK (8, 3, 17, 720, 1280) bfloat16 20"], proc.stdout[-2000:]
