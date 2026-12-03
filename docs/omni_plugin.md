@@ -44,6 +44,26 @@ Model code comes from vLLM-Omni; TPU fixes are applied as runtime patches.
 | `VLLM_OMNI_WAN_VAE_JAX_WHOLE_OPT` | `O1` | Scoped XLA optimization level for the whole-VAE `jax_op` (`O0`, `O1`, `O2`, or `O3`). |
 | `VLLM_OMNI_WAN_VAE_JAX_WHOLE_VMEM_KIB` | `60416` | Scoped Mosaic VMEM limit in KiB (`>= 32768`) applied exclusively to the whole-VAE `jax_op`. |
 
+`VLLM_OMNI_WAN_VAE_JAX_WHOLE=1` only takes effect when all of the following
+hold; otherwise the stock decode runs and the reason is logged once per VAE:
+
+- TPU v7x (the kernel's VMEM budget must fit the detected chip) and a
+  `torch_tpu` wheel that provides `torch.tpu.pallas.get_pallas_mesh`.
+- Exactly 8 ranks, with distributed VAE decode enabled
+  (`vae_patch_parallel_size=8`) and VAE tiling on (`vae_use_tiling`), so decode
+  goes through `tiled_decode` or `spatial_shard_decode`.
+- One 1280x720 video per decode (latents `(1, 16, T, 90, 160)`), BF16, the
+  canonical 16-channel Wan VAE decoder, no `on_chunk` callback, no
+  `patch_size`, no pixel output policy.
+- `8k+1` frames with `k >= 2` (17, 25, ..., 81). Only 81 frames has been
+  validated on TPU.
+
+The decoder weights are repacked once per VAE object into the kernel layout
+and kept on the VAE for its lifetime (about 141 MiB per rank on top of the
+original weights). The packed copy is not refreshed if the VAE's weights are
+later changed in place (`load_state_dict`, `.to()`); build a new VAE object
+instead.
+
 ## Roadmap
 
 See [ROADMAP.md](ROADMAP.md).

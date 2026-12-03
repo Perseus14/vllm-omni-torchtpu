@@ -30,7 +30,9 @@ Default OFF. Enable via:
 
 Any unsupported configuration (``on_chunk`` callback, ``patch_size != None``,
 ``pixel_policy != None``, non-BF16, non-8 world size, unsupported shape or
-decoder topology) cleanly falls back to the original decode path.
+decoder topology, a chip whose VMEM is smaller than the kernel budget, or a
+``torch_tpu`` wheel without ``torch.tpu.pallas.get_pallas_mesh``) falls back to
+the original decode path and logs the reason once per VAE.
 """
 
 from __future__ import annotations
@@ -86,6 +88,49 @@ def _read_vmem_kib() -> int:
     return val
 
 
+def _fast_path_decline_reason(
+    vae: Any,
+    z: torch.Tensor,
+    group: Any,
+    on_chunk: Any,
+) -> tuple[str | None, int]:
+    """Return ``(reason, rank)``; ``reason`` is ``None`` when eligible."""
+    if on_chunk is not None:
+        return "an on_chunk callback was requested", -1
+    if z.device.type != "tpu" or z.dtype != torch.bfloat16 or z.ndim != 5:
+        return "latents are not a 5D BF16 tensor on a TPU device", -1
+    bsz, ch, t_lat, h_lat, w_lat = z.shape
+    if bsz != 1 or ch != 16 or h_lat != 90 or w_lat != 160:
+        return "latent shape is not (1, 16, T, 90, 160) (single 720p video)", -1
+    t_rem = t_lat - 1
+    # Require >= 2 blocks/kernel for exact double-buffered drain.
+    if t_rem < 4 or (t_rem * 2) % 4 != 0 or (t_rem * 4) % 8 != 0:
+        return "latent frame count is not 2k+1 with k >= 2", -1
+    cfg = getattr(vae, "config", None)
+    if getattr(cfg, "patch_size", None) is not None:
+        return "VAE config.patch_size is set", -1
+    if not dist.is_initialized() or dist.get_world_size() != _WORLD_SIZE:
+        return f"torch.distributed world size is not {_WORLD_SIZE}", -1
+    try:
+        ranks = dist.get_process_group_ranks(group)
+    except Exception:
+        if group is not dist.group.WORLD:
+            return f"process group is not ranks 0..{_WORLD_SIZE - 1}", -1
+        ranks = list(range(_WORLD_SIZE))
+    if ranks != list(range(_WORLD_SIZE)):
+        return f"process group is not ranks 0..{_WORLD_SIZE - 1}", -1
+    try:
+        from vllm_omni.diffusion.models.lingbot_world.pixel_output import (
+            current_pixel_output_policy,
+        )
+
+        if current_pixel_output_policy() is not None:
+            return "a pixel output policy is active", -1
+    except ImportError:
+        return None, dist.get_rank(group)
+    return None, dist.get_rank(group)
+
+
 def _can_use_whole_vae_fast_path(
     vae: Any,
     z: torch.Tensor,
@@ -93,48 +138,51 @@ def _can_use_whole_vae_fast_path(
     on_chunk: Any,
 ) -> tuple[bool, int]:
     """Return ``(eligible, rank)`` with strict exactness guards."""
-    if on_chunk is not None:
+    reason, rank = _fast_path_decline_reason(vae, z, group, on_chunk)
+    if reason is not None:
+        _log_fallback_once(vae, reason)
         return False, -1
-    if z.device.type != "tpu" or z.dtype != torch.bfloat16 or z.ndim != 5:
-        return False, -1
-    bsz, ch, t_lat, h_lat, w_lat = z.shape
-    if bsz != 1 or ch != 16 or h_lat != 90 or w_lat != 160:
-        return False, -1
-    t_rem = t_lat - 1
-    # Require >= 2 blocks/kernel for exact double-buffered drain.
-    if t_rem < 4 or (t_rem * 2) % 4 != 0 or (t_rem * 4) % 8 != 0:
-        return False, -1
-    cfg = getattr(vae, "config", None)
-    if getattr(cfg, "patch_size", None) is not None:
-        return False, -1
-    if not dist.is_initialized() or dist.get_world_size() != _WORLD_SIZE:
-        return False, -1
-    try:
-        ranks = dist.get_process_group_ranks(group)
-    except Exception:
-        if group is not dist.group.WORLD:
-            return False, -1
-        ranks = list(range(_WORLD_SIZE))
-    if ranks != list(range(_WORLD_SIZE)):
-        return False, -1
-    try:
-        from vllm_omni.diffusion.models.lingbot_world.pixel_output import (
-            current_pixel_output_policy,
-        )
+    return True, rank
 
-        if current_pixel_output_policy() is not None:
-            return False, -1
+
+def _runtime_unsupported_reason(vmem_limit_bytes: int) -> str | None:
+    """Return why this host cannot run the kernel, or ``None`` if it can.
+
+    Mirrors the checks in ``_build_whole_vae_jax_op`` so that an unsupported
+    chip or ``torch_tpu`` wheel declines to the original decode instead of
+    failing inside it.
+    """
+    try:
+        from torch.tpu import pallas
     except ImportError:
-        return True, dist.get_rank(group)
-    return True, dist.get_rank(group)
+        return "torch.tpu.pallas is not importable"
+    if not hasattr(pallas, "get_pallas_mesh"):
+        return "torch.tpu.pallas.get_pallas_mesh is not available"
+
+    from vllm_omni_torchtpu.kernels.diffusion_attention import block_sizes
+
+    spec = block_sizes.detect_spec()
+    if vmem_limit_bytes > spec.vmem_bytes:
+        return (
+            f"kernel VMEM budget {vmem_limit_bytes // (1024 * 1024)} MiB exceeds "
+            f"detected {spec.name} VMEM {spec.vmem_bytes // (1024 * 1024)} MiB"
+        )
+    return None
 
 
 def _log_fallback_once(vae: Any, reason: str) -> None:
-    if not getattr(vae, _FALLBACK_LOGGED_ATTR, False):
-        setattr(vae, _FALLBACK_LOGGED_ATTR, True)
-        logger.warning(
-            "Wan VAE whole-Pallas fast path falling back to default: %s", reason
-        )
+    """Warn once per VAE and reason that the fast path was declined."""
+    logged = getattr(vae, _FALLBACK_LOGGED_ATTR, None)
+    if not isinstance(logged, set):
+        logged = set()
+        try:
+            setattr(vae, _FALLBACK_LOGGED_ATTR, logged)
+        except Exception:
+            return
+    if reason in logged:
+        return
+    logged.add(reason)
+    logger.warning("Wan VAE whole-Pallas fast path falling back to default: %s", reason)
 
 
 def _try_whole_vae_decode(
@@ -150,6 +198,11 @@ def _try_whole_vae_decode(
     """Run whole-VAE Pallas decode if ``vae`` and ``z`` are eligible."""
     eligible, rank = _can_use_whole_vae_fast_path(vae, z, group, on_chunk)
     if not eligible:
+        return False, None
+
+    unsupported = _runtime_unsupported_reason(vmem_limit_bytes)
+    if unsupported is not None:
+        _log_fallback_once(vae, unsupported)
         return False, None
 
     weights = _get_or_pack_weights(vae)
