@@ -42,6 +42,10 @@ from vllm_omni_torchtpu.patches.safetensors_load import (
 from vllm_omni_torchtpu.patches.ulysses import (
     _patch_ulysses_inference_all_to_all_4d,
 )
+from vllm_omni_torchtpu.patches.wan_output_path import (
+    apply_wan_output_path_engine_patch,
+    apply_wan_output_path_patch,
+)
 from vllm_omni_torchtpu.patches.wan_vae_multichip import (
     apply_wan_vae_multichip_patches,
 )
@@ -85,6 +89,7 @@ def apply_omni_tpu_patches() -> None:
 
     os.environ.setdefault("VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT", "1800.0")
     logger.info("Applied TPU patch: extended VLLM_OMNI_ASYNC_OUTPUT_TIMEOUT to 1800s.")
+    apply_wan_output_path_engine_patch()
 
     # Before any weight load; see safetensors_load.py.
     patch_safetensors_load_file_tpu_device()
@@ -109,6 +114,10 @@ def apply_omni_model_specific_patches() -> None:
     _patch_ulysses_inference_all_to_all_4d()
     apply_wan_vae_multichip_patches()
     _patch_ring_attention()
+    apply_wan_output_path_patch()
+
+
+_IPC_CPU_PACK_PATCHED = "_tpu_diffusion_ipc_cpu_pack_patched"
 
 
 def apply_omni_general_plugin_patches() -> None:
@@ -143,10 +152,13 @@ def _patch_diffusion_ipc_cpu_pack() -> None:
     from vllm_omni.diffusion import ipc
 
     orig_pack_tensor = ipc._pack_tensor_if_large
+    if getattr(orig_pack_tensor, _IPC_CPU_PACK_PATCHED, False):
+        return
 
     def _safe_pack_tensor_if_large(val: torch.Tensor, *args: Any, **kwargs: Any) -> Any:
         return orig_pack_tensor(val.cpu(), *args, **kwargs)
 
+    setattr(_safe_pack_tensor_if_large, _IPC_CPU_PACK_PATCHED, True)
     ipc._pack_tensor_if_large = _safe_pack_tensor_if_large
     logger.info("Applied TPU patch: safe CPU serialization for diffusion IPC tensors.")
 
