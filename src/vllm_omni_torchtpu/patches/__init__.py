@@ -36,6 +36,7 @@ from vllm_torchtpu.logger import init_logger
 
 from vllm_omni_torchtpu.patches.ltx2 import apply_ltx2_patches
 from vllm_omni_torchtpu.patches.qwen_image import _patch_qwen_image_mask_once
+from vllm_omni_torchtpu.patches.ring_attention import _patch_ring_attention
 from vllm_omni_torchtpu.patches.safetensors_load import (
     patch_safetensors_load_file_tpu_device,
 )
@@ -107,6 +108,7 @@ def apply_omni_model_specific_patches() -> None:
     apply_ltx2_patches()
     _patch_ulysses_inference_all_to_all_4d()
     apply_wan_vae_multichip_patches()
+    _patch_ring_attention()
 
 
 def _patch_diffusion_ipc_cpu_pack() -> None:

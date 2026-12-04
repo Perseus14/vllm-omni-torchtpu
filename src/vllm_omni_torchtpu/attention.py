@@ -21,20 +21,86 @@ query-broadcast masked calls under ``sdpa_kernel(SDPBackend.MATH)``, which on to
 selects the StableHLO SDPA lowering.
 """
 
+import functools
+import math
 from contextlib import nullcontext
 from functools import cache as run_once
 from typing import Any
 
 import jax
+import numpy as np
 import torch
+from jax.sharding import PartitionSpec
 from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch_tpu._internal import pallas
 from vllm_omni.diffusion.attention.backends.sdpa import SDPABackend, SDPAImpl
+from vllm_omni.diffusion.forward_context import get_ulysses_mode
 from vllm_torchtpu.logger import init_logger
 
-from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import flash_attention_bshd
+from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
+    flash_attention_bshd,
+    ring_ulysses_flash_attention_bshd,
+)
 
 logger = init_logger(__name__)
+
+
+class RingCfgLaneMismatchError(RuntimeError):
+    """Raised when ring attention partners do not belong to the same CFG lane."""
+
+
+@functools.cache
+def _validate_ring_mesh_ranks_cached(
+    outer_size: int, ring_size: int, uly_size: int
+) -> None:
+    from vllm_omni.diffusion.distributed import parallel_state as ps
+
+    rank = int(torch.distributed.get_rank())
+    world = int(torch.distributed.get_world_size())
+    if world != outer_size * ring_size * uly_size:
+        raise RingCfgLaneMismatchError(
+            f"World size {world} does not match ring mesh shape "
+            f"({outer_size}, {ring_size}, {uly_size})."
+        )
+    sp_group = ps.get_sp_group()
+    ring_ranks = [
+        int(r) for r in torch.distributed.get_process_group_ranks(sp_group.ring_group)
+    ]
+    uly_ranks = [
+        int(r)
+        for r in torch.distributed.get_process_group_ranks(sp_group.ulysses_group)
+    ]
+    mesh = np.arange(world).reshape(outer_size, ring_size, uly_size)
+    b_idx, r_idx, u_idx = np.unravel_index(rank, mesh.shape)
+    ring_fiber = mesh[b_idx, :, u_idx].tolist()
+    uly_fiber = mesh[b_idx, r_idx, :].tolist()
+    if ps.is_cfg_group_initialized():
+        cfg_ranks = [int(r) for r in ps.get_cfg_group().ranks]
+        overlap = sorted(
+            ((set(ring_ranks) | set(ring_fiber)) & set(cfg_ranks)) - {rank}
+        )
+        if overlap:
+            raise RingCfgLaneMismatchError(
+                f"Rank {rank} ring partners {ring_ranks} (mesh fiber {ring_fiber}) "
+                f"span multiple CFG lanes (overlap CFG group {cfg_ranks} on {overlap})."
+            )
+    if ring_ranks != ring_fiber or uly_ranks != uly_fiber:
+        raise RingCfgLaneMismatchError(
+            f"Rank {rank} distributed SP groups (ring={ring_ranks}, uly={uly_ranks}) "
+            f"do not match rank-aligned mesh ({outer_size}, {ring_size}, {uly_size}) "
+            f"fibers (ring={ring_fiber}, uly={uly_fiber})."
+        )
+
+
+def validate_ring_mesh_groups(outer_size: int, ring_size: int, uly_size: int) -> None:
+    """Checks that upstream ring/Ulysses/CFG groups match the rank-aligned mesh."""
+    if ring_size <= 1 or not torch.distributed.is_initialized():
+        return
+    from vllm_omni.diffusion.distributed import parallel_state as ps
+
+    if getattr(ps, "_SP", None) is None:
+        return
+    _validate_ring_mesh_ranks_cached(outer_size, ring_size, uly_size)
 
 
 class TpuSDPAImpl(SDPAImpl):
@@ -168,3 +234,199 @@ class TpuFlashAttentionBackend(SDPABackend):
     @staticmethod
     def get_impl_cls() -> type[TpuFlashAttentionImpl]:
         return TpuFlashAttentionImpl
+
+
+_NON_TPU_FLASH_BACKEND_PREFS = frozenset({"sdpa", "tpu_sdpa", "torch_sdpa"})
+
+
+def uses_tpu_flash_diffusion_backend(backend_name: str | None) -> bool:
+    """Whether ``backend_name`` selects the TPU Pallas flash attention path."""
+    return (
+        backend_name is None
+        or str(backend_name).lower() not in _NON_TPU_FLASH_BACKEND_PREFS
+    )
+
+
+@functools.cache
+def _ring_ulysses_attention_op(
+    outer_size: int,
+    ring_size: int,
+    uly_size: int,
+    fuse_ulysses: bool,
+):
+    """Builds the torch custom op wrapping the 2D Ring-Ulysses Pallas kernel."""
+    validate_ring_mesh_groups(outer_size, ring_size, uly_size)
+    mesh = pallas.get_pallas_mesh(
+        axis_names=("batch", "ring", "uly"),
+        mesh_shape=(outer_size, ring_size, uly_size),
+    )
+    spec = PartitionSpec("batch", "ring", "uly", None, None, None, None)
+    uly_axis = "uly" if fuse_ulysses else None
+
+    def _body(q: jax.Array, k: jax.Array, v: jax.Array, scale: float) -> jax.Array:
+        out = ring_ulysses_flash_attention_bshd(
+            q[0, 0, 0],
+            k[0, 0, 0],
+            v[0, 0, 0],
+            ring_axis="ring",
+            uly_axis=uly_axis,
+            scale=scale,
+        )
+        return out[None, None, None]
+
+    def _fn(q: jax.Array, k: jax.Array, v: jax.Array, scale: float) -> jax.Array:
+        return jax.shard_map(
+            functools.partial(_body, scale=scale),
+            mesh=mesh,
+            in_specs=(spec, spec, spec),
+            out_specs=spec,
+            check_vma=False,
+        )(q, k, v)
+
+    mode = "ring_ulysses" if fuse_ulysses else "ring"
+    op_name = f"pallas::diffusion_{mode}_attn_{outer_size}_{ring_size}_{uly_size}"
+    # jax_op's stub types partition specs as tuple[tuple[str, ...], ...].
+    # pyrefly: ignore[no-matching-overload]
+    op = pallas.jax_op(
+        op_name,
+        _fn,
+        mesh=mesh,
+        input_partition_specs=(spec, spec, spec, None),
+        output_partition_specs=(spec,),
+    )
+    op.register_fake(lambda q, k, v, scale: q.new_empty((*q.shape[:6], v.shape[-1])))
+    return op
+
+
+def tpu_ring_flash_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    scale: float | None,
+    *,
+    ring_size: int,
+    uly_size: int = 1,
+    outer_size: int | None = None,
+    fuse_ulysses: bool = False,
+) -> torch.Tensor:
+    """Runs 1D ring or fused 2D Ring-Ulysses flash attention on TPU."""
+    if query.shape[2] % key.shape[2] != 0:
+        raise ValueError(
+            f"num_heads ({query.shape[2]}) must be a multiple of "
+            f"num_kv_heads ({key.shape[2]})"
+        )
+    if scale is None:
+        scale = 1.0 / math.sqrt(query.shape[-1])
+    if outer_size is None:
+        world_size = (
+            torch.distributed.get_world_size()
+            if torch.distributed.is_initialized()
+            else ring_size * uly_size
+        )
+        outer_size = max(1, world_size // (ring_size * uly_size))
+    fuse = bool(fuse_ulysses and uly_size > 1)
+    op = _ring_ulysses_attention_op(outer_size, ring_size, uly_size, fuse)
+    q = query.contiguous().unsqueeze(0).unsqueeze(0).unsqueeze(0)
+    k = key.contiguous().unsqueeze(0).unsqueeze(0).unsqueeze(0)
+    v = value.contiguous().unsqueeze(0).unsqueeze(0).unsqueeze(0)
+    out = op(q, k, v, float(scale))
+    return out.reshape(*query.shape[:3], value.shape[-1])
+
+
+def can_run_tpu_ring_attention(
+    ring_runner: Any,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attn_metadata: Any | None,
+    *,
+    causal: bool = False,
+) -> bool:
+    """Whether a RingParallelAttention call fits the TPU Pallas ring kernel."""
+    pref = getattr(ring_runner, "attn_backend_pref", None)
+    if not uses_tpu_flash_diffusion_backend(pref):
+        return False
+    if (
+        causal
+        or query.dtype != torch.bfloat16
+        or key.dtype != torch.bfloat16
+        or value.dtype != torch.bfloat16
+        or query.ndim != 4
+        or key.ndim != 4
+        or value.ndim != 4
+    ):
+        return False
+    if (
+        key.shape[2] <= 0
+        or query.shape[2] % key.shape[2] != 0
+        or key.shape[2] != value.shape[2]
+        or query.shape[-1] != key.shape[-1]
+        or value.shape[-1] % 8 != 0
+    ):
+        return False
+    if attn_metadata is not None:
+        if (
+            getattr(attn_metadata, "attn_mask", None) is not None
+            or getattr(attn_metadata, "joint_query", None) is not None
+            or getattr(attn_metadata, "joint_key", None) is not None
+            or getattr(attn_metadata, "joint_value", None) is not None
+        ):
+            return False
+        extra = getattr(attn_metadata, "extra", None) or {}
+        if (
+            extra.get("valid_kv_length") is not None
+            or extra.get("gate_compress") is not None
+            or extra.get("kv_cache_dtype") not in (None, "float")
+        ):
+            return False
+    sp_group = getattr(ring_runner, "_sp_group", None)
+    return int(getattr(sp_group, "ring_world_size", 0)) >= 1
+
+
+def can_fuse_tpu_ring_ulysses(
+    attn_layer: Any,
+    strategy: Any,
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attn_metadata: Any | None,
+) -> bool:
+    """Whether an Attention forward call can fuse Ulysses all-to-all with Ring."""
+    ring_runner = getattr(attn_layer, "ring_runner", None)
+    if not getattr(attn_layer, "use_ring", False) or ring_runner is None:
+        return False
+    if get_ulysses_mode(default="strict") != "strict":
+        return False
+    if (
+        strategy is getattr(attn_layer, "_no_parallel_strategy", None)
+        or getattr(strategy, "name", None) != "ulysses"
+        or getattr(attn_layer, "_explicit_cross_contract", False)
+        or attn_layer.is_paged_kv_active()
+    ):
+        return False
+    skip = getattr(getattr(attn_layer, "attention", None), "skip", None)
+    if skip is not None and getattr(skip, "configured", False):
+        return False
+    if (
+        getattr(strategy, "_scatter_idx", 2) != 2
+        or getattr(strategy, "_gather_idx", 1) != 1
+    ):
+        return False
+    sp_group = getattr(ring_runner, "_sp_group", None)
+    uly_size = int(getattr(sp_group, "ulysses_world_size", 1))
+    if (
+        uly_size <= 1
+        or query.shape[2] % uly_size != 0
+        or key.shape[2] % uly_size != 0
+        or value.shape[2] % uly_size != 0
+        or (query.shape[2] // uly_size) % (key.shape[2] // uly_size) != 0
+    ):
+        return False
+    return can_run_tpu_ring_attention(
+        ring_runner,
+        query,
+        key,
+        value,
+        attn_metadata,
+        causal=bool(getattr(attn_layer, "causal", False)),
+    )

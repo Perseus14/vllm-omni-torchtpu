@@ -11,7 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import math
 import os
+import subprocess
 import sys
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -21,6 +23,8 @@ import torch
 from diffusers.pipelines.ltx2.vocoder import UpSample1d
 from vllm_omni.diffusion import ipc
 from vllm_omni.diffusion.attention.backends.sdpa import SDPAImpl
+from vllm_omni.diffusion.attention.layer import Attention
+from vllm_omni.diffusion.attention.parallel.ring import RingParallelAttention
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
 from vllm_omni.diffusion.layers.norm import RMSNorm
 from vllm_omni.diffusion.layers.rope import RotaryEmbeddingWan
@@ -129,6 +133,10 @@ def test_platform_attributes():
     assert platform.supports_diffusion_dense_flash_attention() is False
     assert (
         platform.get_diffusion_attn_backend_cls(None, 64)
+        == "vllm_omni_torchtpu.attention.TpuFlashAttentionBackend"
+    )
+    assert (
+        platform.get_diffusion_attn_backend_cls("FLASH_ATTN_3_HUB", 64)
         == "vllm_omni_torchtpu.attention.TpuFlashAttentionBackend"
     )
     for name in ("SDPA", "TPU_SDPA", "torch_sdpa"):
@@ -1886,3 +1894,945 @@ def test_wan_vae_multichip_patches_applied(monkeypatch):
     assert vae_cls._encode is not orig_encode
     assert vae_cls._tpu_orig_encode is orig_encode
     assert vae_cls.tiled_encode is orig_tiled_encode
+
+
+def _non_ring_reference_bshd(q, k, v, scale):
+    """Single-device f32 softmax attention over (B, S, H, D) inputs."""
+    import jax
+    import jax.numpy as jnp
+
+    heads_per_kv = q.shape[2] // k.shape[2]
+    k_rep = jnp.repeat(k, heads_per_kv, axis=2).astype(jnp.float32)
+    v_rep = jnp.repeat(v, heads_per_kv, axis=2).astype(jnp.float32)
+    scores = jnp.einsum("bqhd,bkhd->bhqk", q.astype(jnp.float32), k_rep) * scale
+    probs = jax.nn.softmax(scores, axis=-1)
+    return jnp.einsum("bhqk,bkhd->bqhd", probs, v_rep).astype(q.dtype)
+
+
+_HOST_DEVICE_COUNT_FLAG = "--xla_force_host_platform_device_count"
+# Tests whose cases share one CPU-only child pytest run.
+_CPU_CHILD_TESTS = (
+    "test_ring_flash_attention_bhsd_matches_non_ring",
+    "test_ring_ulysses_2d_matches_non_ring_reference",
+)
+_cpu_child_run: subprocess.CompletedProcess[str] | None = None
+
+
+def _cpu_devices_or_rerun(request, count):
+    """Returns ``count`` JAX CPU devices, or None once the child run passed.
+
+    XLA reads the host device count only when JAX starts, so this process
+    cannot raise it after the fact. With too few CPU devices, every case of
+    ``_CPU_CHILD_TESTS`` runs once in a single child pytest whose JAX uses 8
+    CPU devices only; each case here then checks that its own copy passed.
+    The child skips conftest.py (``--noconftest``): its autouse fixtures would
+    open the TPU this process already holds. The env of this process is not
+    changed.
+    """
+    global _cpu_child_run
+    import jax
+
+    devices = jax.devices("cpu")
+    if len(devices) >= count:
+        return devices[:count]
+    xla_flags = os.environ.get("XLA_FLAGS", "")
+    if (
+        os.environ.get("JAX_PLATFORMS") == "cpu"
+        and _HOST_DEVICE_COUNT_FLAG in xla_flags
+    ):
+        pytest.skip(f"Requires {count} CPU devices")
+    if _cpu_child_run is None:
+        kept = [
+            t for t in xla_flags.split() if not t.startswith(_HOST_DEVICE_COUNT_FLAG)
+        ]
+        env = {
+            **os.environ,
+            "JAX_PLATFORMS": "cpu",
+            "XLA_FLAGS": " ".join([*kept, f"{_HOST_DEVICE_COUNT_FLAG}=8"]),
+        }
+        _cpu_child_run = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "--noconftest",
+                "--color=no",
+                "-p",
+                "no:cacheprovider",
+                "-q",
+                "-rA",
+                str(request.node.path),
+                "-k",
+                " or ".join(_CPU_CHILD_TESTS),
+            ],
+            cwd=request.config.rootpath,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    proc = _cpu_child_run
+    assert proc.returncode == 0 and f"PASSED {request.node.nodeid}" in proc.stdout, (
+        f"{proc.stdout}\n{proc.stderr}"
+    )
+    return None
+
+
+def test_ring_lse_helpers_match_single_pass():
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+
+    from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
+        RING_LSE_INIT,
+        merge_partials,
+        partial_to_lse,
+        residual_reference_bhsd,
+    )
+
+    key = jax.random.PRNGKey(0)
+    kq, kk, kv = jax.random.split(key, 3)
+    b, h_q, h_kv, s_q, s_kv, d = 2, 4, 2, 32, 64, 16
+    scale = 1.0 / math.sqrt(d)
+    q = jax.random.normal(kq, (b, h_q, s_q, d), jnp.bfloat16)
+    k = jax.random.normal(kk, (b, h_kv, s_kv, d), jnp.bfloat16)
+    v = jax.random.normal(kv, (b, h_kv, s_kv, d), jnp.bfloat16)
+
+    o_full_un, m_full, l_full = residual_reference_bhsd(q, k, v, scale=scale)
+    o_full, lse_full = partial_to_lse(o_full_un, m_full, l_full)
+
+    # Merge 4 KV chunks and compare against single-pass attention.
+    o_acc = jnp.zeros_like(o_full)
+    lse_acc = jnp.full_like(lse_full, RING_LSE_INIT)
+    for k_chunk, v_chunk in zip(jnp.split(k, 4, axis=2), jnp.split(v, 4, axis=2)):
+        o_un, m_c, l_c = residual_reference_bhsd(q, k_chunk, v_chunk, scale=scale)
+        o_c, lse_c = partial_to_lse(o_un, m_c, l_c)
+        o_acc, lse_acc = merge_partials(o_acc, lse_acc, o_c, lse_c)
+
+    np.testing.assert_allclose(
+        np.asarray(o_acc), np.asarray(o_full), rtol=1e-5, atol=1e-5
+    )
+    np.testing.assert_allclose(
+        np.asarray(lse_acc), np.asarray(lse_full), rtol=1e-5, atol=1e-5
+    )
+
+    # Merging with an empty partial (l == 0) leaves the accumulator unchanged.
+    o_empty, lse_empty = partial_to_lse(
+        jnp.zeros_like(o_full), jnp.zeros_like(m_full), jnp.zeros_like(l_full)
+    )
+    o_after, lse_after = merge_partials(o_full, lse_full, o_empty, lse_empty)
+    np.testing.assert_allclose(
+        np.asarray(o_after), np.asarray(o_full), rtol=1e-6, atol=1e-6
+    )
+    np.testing.assert_allclose(
+        np.asarray(lse_after), np.asarray(lse_full), rtol=1e-6, atol=1e-6
+    )
+
+
+@pytest.mark.parametrize("ring_size,h_q,h_kv", [(1, 4, 4), (2, 4, 4), (4, 4, 2)])
+def test_ring_flash_attention_bhsd_matches_non_ring(request, ring_size, h_q, h_kv):
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.sharding import Mesh, PartitionSpec
+
+    from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
+        residual_reference_bhsd,
+        ring_flash_attention_bhsd,
+    )
+
+    cpu_devices = _cpu_devices_or_rerun(request, ring_size)
+    if cpu_devices is None:
+        return
+    mesh = Mesh(np.array(cpu_devices), ("ring",))
+    b, s_per_rank, d = 2, 16, 16
+    s_total = s_per_rank * ring_size
+    scale = 1.0 / math.sqrt(d)
+
+    kq, kk, kv = jax.random.split(jax.random.PRNGKey(10 + ring_size), 3)
+    q_full = jax.random.normal(kq, (b, s_total, h_q, d), jnp.bfloat16)
+    k_full = jax.random.normal(kk, (b, s_total, h_kv, d), jnp.bfloat16)
+    v_full = jax.random.normal(kv, (b, s_total, h_kv, d), jnp.bfloat16)
+    want = _non_ring_reference_bshd(q_full, k_full, v_full, scale)
+
+    q_sharded = q_full.reshape(b, ring_size, s_per_rank, h_q, d).transpose(
+        1, 0, 3, 2, 4
+    )
+    k_sharded = k_full.reshape(b, ring_size, s_per_rank, h_kv, d).transpose(
+        1, 0, 3, 2, 4
+    )
+    v_sharded = v_full.reshape(b, ring_size, s_per_rank, h_kv, d).transpose(
+        1, 0, 3, 2, 4
+    )
+    spec = PartitionSpec("ring", None, None, None, None)
+
+    def _run(q_s, k_s, v_s):
+        out = ring_flash_attention_bhsd(
+            q_s[0],
+            k_s[0],
+            v_s[0],
+            ring_axis="ring",
+            scale=scale,
+            residual_fn=residual_reference_bhsd,
+        )
+        return out[None]
+
+    got_sharded = jax.jit(
+        jax.shard_map(
+            _run,
+            mesh=mesh,
+            in_specs=(spec, spec, spec),
+            out_specs=spec,
+            check_vma=False,
+        )
+    )(q_sharded, k_sharded, v_sharded)
+    got = got_sharded.transpose(1, 0, 3, 2, 4).reshape(b, s_total, h_q, d)
+    np.testing.assert_allclose(
+        np.asarray(got, np.float32),
+        np.asarray(want, np.float32),
+        rtol=2e-2,
+        atol=2e-2,
+    )
+
+
+@pytest.mark.parametrize(
+    "cfg_size,ring_size,uly_size,h_q,h_kv",
+    [
+        (2, 2, 2, 4, 4),
+        (2, 2, 2, 4, 2),
+        (2, 4, 1, 4, 2),
+        (1, 2, 2, 4, 4),
+        (2, 2, 1, 4, 2),
+    ],
+)
+def test_ring_ulysses_2d_matches_non_ring_reference(
+    request, cfg_size, ring_size, uly_size, h_q, h_kv
+):
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.sharding import Mesh, PartitionSpec
+
+    from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
+        residual_reference_bhsd,
+        ring_ulysses_flash_attention_bshd,
+    )
+
+    n_dev = cfg_size * ring_size * uly_size
+    cpu_devices = _cpu_devices_or_rerun(request, n_dev)
+    if cpu_devices is None:
+        return
+    mesh = Mesh(
+        np.array(cpu_devices).reshape(cfg_size, ring_size, uly_size),
+        ("batch", "ring", "uly"),
+    )
+    b, s_per_sp, d = 1, 12, 16
+    sp_size = ring_size * uly_size
+    s_total = s_per_sp * sp_size
+    scale = 1.0 / math.sqrt(d)
+
+    kq, kk, kv = jax.random.split(jax.random.PRNGKey(42), 3)
+    q_full = jax.random.normal(kq, (cfg_size, b, s_total, h_q, d), jnp.bfloat16)
+    k_full = jax.random.normal(kk, (cfg_size, b, s_total, h_kv, d), jnp.bfloat16)
+    v_full = jax.random.normal(kv, (cfg_size, b, s_total, h_kv, d), jnp.bfloat16)
+
+    want_branches = [
+        _non_ring_reference_bshd(q_full[c], k_full[c], v_full[c], scale)
+        for c in range(cfg_size)
+    ]
+    want = jnp.stack(want_branches, axis=0)
+
+    def _shard_sp(x):
+        return x.reshape(
+            cfg_size, b, ring_size, uly_size, s_per_sp, x.shape[3], d
+        ).transpose(0, 2, 3, 1, 4, 5, 6)
+
+    q_in = _shard_sp(q_full)
+    k_in = _shard_sp(k_full)
+    v_in = _shard_sp(v_full)
+    spec = PartitionSpec("batch", "ring", "uly", None, None, None, None)
+
+    def _body(q_loc, k_loc, v_loc):
+        out = ring_ulysses_flash_attention_bshd(
+            q_loc[0, 0, 0],
+            k_loc[0, 0, 0],
+            v_loc[0, 0, 0],
+            ring_axis="ring",
+            uly_axis="uly" if uly_size > 1 else None,
+            scale=scale,
+            residual_fn=residual_reference_bhsd,
+        )
+        return out[None, None, None]
+
+    got_sharded = jax.jit(
+        jax.shard_map(
+            _body,
+            mesh=mesh,
+            in_specs=(spec, spec, spec),
+            out_specs=spec,
+            check_vma=False,
+        )
+    )(q_in, k_in, v_in)
+    got = got_sharded.transpose(0, 3, 1, 2, 4, 5, 6).reshape(
+        cfg_size, b, s_total, h_q, d
+    )
+    np.testing.assert_allclose(
+        np.asarray(got, np.float32),
+        np.asarray(want, np.float32),
+        rtol=2e-2,
+        atol=2e-2,
+    )
+
+
+def test_tpu_ring_ulysses_pallas_stablehlo_export():
+    import jax
+    import jax.export
+    import jax.numpy as jnp
+    import numpy as np
+    from jax.sharding import Mesh, PartitionSpec
+    from torch_tpu._internal.pallas.pallas import _PallasDevice
+
+    from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
+        _RING_MEASURED_BLOCK_OVERRIDES,
+        ring_ulysses_flash_attention_bshd,
+    )
+
+    assert _RING_MEASURED_BLOCK_OVERRIDES[(7, 37800, 37800)] == {
+        "block_q": 6400,
+        "block_kv": 2048,
+        "block_kv_compute": 2048,
+    }
+    assert _RING_MEASURED_BLOCK_OVERRIDES[(7, 18900, 18900)] == {
+        "block_q": 9472,
+        "block_kv": 1024,
+        "block_kv_compute": 1024,
+    }
+    assert _RING_MEASURED_BLOCK_OVERRIDES[(7, 55800, 55800)] == {
+        "block_q": 6400,
+        "block_kv": 2048,
+        "block_kv_compute": 2048,
+    }
+
+    devs = [_PallasDevice(id=i, process_index=i, device_kind="TPU7x") for i in range(8)]
+    mesh = Mesh(np.array(devs).reshape(2, 2, 2), ("batch", "ring", "uly"))
+    spec = PartitionSpec("batch", "ring", "uly", None, None, None, None)
+    scale = 1.0 / math.sqrt(128)
+
+    def _body(q, k, v):
+        out = ring_ulysses_flash_attention_bshd(
+            q[0, 0, 0],
+            k[0, 0, 0],
+            v[0, 0, 0],
+            ring_axis="ring",
+            uly_axis="uly",
+            scale=scale,
+        )
+        return out[None, None, None]
+
+    fn = jax.jit(
+        jax.shard_map(
+            _body,
+            mesh=mesh,
+            in_specs=(spec, spec, spec),
+            out_specs=spec,
+            check_vma=False,
+        )
+    )
+    shape = jax.ShapeDtypeStruct((2, 2, 2, 1, 1024, 4, 128), jnp.bfloat16)
+    exported = jax.export.export(
+        fn,
+        platforms=["tpu"],
+        disabled_checks=[jax.export.DisabledSafetyCheck.custom_call("ALL")],
+    )(shape, shape, shape)
+    mlir = str(exported.mlir_module())
+    assert "stablehlo.collective_permute" in mlir
+    assert "stablehlo.all_to_all" in mlir
+    assert "stablehlo.all_gather" not in mlir
+    assert "tpu_custom_call" in mlir
+
+    from torch_tpu._internal.pallas import pallas as pallas_impl
+
+    from vllm_omni_torchtpu.attention import _ring_ulysses_attention_op
+
+    _ring_ulysses_attention_op.cache_clear()
+    orig_tp = pallas_impl.torch_placeholder
+    registered_names: list[str] = []
+    with (
+        patch("vllm_omni_torchtpu.attention.pallas.get_pallas_mesh", return_value=mesh),
+        patch.object(pallas_impl, "_validate_pallas_mesh_world_size"),
+        patch.object(
+            pallas_impl.tpu_torch_pallas, "lookup_custom_kernel", return_value=False
+        ),
+        patch.object(
+            pallas_impl.tpu_torch_pallas,
+            "register_custom_kernel",
+            side_effect=lambda name, *args, **kw: registered_names.append(name),
+        ),
+        patch.object(
+            pallas_impl.tpu_torch_pallas,
+            "call_custom_kernel",
+            side_effect=lambda name, fp, inputs, output_shapes, **kw: output_shapes,
+        ),
+        patch.object(
+            pallas_impl,
+            "torch_placeholder",
+            side_effect=lambda aval, mesh=None, partition_spec=None, device="cpu": (
+                orig_tp(aval, mesh=mesh, partition_spec=partition_spec, device="cpu")
+            ),
+        ),
+    ):
+        op = _ring_ulysses_attention_op(2, 2, 2, True)
+        q = torch.empty((1, 1, 1, 1, 1024, 4, 128), dtype=torch.bfloat16)
+        out = op(q, q, q, scale)
+        assert out.shape == q.shape
+    assert registered_names == ["pallas::diffusion_ring_ulysses_attn_2_2_2"]
+    _ring_ulysses_attention_op.cache_clear()
+
+
+def _make_ring_attention_layer(
+    ring_runner=None, strategy=None, softmax_scale=0.25, causal=False
+):
+    layer = object.__new__(Attention)
+    torch.nn.Module.__init__(layer)
+    layer.use_ring = ring_runner is not None
+    layer.ring_runner = ring_runner
+    layer._no_parallel_strategy = object()
+    layer.parallel_strategy = strategy or layer._no_parallel_strategy
+    layer.softmax_scale = softmax_scale
+    layer.causal = causal
+    layer._explicit_cross_contract = False
+    layer.attention = None
+    layer._disable_kv_quant = True
+    layer._kv_cache_dtype = None
+    layer._kv_cache_skip_steps = None
+    layer._kv_cache_skip_layers = None
+    layer.paged_kv_cache_role = None
+    return layer
+
+
+def test_ring_attention_patch_and_dispatch(monkeypatch):
+    import vllm_omni_torchtpu.patches.ring_attention as ring_patches
+    from vllm_omni_torchtpu.attention import tpu_ring_flash_attention
+    from vllm_omni_torchtpu.patches.ring_attention import _patch_ring_attention
+
+    def _orig_run(
+        self, query, key, value, attn_metadata=None, softmax_scale=None, causal=False
+    ):
+        return "native_ring"
+
+    def _orig_forward_impl(self, query, key, value, attn_metadata=None):
+        if self.use_ring and self.ring_runner is not None:
+            return self.ring_runner.run_attention(
+                query,
+                key,
+                value,
+                attn_metadata,
+                softmax_scale=self.softmax_scale,
+                causal=self.causal,
+            )
+        return "native_attn"
+
+    monkeypatch.setattr(RingParallelAttention, "run_attention", _orig_run)
+    monkeypatch.setattr(Attention, "_forward_impl", _orig_forward_impl)
+    _patch_ring_attention()
+    calls = []
+
+    def _fake_op(outer_size, ring_size, uly_size, fuse_ulysses):
+        def _run(q, k, v, scale):
+            calls.append((outer_size, ring_size, uly_size, fuse_ulysses, scale))
+            return q.clone()
+
+        return _run
+
+    monkeypatch.setattr(
+        "vllm_omni_torchtpu.attention._ring_ulysses_attention_op", _fake_op
+    )
+
+    sp_group = SimpleNamespace(ring_world_size=2, ulysses_world_size=2)
+    runner = RingParallelAttention(sp_group, attn_backend_pref="TPU_FLASH_ATTN")
+    strategy = SimpleNamespace(name="ulysses", _scatter_idx=2, _gather_idx=1)
+    layer = _make_ring_attention_layer(
+        ring_runner=runner,
+        strategy=strategy,
+        softmax_scale=0.125,
+    )
+    monkeypatch.setattr(
+        layer, "_get_active_parallel_strategy", lambda: layer.parallel_strategy
+    )
+    monkeypatch.setattr(layer, "is_paged_kv_active", lambda: False)
+
+    q = torch.randn(1, 16, 4, 16, dtype=torch.bfloat16)
+    k = torch.randn(1, 16, 4, 16, dtype=torch.bfloat16)
+    v = torch.randn(1, 16, 4, 16, dtype=torch.bfloat16)
+
+    # 1. Hybrid Ring+Ulysses Attention._forward_impl fuses Ulysses all-to-all.
+    out = layer._forward_impl(q, k, v)
+    assert out.shape == q.shape
+    assert calls == [(1, 2, 2, True, 0.125)]
+
+    # 2. Direct RingParallelAttention.run_attention runs 1D ring (fuse_ulysses=False).
+    calls.clear()
+    out_ring = runner.run_attention(q, k, v, softmax_scale=0.25)
+    assert out_ring.shape == q.shape
+    assert calls == [(1, 2, 2, False, 0.25)]
+
+    # 3. Calls that do not fit the TPU ring kernel (causal=True, float32,
+    # attn_mask, joint_query, or SDPA pref) raise at ring_world_size > 1: the
+    # vLLM-Omni P2P ring fallback is not supported on TPU.
+    calls.clear()
+    with patch.object(ring_patches.logger, "warning_once") as mock_warn:
+        with pytest.raises(NotImplementedError, match="causal=True"):
+            runner.run_attention(q, k, v, causal=True)
+        with pytest.raises(NotImplementedError, match="dtype=torch.float32"):
+            runner.run_attention(q.float(), k.float(), v.float())
+        masked_meta = SimpleNamespace(attn_mask=torch.ones(1, 16, dtype=torch.bool))
+        with pytest.raises(NotImplementedError, match="metadata=SimpleNamespace"):
+            runner.run_attention(q, k, v, attn_metadata=masked_meta)
+        # joint_meta: the fused path logs why it cannot fuse Ulysses, then the
+        # 1-D ring runner raises.
+        joint_meta = SimpleNamespace(joint_query=q, extra={})
+        with pytest.raises(NotImplementedError, match="not supported on TPU"):
+            layer._forward_impl(q, k, v, attn_metadata=joint_meta)
+        sdpa_runner = RingParallelAttention(sp_group, attn_backend_pref="TPU_SDPA")
+        with pytest.raises(NotImplementedError, match="attn_backend_pref="):
+            sdpa_runner.run_attention(q, k, v)
+    assert calls == []
+    warned = [str(c.args[0]) for c in mock_warn.call_args_list]
+    assert not any("does not fit the TPU Pallas ring kernel" in w for w in warned)
+    assert sum("cannot fuse Ulysses" in w for w in warned) == 1
+
+    # 3b. With ring_world_size == 1 a call that does not fit the kernel still
+    # logs once and runs upstream (no P2P ring exchange happens).
+    single_runner = RingParallelAttention(
+        SimpleNamespace(ring_world_size=1, ulysses_world_size=2),
+        attn_backend_pref="TPU_FLASH_ATTN",
+    )
+    with patch.object(ring_patches.logger, "warning_once") as mock_warn:
+        assert single_runner.run_attention(q, k, v, causal=True) == "native_ring"
+    assert calls == []
+    warned = [str(c.args[0]) for c in mock_warn.call_args_list]
+    assert sum("does not fit the TPU Pallas ring kernel" in w for w in warned) == 1
+
+    # 3c. Pure ring (ulysses_world_size == 1): the ring runner is the TPU kernel
+    # path, so no "cannot fuse Ulysses" warning, whatever the strategy name.
+    pure_runner = RingParallelAttention(
+        SimpleNamespace(ring_world_size=2, ulysses_world_size=1),
+        attn_backend_pref="TPU_FLASH_ATTN",
+    )
+    with patch.object(ring_patches.logger, "warning_once") as mock_warn:
+        for pure_strategy in (strategy, SimpleNamespace(name="ring")):
+            pure_layer = _make_ring_attention_layer(
+                ring_runner=pure_runner,
+                strategy=pure_strategy,
+                softmax_scale=0.125,
+            )
+            monkeypatch.setattr(
+                pure_layer,
+                "_get_active_parallel_strategy",
+                lambda pure_layer=pure_layer: pure_layer.parallel_strategy,
+            )
+            monkeypatch.setattr(pure_layer, "is_paged_kv_active", lambda: False)
+            assert pure_layer._forward_impl(q, k, v).shape == q.shape
+    assert calls == [(1, 2, 1, False, 0.125)] * 2
+    warned = [str(c.args[0]) for c in mock_warn.call_args_list]
+    assert not any("cannot fuse Ulysses" in w for w in warned)
+    calls.clear()
+
+    # 4. Non-divisible GQA heads raise ValueError in tpu_ring_flash_attention.
+    with pytest.raises(ValueError, match="num_heads"):
+        tpu_ring_flash_attention(
+            q, torch.randn(1, 16, 3, 16, dtype=torch.bfloat16), v, 0.25, ring_size=2
+        )
+
+    # 5. Re-applying _patch_ring_attention is idempotent.
+    run_fn = RingParallelAttention.run_attention
+    fwd_fn = Attention._forward_impl
+    _patch_ring_attention()
+    assert RingParallelAttention.run_attention is run_fn
+    assert Attention._forward_impl is fwd_fn
+
+
+def _patch_fake_dist_groups(
+    monkeypatch,
+    *,
+    rank: int,
+    world_size: int,
+    ring_ranks: list[int],
+    uly_ranks: list[int],
+    cfg_ranks: list[int] | None,
+) -> list[str]:
+    from vllm_omni.diffusion.distributed import parallel_state
+
+    queries: list[str] = []
+    sp_group = SimpleNamespace(ring_group="ring_pg", ulysses_group="uly_pg")
+    cfg_group = SimpleNamespace(ranks=cfg_ranks) if cfg_ranks is not None else None
+
+    def _get_pg_ranks(pg):
+        queries.append(pg)
+        if pg == "ring_pg":
+            return list(ring_ranks)
+        if pg == "uly_pg":
+            return list(uly_ranks)
+        raise AssertionError(f"unexpected process group {pg!r}")
+
+    monkeypatch.setattr("torch.distributed.is_initialized", lambda: True)
+    monkeypatch.setattr("torch.distributed.get_rank", lambda: rank)
+    monkeypatch.setattr("torch.distributed.get_world_size", lambda: world_size)
+    monkeypatch.setattr("torch.distributed.get_process_group_ranks", _get_pg_ranks)
+    monkeypatch.setattr(parallel_state, "_SP", sp_group)
+    monkeypatch.setattr(parallel_state, "_CFG", cfg_group)
+    return queries
+
+
+def test_validate_ring_mesh_groups_matching_and_cached(monkeypatch):
+    from vllm_omni.diffusion.distributed import parallel_state
+
+    from vllm_omni_torchtpu.attention import (
+        _validate_ring_mesh_ranks_cached,
+        validate_ring_mesh_groups,
+    )
+
+    _validate_ring_mesh_ranks_cached.cache_clear()
+    try:
+        # Uninitialized distributed / SP state returns early without caching.
+        monkeypatch.setattr("torch.distributed.is_initialized", lambda: False)
+        validate_ring_mesh_groups(2, 2, 2)
+        assert _validate_ring_mesh_ranks_cached.cache_info().currsize == 0
+
+        monkeypatch.setattr("torch.distributed.is_initialized", lambda: True)
+        monkeypatch.setattr(parallel_state, "_SP", None)
+        validate_ring_mesh_groups(2, 2, 2)
+        assert _validate_ring_mesh_ranks_cached.cache_info().currsize == 0
+
+        # Valid c2r2u2 layout passes on every rank.
+        for r in range(8):
+            _validate_ring_mesh_ranks_cached.cache_clear()
+            cfg_base = 0 if r < 4 else 4
+            ring_ranks = [cfg_base + (r % 2), cfg_base + (r % 2) + 2]
+            uly_base = (r // 2) * 2
+            uly_ranks = [uly_base, uly_base + 1]
+            cfg_ranks = [r % 4, (r % 4) + 4]
+            queries = _patch_fake_dist_groups(
+                monkeypatch,
+                rank=r,
+                world_size=8,
+                ring_ranks=ring_ranks,
+                uly_ranks=uly_ranks,
+                cfg_ranks=cfg_ranks,
+            )
+            validate_ring_mesh_groups(2, 2, 2)
+            assert queries == ["ring_pg", "uly_pg"]
+
+        # Repeat call with the same shape hits the cache.
+        validate_ring_mesh_groups(2, 2, 2)
+        assert queries == ["ring_pg", "uly_pg"]
+
+        # Valid c2r4u1 layout passes on every rank.
+        for r in range(8):
+            _validate_ring_mesh_ranks_cached.cache_clear()
+            cfg_base = 0 if r < 4 else 4
+            _patch_fake_dist_groups(
+                monkeypatch,
+                rank=r,
+                world_size=8,
+                ring_ranks=list(range(cfg_base, cfg_base + 4)),
+                uly_ranks=[r],
+                cfg_ranks=[r % 4, (r % 4) + 4],
+            )
+            validate_ring_mesh_groups(2, 4, 1)
+    finally:
+        _validate_ring_mesh_ranks_cached.cache_clear()
+
+
+def test_validate_ring_mesh_groups_mismatches_raise(monkeypatch):
+    from vllm_omni_torchtpu.attention import (
+        RingCfgLaneMismatchError,
+        _ring_ulysses_attention_op,
+        _validate_ring_mesh_ranks_cached,
+        tpu_ring_flash_attention,
+        validate_ring_mesh_groups,
+    )
+
+    _validate_ring_mesh_ranks_cached.cache_clear()
+    _ring_ulysses_attention_op.cache_clear()
+    try:
+        # 1. Mismatched ring group (e.g. stride-1 instead of stride-2) raises.
+        _patch_fake_dist_groups(
+            monkeypatch,
+            rank=0,
+            world_size=8,
+            ring_ranks=[0, 1],
+            uly_ranks=[0, 1],
+            cfg_ranks=[0, 4],
+        )
+        with pytest.raises(RingCfgLaneMismatchError, match="rank-aligned mesh"):
+            validate_ring_mesh_groups(2, 2, 2)
+
+        # 2. Mismatched Ulysses group raises.
+        _patch_fake_dist_groups(
+            monkeypatch,
+            rank=0,
+            world_size=8,
+            ring_ranks=[0, 2],
+            uly_ranks=[0, 2],
+            cfg_ranks=[0, 4],
+        )
+        with pytest.raises(RingCfgLaneMismatchError, match="rank-aligned mesh"):
+            validate_ring_mesh_groups(2, 2, 2)
+
+        # 3. Ring spanning two CFG lanes raises (even when fiber matches mesh).
+        _patch_fake_dist_groups(
+            monkeypatch,
+            rank=0,
+            world_size=8,
+            ring_ranks=[0, 2],
+            uly_ranks=[0, 1],
+            cfg_ranks=[0, 2],
+        )
+        with pytest.raises(RingCfgLaneMismatchError, match="CFG lane"):
+            validate_ring_mesh_groups(2, 2, 2)
+
+        # 4. Upstream ring group crossing CFG lanes directly raises.
+        _patch_fake_dist_groups(
+            monkeypatch,
+            rank=0,
+            world_size=8,
+            ring_ranks=[0, 4],
+            uly_ranks=[0, 1],
+            cfg_ranks=[0, 4],
+        )
+        with pytest.raises(RingCfgLaneMismatchError, match="CFG lane"):
+            validate_ring_mesh_groups(2, 2, 2)
+
+        # 5. World size mismatch raises.
+        _patch_fake_dist_groups(
+            monkeypatch,
+            rank=0,
+            world_size=4,
+            ring_ranks=[0, 2],
+            uly_ranks=[0, 1],
+            cfg_ranks=[0, 4],
+        )
+        with pytest.raises(RingCfgLaneMismatchError, match="World size"):
+            validate_ring_mesh_groups(2, 2, 2)
+
+        # 6. tpu_ring_flash_attention enforces the check before op construction.
+        _patch_fake_dist_groups(
+            monkeypatch,
+            rank=0,
+            world_size=8,
+            ring_ranks=[0, 4],
+            uly_ranks=[0, 1],
+            cfg_ranks=[0, 4],
+        )
+        q = torch.randn(1, 16, 4, 16, dtype=torch.bfloat16)
+        with pytest.raises(RingCfgLaneMismatchError, match="CFG lane"):
+            tpu_ring_flash_attention(
+                q, q, q, 0.25, ring_size=2, uly_size=2, outer_size=2, fuse_ulysses=True
+            )
+    finally:
+        _validate_ring_mesh_ranks_cached.cache_clear()
+        _ring_ulysses_attention_op.cache_clear()
+
+
+@pytest.fixture
+def _restore_diffusion_ring_degree_state():
+    from vllm_omni.diffusion.worker.diffusion_worker import DiffusionWorker
+
+    orig_ring_degree = OmniTpuPlatform._diffusion_ring_degree
+    orig_init_device = DiffusionWorker.init_device
+    try:
+        yield DiffusionWorker, orig_init_device
+    finally:
+        OmniTpuPlatform._diffusion_ring_degree = orig_ring_degree
+        DiffusionWorker.init_device = orig_init_device
+
+
+def _call_set_device_multi_rank(monkeypatch, world_size: int = 4) -> None:
+    monkeypatch.setenv("WORLD_SIZE", str(world_size))
+    monkeypatch.setenv("MASTER_PORT", "29500")
+    monkeypatch.delenv("TPU_VISIBLE_CHIPS", raising=False)
+    monkeypatch.setattr(OmniTpuPlatform, "_worker_world_size", 1)
+    monkeypatch.setattr(
+        OmniTpuPlatform,
+        "_prepare_singlehost_tpu_env",
+        staticmethod(lambda ws: None),
+    )
+    monkeypatch.setattr(torch, "accelerator", MagicMock(), raising=False)
+    with patch("torch.empty"), patch("torch.device"):
+        OmniTpuPlatform.set_device(None)
+
+
+def test_set_device_offload_dense_all_to_all_ring_degree_one(
+    monkeypatch, _restore_diffusion_ring_degree_state
+):
+    flag = "--xla_tpu_enable_sparse_core_collective_offload_dense_all_to_all"
+    OmniTpuPlatform._diffusion_ring_degree = 1
+
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", "--xla_foo=1")
+    _call_set_device_multi_rank(monkeypatch)
+    assert os.environ["LIBTPU_INIT_ARGS"] == f"--xla_foo=1 {flag}=true"
+
+    monkeypatch.delenv("LIBTPU_INIT_ARGS", raising=False)
+    _call_set_device_multi_rank(monkeypatch)
+    assert os.environ["LIBTPU_INIT_ARGS"] == f"{flag}=true"
+
+
+def test_set_device_skips_offload_dense_all_to_all_for_ring_degree_two(
+    monkeypatch, _restore_diffusion_ring_degree_state
+):
+    flag = "--xla_tpu_enable_sparse_core_collective_offload_dense_all_to_all"
+    OmniTpuPlatform._diffusion_ring_degree = 2
+
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", "--xla_foo=1")
+    with patch("vllm_omni_torchtpu.platform.logger.info") as mock_info:
+        _call_set_device_multi_rank(monkeypatch)
+    assert os.environ["LIBTPU_INIT_ARGS"] == "--xla_foo=1"
+    assert flag not in os.environ["LIBTPU_INIT_ARGS"]
+    assert any(
+        "ring_degree=%d" in str(call.args[0]) and call.args[1] == 2
+        for call in mock_info.call_args_list
+        if len(call.args) >= 2
+    )
+
+    monkeypatch.delenv("LIBTPU_INIT_ARGS", raising=False)
+    _call_set_device_multi_rank(monkeypatch)
+    assert "LIBTPU_INIT_ARGS" not in os.environ
+
+
+@pytest.mark.parametrize("explicit_val", ["true", "false"])
+def test_set_device_preserves_explicit_offload_flag_for_ring_degree_two(
+    monkeypatch, _restore_diffusion_ring_degree_state, explicit_val
+):
+    flag = "--xla_tpu_enable_sparse_core_collective_offload_dense_all_to_all"
+    OmniTpuPlatform._diffusion_ring_degree = 2
+
+    expected = f"--xla_foo=1 {flag}={explicit_val}"
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", expected)
+    _call_set_device_multi_rank(monkeypatch)
+    assert os.environ["LIBTPU_INIT_ARGS"] == expected
+
+
+def test_get_diffusion_worker_cls_wraps_init_device_idempotently(
+    monkeypatch, _restore_diffusion_ring_degree_state
+):
+    from vllm_omni.platforms.interface import OmniPlatform
+
+    flag = "--xla_tpu_enable_sparse_core_collective_offload_dense_all_to_all"
+    diffusion_worker_cls, _ = _restore_diffusion_ring_degree_state
+    observed_in_orig: list[int] = []
+
+    def _fake_orig_init_device(self):
+        observed_in_orig.append(OmniTpuPlatform._diffusion_ring_degree)
+        _call_set_device_multi_rank(monkeypatch)
+
+    diffusion_worker_cls.init_device = _fake_orig_init_device
+
+    parent_ret = OmniPlatform.get_diffusion_worker_cls()
+    ret1 = OmniTpuPlatform.get_diffusion_worker_cls()
+    wrapped_first = diffusion_worker_cls.init_device
+    ret2 = OmniTpuPlatform.get_diffusion_worker_cls()
+    wrapped_second = diffusion_worker_cls.init_device
+
+    assert ret1 == parent_ret
+    assert ret2 == parent_ret
+    assert wrapped_first is not _fake_orig_init_device
+    assert wrapped_second is wrapped_first
+
+    # Records ring_degree=2 before calling original init_device once.
+    monkeypatch.setenv("LIBTPU_INIT_ARGS", "--xla_foo=1")
+    fake_worker_ring2 = SimpleNamespace(
+        od_config=SimpleNamespace(parallel_config=SimpleNamespace(ring_degree=2))
+    )
+    diffusion_worker_cls.init_device(fake_worker_ring2)
+    assert OmniTpuPlatform._diffusion_ring_degree == 2
+    assert observed_in_orig == [2]
+    assert os.environ["LIBTPU_INIT_ARGS"] == "--xla_foo=1"
+
+    # Defensive fallbacks: None, 0, "0", missing configs -> 1.
+    for fake_worker in (
+        SimpleNamespace(
+            od_config=SimpleNamespace(parallel_config=SimpleNamespace(ring_degree=None))
+        ),
+        SimpleNamespace(
+            od_config=SimpleNamespace(parallel_config=SimpleNamespace(ring_degree=0))
+        ),
+        SimpleNamespace(
+            od_config=SimpleNamespace(parallel_config=SimpleNamespace(ring_degree="0"))
+        ),
+        SimpleNamespace(od_config=SimpleNamespace(parallel_config=None)),
+        SimpleNamespace(od_config=None),
+        SimpleNamespace(),
+    ):
+        OmniTpuPlatform._diffusion_ring_degree = 4
+        monkeypatch.setenv("LIBTPU_INIT_ARGS", "--xla_foo=1")
+        diffusion_worker_cls.init_device(fake_worker)
+        assert OmniTpuPlatform._diffusion_ring_degree == 1
+        assert os.environ["LIBTPU_INIT_ARGS"] == f"--xla_foo=1 {flag}=true"
+
+    assert len(observed_in_orig) == 7
+
+
+def test_can_fuse_tpu_ring_ulysses_requires_strict_ulysses_mode(monkeypatch):
+    from vllm_omni.diffusion.forward_context import set_forward_context
+
+    from vllm_omni_torchtpu.attention import can_fuse_tpu_ring_ulysses
+    from vllm_omni_torchtpu.patches.ring_attention import _patch_ring_attention
+
+    monkeypatch.setattr(
+        Attention, "_forward_impl", lambda self, q, k, v, attn_metadata=None: "fallback"
+    )
+    _patch_ring_attention()
+
+    sp_group = SimpleNamespace(ring_world_size=2, ulysses_world_size=2)
+    runner = RingParallelAttention(sp_group, attn_backend_pref="TPU_FLASH_ATTN")
+    strategy = SimpleNamespace(name="ulysses", _scatter_idx=2, _gather_idx=1)
+    layer = _make_ring_attention_layer(ring_runner=runner, strategy=strategy)
+    monkeypatch.setattr(
+        layer, "_get_active_parallel_strategy", lambda: layer.parallel_strategy
+    )
+    monkeypatch.setattr(layer, "is_paged_kv_active", lambda: False)
+
+    q = torch.randn(1, 16, 4, 16, dtype=torch.bfloat16)
+    assert can_fuse_tpu_ring_ulysses(layer, strategy, q, q, q, None) is True
+
+    strict_cfg = SimpleNamespace(parallel_config=SimpleNamespace(ulysses_mode="strict"))
+    with set_forward_context(vllm_config=None, omni_diffusion_config=strict_cfg):
+        assert can_fuse_tpu_ring_ulysses(layer, strategy, q, q, q, None) is True
+
+    uaa_cfg = SimpleNamespace(
+        parallel_config=SimpleNamespace(ulysses_mode="advanced_uaa")
+    )
+    with set_forward_context(vllm_config=None, omni_diffusion_config=uaa_cfg):
+        assert can_fuse_tpu_ring_ulysses(layer, strategy, q, q, q, None) is False
+        assert layer._forward_impl(q, q, q) == "fallback"
+
+
+def test_non_ring_attention_layer_skips_ring_dispatch_work(monkeypatch):
+    """Layers without a ring runner reach upstream before any ring helper runs."""
+    import vllm_omni_torchtpu.attention as omni_attention
+    from vllm_omni_torchtpu.patches.ring_attention import _patch_ring_attention
+
+    def _fail(*args, **kwargs):
+        raise AssertionError("non-ring layer ran ring dispatch work")
+
+    monkeypatch.setattr(omni_attention, "can_fuse_tpu_ring_ulysses", _fail)
+    monkeypatch.setattr(omni_attention, "tpu_ring_flash_attention", _fail)
+    monkeypatch.setattr(
+        Attention, "_forward_impl", lambda self, q, k, v, attn_metadata=None: "fallback"
+    )
+    _patch_ring_attention()
+
+    sp_group = SimpleNamespace(ring_world_size=2, ulysses_world_size=2)
+    runner = RingParallelAttention(sp_group, attn_backend_pref="TPU_FLASH_ATTN")
+    no_runner = _make_ring_attention_layer(ring_runner=None)
+    flag_without_runner = _make_ring_attention_layer(ring_runner=None)
+    flag_without_runner.use_ring = True
+    runner_without_flag = _make_ring_attention_layer(ring_runner=runner)
+    runner_without_flag.use_ring = False
+
+    q = torch.randn(1, 16, 4, 16, dtype=torch.bfloat16)
+    for layer in (no_runner, flag_without_runner, runner_without_flag):
+        monkeypatch.setattr(layer, "_get_active_parallel_strategy", _fail)
+        monkeypatch.setattr(layer, "_with_kv_cache_dtype", _fail)
+        assert layer._forward_impl(q, q, q) == "fallback"
