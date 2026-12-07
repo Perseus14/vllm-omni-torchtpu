@@ -9,8 +9,10 @@ extracted this repository from
 and preserved the commit history with `Upstream-commit` trailers.
 
 This package provides `OmniTpuPlatform`, TPU diffusion attention backends, RoPE
-helpers, multimodal autoregressive workers, and runtime model patches. Core TPU
-kernels and `TpuPlatform` remain in `vllm-torchtpu-core`. See the
+helpers, multimodal autoregressive workers, and runtime model patches. The
+diffusion-attention Pallas kernels now live in this package
+(`vllm_omni_torchtpu.kernels.diffusion_attention`), while `TpuPlatform` and the
+other core TPU kernels stay in `vllm-torchtpu-core`. See the
 [plugin overview](docs/omni_plugin.md), [installation guide](docs/installation.md),
 [testing guide](docs/testing.md), [v7x serving recipes](docs/v7x_recipes.md),
 and [roadmap](docs/ROADMAP.md) for details.
