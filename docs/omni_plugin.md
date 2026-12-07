@@ -14,8 +14,8 @@ Opt-in runtime patches are controlled by `VLLM_OMNI_*` environment variables
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
-| `VLLM_OMNI_WAN_VAE_FAST_MERGE` | `0` | Replaces per-row/column Python loops in `DistributedAutoencoderKLWan.blend_v`/`blend_h` and `tile_merge` with vectorized blending and a single-graph JAX tile merge (`vllm_omni_torchtpu::vae_tile_merge_list`) on TPU; off TPU `tile_merge` stays the stock implementation. The vectorized `blend_v`/`blend_h` also serve `encode_tile_merge` and the non-distributed `tiled_encode`/`tiled_decode` of that class. |
-| `VLLM_OMNI_WAN_VAE_TILE_2X4` | `0` | Uses a `2x4` tile grid (8 tiles; 1 tile per rank at `pp_size == 8`) for 1280x720 Wan VAE decoding when `pp_size >= 8`. This moves the tile seams, so the output is not bit-identical to the stock grid. |
+| `VLLM_OMNI_WAN_VAE_FAST_MERGE` | `0` | Replaces per-row/column Python loops in `DistributedAutoencoderKLWan.blend_v`/`blend_h` and `tile_merge` with vectorized blending and a single-graph JAX tile merge (`vllm_omni_torchtpu::vae_tile_merge_list`) on TPU; off TPU `tile_merge` stays the stock implementation. The vectorized `blend_v`/`blend_h` also serve `encode_tile_merge` and the non-distributed `tiled_encode`/`tiled_decode` of that class. Bit-exactness in `bfloat16` assumes power-of-two blend extents (e.g. the defaults 64, 32, 8). |
+| `VLLM_OMNI_WAN_VAE_TILE_2X4` | `0` | Uses a `2x4` tile grid (8 tiles; 1 tile per rank at `pp_size == 8`) for 1280x720 Wan VAE decoding when `pp_size == 8`. This moves the tile seams, so the output is not bit-identical to the stock grid. Non-720p inputs, `pp_size != 8` and patchified VAEs (`patch_size` set) keep the stock grid. |
 
 ## Roadmap
 
