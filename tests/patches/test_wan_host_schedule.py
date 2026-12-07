@@ -22,6 +22,7 @@ import sys
 from contextlib import nullcontext
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
 import torch
@@ -189,6 +190,39 @@ def test_apply_gated_and_idempotent(
     assert pipeline_wan2_2.FlowUniPCMultistepScheduler is patched_sched
 
 
+@pytest.mark.parametrize(
+    "drift_kind", ["set_timesteps_sig", "step_sig", "missing_attr"]
+)
+def test_drift_guard_skips_cleanly(
+    clean_host_schedule: None,
+    monkeypatch: pytest.MonkeyPatch,
+    drift_kind: str,
+) -> None:
+    del clean_host_schedule
+    mock_warn = MagicMock()
+    monkeypatch.setattr(wan_host_schedule.logger, "warning", mock_warn)
+    monkeypatch.setenv(wan_host_schedule.ENV, "1")
+
+    if drift_kind == "set_timesteps_sig":
+        monkeypatch.setattr(
+            _UPSTREAM_FLOW_UNIPC,
+            "set_timesteps",
+            lambda self, num_inference_steps: None,
+        )
+    elif drift_kind == "step_sig":
+        monkeypatch.setattr(
+            _UPSTREAM_FLOW_UNIPC,
+            "step",
+            lambda self, model_output, timestep, sample: None,
+        )
+    else:
+        monkeypatch.delattr(_UPSTREAM_FLOW_UNIPC, "_init_step_index")
+
+    assert wan_host_schedule.apply_wan_host_schedule_patch() is False
+    assert mock_warn.call_count == 1
+    assert pipeline_wan2_2.FlowUniPCMultistepScheduler is _UPSTREAM_FLOW_UNIPC
+
+
 def _pipeline_mro_model_modules(pipeline_cls: type) -> list[Any]:
     return [
         sys.modules[base.__module__]
@@ -309,6 +343,7 @@ def test_host_unipc_registry_scope_and_cpu_schedule(
     assert outside.timesteps.device.type == "meta"
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("solver_order", [2, 3])
 @pytest.mark.parametrize(
     "solver_type,predict_x0",
@@ -321,6 +356,7 @@ def test_host_unipc_registry_scope_and_cpu_schedule(
 def test_40_step_unipc_parity_and_zero_loop_syncs(
     clean_host_schedule: None,
     monkeypatch: pytest.MonkeyPatch,
+    dtype: torch.dtype,
     solver_order: int,
     solver_type: str,
     predict_x0: bool,
@@ -329,8 +365,20 @@ def test_40_step_unipc_parity_and_zero_loop_syncs(
     monkeypatch.setenv(wan_host_schedule.ENV, "1")
     assert wan_host_schedule.apply_wan_host_schedule_patch() is True
 
+    build_calls = 0
+    orig_build = wan_host_schedule._build_precomputed_unipc_schedule
+
+    def _spy_build(*args: Any, **kwargs: Any) -> Any:
+        nonlocal build_calls
+        build_calls += 1
+        return orig_build(*args, **kwargs)
+
+    monkeypatch.setattr(
+        wan_host_schedule, "_build_precomputed_unipc_schedule", _spy_build
+    )
+
     torch.manual_seed(42)
-    latents_init = torch.randn(1, 4, 2, 4, 4, dtype=torch.float32)
+    latents_init = torch.randn(1, 4, 2, 4, 4, dtype=dtype)
     eps_steps = [torch.randn_like(latents_init) for _ in range(40)]
 
     sched_ref = _UPSTREAM_FLOW_UNIPC(
@@ -364,21 +412,63 @@ def test_40_step_unipc_parity_and_zero_loop_syncs(
     for eps, t in zip(eps_steps, sched_new.timesteps):
         sample_new = sched_new.step(eps, t, sample_new, return_dict=False)[0]
 
+    assert build_calls == 1
     assert torch.isfinite(sample_new).all()
     assert torch.equal(sample_new, sample_ref)
 
-    # Run 2 hits cache with zero scalar syncs and zero H2D copies.
+    def _forbid_upstream_step(*args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        raise AssertionError("unexpected fallback to upstream step()")
+
+    # Run 2 hits cache with no fallback to upstream step() and zero scalar syncs.
     sched_new.set_timesteps(40, device="cpu", shift=5.0)
     if not predict_x0 or solver_type == "bh1":
         sched_new.sigmas[-1] = 1e-4
     sched_new.set_begin_index(0)
     sample_warm = latents_init.clone()
-    with _LoopSyncAndH2DCounter() as counter:
-        for eps, t in zip(eps_steps, sched_new.timesteps):
-            sample_warm = sched_new.step(eps, t, sample_warm, return_dict=False)[0]
+    with monkeypatch.context() as mp:
+        mp.setattr(_UPSTREAM_FLOW_UNIPC, "step", _forbid_upstream_step)
+        with _LoopSyncAndH2DCounter() as counter:
+            for eps, t in zip(eps_steps, sched_new.timesteps):
+                sample_warm = sched_new.step(eps, t, sample_warm, return_dict=False)[0]
+    assert build_calls == 1
     assert torch.equal(sample_warm, sample_ref)
     assert counter.scalar_syncs == 0
     assert counter.h2d_copies == 0
+
+    # Repeat warm loop with sample/model_output on ``meta`` (off-host) so any
+    # CPU->device copy during cached step() increments ``h2d_copies``.
+    meta = torch.device("meta")
+    meta_init = torch.empty_like(latents_init, device=meta)
+    meta_eps = [torch.empty_like(meta_init) for _ in range(40)]
+
+    sched_new.set_timesteps(40, device="meta", shift=5.0)
+    if not predict_x0 or solver_type == "bh1":
+        sched_new.sigmas[-1] = 1e-4
+    sched_new.set_begin_index(0)
+    sample_meta_cold = meta_init
+    for eps, t in zip(meta_eps, sched_new.timesteps):
+        sample_meta_cold = sched_new.step(eps, t, sample_meta_cold, return_dict=False)[
+            0
+        ]
+    assert build_calls == 2
+
+    sched_new.set_timesteps(40, device="meta", shift=5.0)
+    if not predict_x0 or solver_type == "bh1":
+        sched_new.sigmas[-1] = 1e-4
+    sched_new.set_begin_index(0)
+    sample_meta_warm = meta_init
+    with monkeypatch.context() as mp:
+        mp.setattr(_UPSTREAM_FLOW_UNIPC, "step", _forbid_upstream_step)
+        with _LoopSyncAndH2DCounter() as meta_counter:
+            for eps, t in zip(meta_eps, sched_new.timesteps):
+                sample_meta_warm = sched_new.step(
+                    eps, t, sample_meta_warm, return_dict=False
+                )[0]
+    assert build_calls == 2
+    assert sample_meta_warm.device == meta
+    assert meta_counter.scalar_syncs == 0
+    assert meta_counter.h2d_copies == 0
 
 
 def test_direct_unipc_update_methods_zero_scalar_syncs(
@@ -419,8 +509,8 @@ def test_direct_unipc_update_methods_zero_scalar_syncs(
             mt, last_sample=x, this_sample=new_p, order=2
         )
     assert counter.scalar_syncs == 0
-    assert torch.allclose(new_p, ref_p, atol=1e-6, rtol=1e-6)
-    assert torch.allclose(new_c, ref_c, atol=1e-6, rtol=1e-6)
+    assert torch.equal(new_p, ref_p)
+    assert torch.equal(new_c, ref_c)
 
 
 def test_begin_index_and_mid_schedule_fallback(
