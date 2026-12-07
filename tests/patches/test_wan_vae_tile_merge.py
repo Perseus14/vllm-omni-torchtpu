@@ -475,7 +475,7 @@ def test_tile_merge_routing(wan_cls: Any, monkeypatch: pytest.MonkeyPatch) -> No
     cpu_tiles = {k: torch.zeros((1, 3, 1, 16, 16)) for k in tpu_tiles}
     tiles_4d = {k: _FakeTpuTile("t4d", ndim=4) for k in tpu_tiles}
     grid_1d = dve.GridSpec(split_dims=(4,), grid_shape=(6,), tile_spec=tile_spec)
-    tiles_1d = {(0, 0): _FakeTpuTile("t1d")}
+    tiles_1d = {(0,): _FakeTpuTile("t1d")}
     for tiles, grid_spec in (
         (cpu_tiles, grid),
         (tiles_4d, grid),
@@ -558,7 +558,7 @@ def test_tile_2x4_split_geometry(wan_cls: Any, monkeypatch: pytest.MonkeyPatch) 
 
 
 @pytest.mark.parametrize(
-    "world_size,patch_size", [(4, None), (7, None), (8, 2), (16, 2)]
+    "world_size,patch_size", [(4, None), (7, None), (16, None), (8, 2), (16, 2)]
 )
 def test_tile_2x4_split_gating_keeps_stock_grid(
     wan_cls: Any,
