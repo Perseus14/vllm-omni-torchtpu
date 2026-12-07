@@ -13,9 +13,8 @@
 # limitations under the License.
 """TPU runtime patch for fast bit-exact diffusion output transport & finalize.
 
-When ``VLLM_OMNI_WAN_FAST_OUTPUT=1`` (default OFF). Both hooks are global: they
-apply to every diffusion pipeline served by the process, not only Wan (the flag
-is named after the workload it was measured on):
+When ``VLLM_OMNI_FAST_OUTPUT=1`` (default OFF). Both hooks are global: they
+apply to every diffusion pipeline served by the process:
 
 1. Worker-side: replaces ``vllm_omni.diffusion.ipc._pack_tensor_if_large`` so
    large tensors are copied directly from device into a POSIX shared-memory
@@ -50,7 +49,7 @@ from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
-ENV = "VLLM_OMNI_WAN_FAST_OUTPUT"
+ENV = "VLLM_OMNI_FAST_OUTPUT"
 _OUTPUT_PATH_PATCHED = "_tpu_wan_output_path_patched"
 _ENGINE_OUTPUT_PATCHED = "_tpu_wan_engine_output_patched"
 _FINALIZE_REQUIRED_PARAMS = frozenset({"media", "sampling_params"})
@@ -318,6 +317,10 @@ def _patch_postprocess_media(media_mod: ModuleType) -> None:
 
     setattr(_fast_finalize_diffusion_media, _ENGINE_OUTPUT_PATCHED, True)
     media_mod.finalize_diffusion_media = _fast_finalize_diffusion_media
+    logger.info(
+        "Applied TPU engine patch: fast finalize_diffusion_media for BCTHW "
+        "NORMALIZED_FLOAT np output."
+    )
 
 
 def _sync_diffusion_engine_binding(engine_mod: ModuleType) -> None:
@@ -329,7 +332,7 @@ def _sync_diffusion_engine_binding(engine_mod: ModuleType) -> None:
 
 
 def apply_wan_output_path_engine_patch() -> bool:
-    """Register post-import engine hooks when ``VLLM_OMNI_WAN_FAST_OUTPUT`` is set.
+    """Register post-import engine hooks when ``VLLM_OMNI_FAST_OUTPUT`` is set.
 
     Returns:
         True if the hooks were registered, False when disabled.

@@ -59,6 +59,7 @@ def stub_orig_pack(clean_ipc, monkeypatch):
 
 
 def test_apply_gated_and_idempotent(clean_ipc, monkeypatch):
+    assert wan_output_path.ENV == "VLLM_OMNI_FAST_OUTPUT"
     monkeypatch.delenv(wan_output_path.ENV, raising=False)
     assert wan_output_path.apply_wan_output_path_patch() is False
     assert clean_ipc._pack_tensor_if_large is _ORIG_PACK
@@ -334,10 +335,6 @@ def test_engine_output_path_drift_guard():
 def test_engine_output_path_gated_and_bit_identical(monkeypatch):
     import numpy as np
     from vllm_omni.diffusion import diffusion_engine
-    from vllm_omni.diffusion.media import (
-        FloatVideoConsumer,
-        VideoTransportConstraints,
-    )
     from vllm_omni.diffusion.postprocess import media as media_mod
 
     orig_finalize = media_mod.finalize_diffusion_media
@@ -400,7 +397,7 @@ def test_engine_output_path_gated_and_bit_identical(monkeypatch):
     )["payload"]["video"]
     assert grad_out.shape == (1, 3, 16, 16, 3)
 
-    # Non-np output_type or pending float consumers fall back to stock finalize.
+    # Non-np output_type falls back to stock finalize.
     vid = torch.randn(1, 3, 3, 16, 16, dtype=torch.bfloat16)
     pil_media = DiffusionMediaOutput(
         video=VideoMediaOutput(
@@ -417,6 +414,27 @@ def test_engine_output_path_gated_and_bit_identical(monkeypatch):
     pil_out = media_mod.finalize_diffusion_media(pil_media, sampling_params=pil_params)
     assert isinstance(pil_out["payload"]["video"], list)
 
+
+def test_engine_output_path_pending_consumer_falls_back_to_orig(monkeypatch):
+    from vllm_omni.diffusion import diffusion_engine
+    from vllm_omni.diffusion.media import (
+        FloatVideoConsumer,
+        VideoTransportConstraints,
+    )
+    from vllm_omni.diffusion.postprocess import media as media_mod
+
+    calls: list[tuple] = []
+
+    def _spy_finalize(media, *, sampling_params):
+        calls.append((media, sampling_params))
+        return {"payload": {"video": "from_spy"}, "metadata": {}}
+
+    monkeypatch.setattr(media_mod, "finalize_diffusion_media", _spy_finalize)
+    monkeypatch.setattr(diffusion_engine, "finalize_diffusion_media", _spy_finalize)
+    monkeypatch.setenv(wan_output_path.ENV, "1")
+    assert wan_output_path.apply_wan_output_path_engine_patch() is True
+
+    vid = torch.randn(1, 3, 3, 16, 16, dtype=torch.bfloat16)
     interp_media = DiffusionMediaOutput(
         video=VideoMediaOutput(
             tensor=vid,
@@ -433,6 +451,9 @@ def test_engine_output_path_gated_and_bit_identical(monkeypatch):
         ),
         prepared_for_transport=True,
     )
-    with pytest.raises(AttributeError):
-        # Falls back to orig_finalize (which calls RIFE with sampling_params).
-        media_mod.finalize_diffusion_media(interp_media, sampling_params=None)
+    params = OmniDiffusionSamplingParams(output_type="np")
+    out = media_mod.finalize_diffusion_media(interp_media, sampling_params=params)
+    assert out == {"payload": {"video": "from_spy"}, "metadata": {}}
+    assert len(calls) == 1
+    assert calls[0][0] is interp_media
+    assert calls[0][1] is params
