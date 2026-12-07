@@ -25,12 +25,10 @@ Opt-in environment flags (both default OFF):
   overrides are methods of the class, so they also serve
   ``encode_tile_merge`` and the inherited non-distributed ``tiled_encode`` /
   ``tiled_decode``.
-- ``VLLM_OMNI_WAN_VAE_TILE_2X4=1``: switches 1280x720 decoding on ``pp_size >= 8``
+- ``VLLM_OMNI_WAN_VAE_TILE_2X4=1``: switches 1280x720 decoding on ``pp_size == 8``
   to a 2x4 tile grid (8 tiles; 1 tile per rank at ``pp_size == 8``). This
   moves the tile seams, so the output is not bit-identical to the stock grid.
 """
-
-from __future__ import annotations
 
 import functools
 from collections.abc import Callable
@@ -70,11 +68,11 @@ def _tile_2x4_enabled() -> bool:
 @functools.lru_cache(maxsize=64)
 def _get_blend_weights_torch(
     extent: int,
-    dtype: torch.dtype,
+    dtype: "torch.dtype",
     device_type: str,
     device_index: int | None,
     axis: int,
-) -> tuple[torch.Tensor, torch.Tensor]:
+) -> tuple["torch.Tensor", "torch.Tensor"]:
     import torch
 
     device = (
@@ -84,6 +82,8 @@ def _get_blend_weights_torch(
     )
     # Build on CPU in float64 to match Python's ``y / extent`` rounding and avoid
     # allocating float64 tensors on TPU devices.
+    # Weights are rounded to ``dtype`` before multiplying; bf16 bit-exactness vs
+    # diffusers assumes power-of-two blend extents (e.g. default 64, 32, 8).
     ramp = torch.arange(extent, dtype=torch.float64) / extent
     w_b = ramp.to(dtype=dtype).to(device=device)
     w_a = (1.0 - ramp).to(dtype=dtype).to(device=device)
@@ -93,10 +93,10 @@ def _get_blend_weights_torch(
 
 def _blend_v_vectorized(
     self: Any,
-    a: torch.Tensor,
-    b: torch.Tensor,
+    a: "torch.Tensor",
+    b: "torch.Tensor",
     blend_extent: int,
-) -> torch.Tensor:
+) -> "torch.Tensor":
     """Vectorized vertical overlap blend matching ``AutoencoderKLWan.blend_v``."""
     bh = min(a.shape[-2], b.shape[-2], int(blend_extent))
     if bh > 0:
@@ -109,10 +109,10 @@ def _blend_v_vectorized(
 
 def _blend_h_vectorized(
     self: Any,
-    a: torch.Tensor,
-    b: torch.Tensor,
+    a: "torch.Tensor",
+    b: "torch.Tensor",
     blend_extent: int,
-) -> torch.Tensor:
+) -> "torch.Tensor":
     """Vectorized horizontal overlap blend matching ``AutoencoderKLWan.blend_h``."""
     bw = min(a.shape[-1], b.shape[-1], int(blend_extent))
     if bw > 0:
@@ -244,27 +244,35 @@ def _merge_tiles_from_list_jax(
 @run_once
 def _get_jax_merge_from_tiles_op() -> Any:
     import jax
+    import torch
     from torch_tpu._internal import pallas
 
-    # ``from __future__ import annotations`` leaves string annotations, which
-    # ``pallas.jax_op`` cannot turn into an op schema; set the real types here
-    # (``jax`` is imported lazily, so they cannot be written on the signature).
-    _merge_tiles_from_list_jax.__annotations__ = {
-        "tiles": list[jax.Array],
-        "grid_h": int,
-        "grid_w": int,
-        "stride_h": int,
-        "stride_w": int,
-        "blend_h": int,
-        "blend_w": int,
-        "sample_h": int,
-        "sample_w": int,
-        "patch_size": int,
-        "return": jax.Array,
-    }
-    op = pallas.jax_op(
-        "vllm_omni_torchtpu::vae_tile_merge_list", _merge_tiles_from_list_jax
-    )
+    def _vae_tile_merge_list(
+        tiles: list[jax.Array],
+        grid_h: int,
+        grid_w: int,
+        stride_h: int,
+        stride_w: int,
+        blend_h: int,
+        blend_w: int,
+        sample_h: int,
+        sample_w: int,
+        patch_size: int,
+    ) -> jax.Array:
+        return _merge_tiles_from_list_jax(
+            tiles,
+            grid_h,
+            grid_w,
+            stride_h,
+            stride_w,
+            blend_h,
+            blend_w,
+            sample_h,
+            sample_w,
+            patch_size,
+        )
+
+    op = pallas.jax_op("vllm_omni_torchtpu::vae_tile_merge_list", _vae_tile_merge_list)
 
     def _fake(
         tiles: list[torch.Tensor],
@@ -303,15 +311,13 @@ def _make_tile_merge_fast(orig_tile_merge: Callable[..., Any]) -> Callable[..., 
     @functools.wraps(orig_tile_merge)
     def _tile_merge_fast(
         self: Any,
-        coord_tensor_map: dict[tuple[int, ...], torch.Tensor],
+        coord_tensor_map: dict[tuple[int, ...], "torch.Tensor"],
         grid_spec: Any,
-    ) -> torch.Tensor:
+    ) -> "torch.Tensor":
+        if len(grid_spec.grid_shape) != 2:
+            return orig_tile_merge(self, coord_tensor_map, grid_spec)
         first_tile = coord_tensor_map[(0, 0)]
-        if (
-            first_tile.device.type != "tpu"
-            or first_tile.ndim != 5
-            or len(grid_spec.grid_shape) != 2
-        ):
+        if first_tile.device.type != "tpu" or first_tile.ndim != 5:
             return orig_tile_merge(self, coord_tensor_map, grid_spec)
 
         self.clear_cache()
@@ -344,7 +350,7 @@ def _make_tile_split_2x4(orig_tile_split: Callable[..., Any]) -> Callable[..., A
     """Wraps ``tile_split`` to use a 2x4 (8-tile) grid for 1280x720 decode."""
 
     @functools.wraps(orig_tile_split)
-    def _tile_split_2x4(self: Any, z: torch.Tensor) -> Any:
+    def _tile_split_2x4(self: Any, z: "torch.Tensor") -> Any:
         exec_obj = getattr(self, "distributed_executor", None)
         pp_size = min(
             int(getattr(exec_obj, "parallel_size", 1)),
@@ -354,7 +360,7 @@ def _make_tile_split_2x4(orig_tile_split: Callable[..., Any]) -> Callable[..., A
         spatial_ratio = int(getattr(self, "spatial_compression_ratio", 8))
 
         if (
-            pp_size < 8
+            pp_size != 8
             or raw_patch is not None
             or spatial_ratio != 8
             or z.ndim != 5
