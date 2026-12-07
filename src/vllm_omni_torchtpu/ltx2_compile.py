@@ -73,7 +73,7 @@ def _functional_all_to_all_4d(
 def _patch_ltx2_traceable_collectives() -> None:
     """Make Ulysses and LTX-2 video-to-audio SP collectives Dynamo-traceable.
 
-    Upstream provenance (vllm-omni 0.32.0rc1):
+    Upstream provenance (vllm-omni 0.32.0rc1, unchanged in 0.34.0):
     ``vllm_omni/diffusion/distributed/comm.py`` (``SeqAllToAll4D``),
     ``vllm_omni/diffusion/attention/parallel/ulysses.py``, and
     ``vllm_omni/diffusion/models/ltx2/ltx2_sequence_parallel.py``
@@ -128,7 +128,7 @@ def _patch_ltx2_traceable_collectives() -> None:
     orig_pre = v2a_cls.pre_attention
     orig_post = v2a_cls.post_attention
 
-    # Adapted from vllm-omni 0.32.0rc1
+    # Adapted from vllm-omni 0.32.0rc1 (unchanged in 0.34.0)
     # ``vllm_omni/diffusion/models/ltx2/ltx2_sequence_parallel.py``
     # (``LTX2VideoToAudioParallelAttention.pre_attention`` L58-L101 and
     # ``post_attention`` L103-L125).
@@ -225,7 +225,7 @@ def _patch_ltx2_traceable_collectives() -> None:
 def _patch_ltx2_symmetric_perturbation_masks() -> None:
     """Keep perturbation masks structurally identical across all CFG-parallel ranks.
 
-    Upstream provenance (vllm-omni 0.32.0rc1):
+    Upstream provenance (vllm-omni 0.32.0rc1, unchanged in 0.34.0):
     ``vllm_omni/diffusion/models/ltx2/ltx2_guidance.py``
     (``LTXGuidanceExecutor.predict_parallel_guidance`` and
     ``build_perturbation_kwargs``).

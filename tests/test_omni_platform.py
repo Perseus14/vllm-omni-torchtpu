@@ -15,6 +15,7 @@ import math
 import os
 import subprocess
 import sys
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -25,6 +26,7 @@ from vllm_omni.diffusion import ipc
 from vllm_omni.diffusion.attention.backends.sdpa import SDPAImpl
 from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.attention.parallel.ring import RingParallelAttention
+from vllm_omni.diffusion.data import DiffusionOutput
 from vllm_omni.diffusion.diffusion_engine import DiffusionEngine
 from vllm_omni.diffusion.layers.norm import RMSNorm
 from vllm_omni.diffusion.layers.rope import RotaryEmbeddingWan
@@ -42,7 +44,11 @@ from vllm_omni.diffusion.worker import input_batch
 from vllm_omni.diffusion.worker.diffusion_worker import WorkerProc
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
-from vllm_omni_torchtpu import patches, register_omni_tpu_platform
+from vllm_omni_torchtpu import (
+    patches,
+    register_omni_general_plugins,
+    register_omni_tpu_platform,
+)
 from vllm_omni_torchtpu import rope as omni_rope
 from vllm_omni_torchtpu.attention import (
     TpuFlashAttentionBackend,
@@ -55,6 +61,9 @@ from vllm_omni_torchtpu.patches import (
     _D2H_STREAM_PATCHED,
     _SDPA_FALLBACK_PATCHED,
     _VOCODER_CPU_INIT_PATCHED,
+    _WAIT_DEVICE_READY_PATCHED,
+    _WARMUP_SYNC_PATCHED,
+    _patch_diffusion_output_wait_device_ready,
     _patch_diffusion_startup_warmup_sync,
     _patch_diffusion_worker_d2h_stream,
     _patch_ltx2_vocoder_cpu_init,
@@ -95,6 +104,7 @@ from vllm_omni_torchtpu.rope import (
 # good. Tests that reinstall a patch start from the functions captured here,
 # at collection, before any test has run.
 _UPSTREAM_SDPA_FORWARD = SDPAImpl.forward
+_UPSTREAM_SDPA_FORWARD_OOT = SDPAImpl.forward_oot
 _UPSTREAM_ROPE_FORWARD = ltx2_transformer.LTX2AudioVideoRotaryPosEmbed.forward
 _UPSTREAM_APPLY_SPLIT_ROTARY_EMB = ltx2_transformer.apply_split_rotary_emb
 _UPSTREAM_RESTORE_BWE_FILTER = ltx2_runtime._restore_ltx_bwe_resampler_filter
@@ -102,6 +112,7 @@ _UPSTREAM_QWEN_IMAGE_FORWARD = (
     qwen_image_transformer.QwenImageTransformer2DModel.forward
 )
 _UPSTREAM_INPUT_BATCH_REFRESH = input_batch.InputBatch._refresh_static_fields
+_UPSTREAM_WAIT_DEVICE_READY = DiffusionOutput._wait_device_ready
 
 
 def test_register_omni_tpu_platform(monkeypatch):
@@ -110,6 +121,48 @@ def test_register_omni_tpu_platform(monkeypatch):
 
     monkeypatch.setattr("vllm_omni_torchtpu.get_num_chips", lambda: 8)
     assert register_omni_tpu_platform() == "vllm_omni_torchtpu.platform.OmniTpuPlatform"
+
+
+def test_general_plugin_is_noop_without_tpu(monkeypatch):
+    def _unpatched(self):
+        return None
+
+    monkeypatch.setattr(DiffusionEngine, "run_startup_warmup", _unpatched)
+    monkeypatch.setattr("vllm_omni_torchtpu.get_num_chips", lambda: 0)
+    register_omni_general_plugins()
+    assert DiffusionEngine.run_startup_warmup is _unpatched
+
+
+@pytest.mark.parametrize(
+    "vllm_plugins",
+    [
+        None,
+        "torchtpu,torchtpu_omni",
+        "torchtpu,torchtpu_omni,torchtpu_layers,vllm_omni_register_models",
+    ],
+    ids=["unset", "minimal_allowlist", "full_allowlist"],
+)
+def test_general_plugin_patches_warmup_sync_cold_import(vllm_plugins):
+    # A fresh process on a (simulated) TPU host in which vLLM-Omni loads its
+    # general plugins, as StageDiffusionProc.run_diffusion_proc does before
+    # building the engine, patches DiffusionEngine.run_startup_warmup.
+    probe_path = Path(__file__).with_name("_cold_import_general_plugin_probe.py")
+    env = os.environ.copy()
+    if vllm_plugins is None:
+        env.pop("VLLM_PLUGINS", None)
+    else:
+        env["VLLM_PLUGINS"] = vllm_plugins
+    result = subprocess.run(
+        [sys.executable, str(probe_path)],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=300,
+        check=True,
+    )
+    # load_omni_plugins_by_group logs failures without raising, so rc=0 misses them.
+    for error in ("ImportError", "RecursionError", "Failed to load plugin"):
+        assert error not in result.stderr, result.stderr
 
 
 def test_vllm_platform_accepts_omni_knobs():
@@ -540,6 +593,7 @@ def _make_dummy_qwen_image_transformer(
         mask_sp_padding=mask_sp_padding,
     )
     model.zero_cond_t = zero_cond_t
+    model.reference_precision = False
     model.image_rope_prepare = lambda h, img_shapes, txt_seq_lens: (
         h + 1.0,
         torch.ones(h.shape[1], 4, device=h.device, dtype=h.dtype),
@@ -1309,20 +1363,27 @@ def test_omni_tpu_patches_configuration():
 
 
 def test_startup_warmup_device_sync(monkeypatch):
-    # The startup warmup must be followed by a device sync so that its pending
-    # deferred TPU ops are not fused into the first request.
+    # The startup warmup must be followed by a device sync on every worker so
+    # that its pending deferred TPU ops are not fused into the first request.
     calls = []
 
-    monkeypatch.setattr(
-        torch.accelerator, "synchronize", lambda device=None: calls.append("sync")
-    )
+    class _FakeEngine:
+        def collective_rpc(self, method, *args, **kwargs):
+            calls.append(method)
+
     monkeypatch.setattr(
         DiffusionEngine, "run_startup_warmup", lambda self: calls.append("warmup")
     )
+    monkeypatch.setattr("vllm_omni_torchtpu.get_num_chips", lambda: 8)
+    register_omni_general_plugins()
+    patched = DiffusionEngine.run_startup_warmup
+    assert getattr(patched, _WARMUP_SYNC_PATCHED, False)
+    register_omni_general_plugins()
     _patch_diffusion_startup_warmup_sync()
+    assert DiffusionEngine.run_startup_warmup is patched
 
-    DiffusionEngine.run_startup_warmup(object())
-    assert calls == ["warmup", "sync"]
+    DiffusionEngine.run_startup_warmup(_FakeEngine())
+    assert calls == ["warmup", "synchronize_device"]
 
 
 def _rms_norm(x, w, eps):
@@ -1404,18 +1465,19 @@ def test_wan_self_attention_patch_falls_back_on_f32():
 
 
 def test_sdpa_fallback_routes_to_tpu_sdpa(monkeypatch):
-    # Upstream AttentionImpl.forward raises on out-of-tree platforms; after
-    # the patch, sdpa_fallback (a plain SDPAImpl) runs PyTorch SDPA.
-    monkeypatch.setattr(SDPAImpl, "forward", _UPSTREAM_SDPA_FORWARD)
+    # vLLM-Omni's AttentionImpl.forward sends out-of-tree platforms to
+    # SDPAImpl.forward_oot; the patch swaps in TpuSDPAImpl's MATH-pinned body
+    # there and leaves the upstream dispatcher alone.
+    monkeypatch.setattr(SDPAImpl, "forward_oot", _UPSTREAM_SDPA_FORWARD_OOT)
     fallback = SDPAImpl(num_heads=2, head_size=8, softmax_scale=0.3)
     torch.manual_seed(0)
     q, k, v = (torch.randn(2, 5, 2, 8) for _ in range(3))
-    with pytest.raises(NotImplementedError):
-        fallback.forward(q, k, v)
+    assert SDPAImpl.forward_oot is not TpuSDPAImpl.forward
 
     _patch_sdpa_fallback_dispatch()
-    assert getattr(SDPAImpl.forward, _SDPA_FALLBACK_PATCHED, False)
-    assert SDPAImpl.forward is TpuSDPAImpl.forward
+    assert getattr(SDPAImpl.forward_oot, _SDPA_FALLBACK_PATCHED, False)
+    assert SDPAImpl.forward_oot is TpuSDPAImpl.forward
+    assert SDPAImpl.forward is _UPSTREAM_SDPA_FORWARD
 
     keep = torch.tensor([[1, 1, 1, 1, 1], [1, 1, 1, 0, 0]])
     for mask in (None, keep.bool(), keep.float()):
@@ -1425,7 +1487,7 @@ def test_sdpa_fallback_routes_to_tpu_sdpa(monkeypatch):
             scores = scores.masked_fill(~keep.bool()[:, None, None, :], -torch.inf)
         want = torch.einsum("bhqk,bkhd->bqhd", scores.softmax(-1), v.double())
         torch.testing.assert_close(
-            fallback.forward(q, k, v, meta), want.float(), rtol=1e-5, atol=1e-5
+            fallback.forward_oot(q, k, v, meta), want.float(), rtol=1e-5, atol=1e-5
         )
 
     # Installing again returns at the flag check, before the info log.
@@ -1433,7 +1495,7 @@ def test_sdpa_fallback_routes_to_tpu_sdpa(monkeypatch):
     monkeypatch.setattr("vllm_omni_torchtpu.patches.logger.info", infos.append)
     _patch_sdpa_fallback_dispatch()
     assert infos == []
-    assert SDPAImpl.forward is TpuSDPAImpl.forward
+    assert SDPAImpl.forward_oot is TpuSDPAImpl.forward
 
 
 @pytest.fixture
@@ -2836,3 +2898,76 @@ def test_non_ring_attention_layer_skips_ring_dispatch_work(monkeypatch):
         monkeypatch.setattr(layer, "_get_active_parallel_strategy", _fail)
         monkeypatch.setattr(layer, "_with_kv_cache_dtype", _fail)
         assert layer._forward_impl(q, q, q) == "fallback"
+
+
+class _StreamRecordingTensor:
+    """Stand-in device tensor; record_stream raises on TPU like torch_tpu."""
+
+    def __init__(self, device_type: str) -> None:
+        self.device = SimpleNamespace(type=device_type)
+        self.recorded_streams: list = []
+
+    def record_stream(self, stream) -> None:
+        if self.device.type == "tpu":
+            raise RuntimeError(
+                "operator 'aten::record_stream' is not implemented for TPU."
+            )
+        self.recorded_streams.append(stream)
+
+
+def test_diffusion_output_wait_device_ready_skips_tpu_record_stream(monkeypatch):
+    # vLLM-Omni 0.34.0's UNI executor path calls record_stream on every device
+    # tensor of the output (DiffusionOutput._wait_device_ready); torch_tpu
+    # raises there. The patch drops TPU tensors and keeps other devices.
+    monkeypatch.setattr(
+        DiffusionOutput, "_wait_device_ready", _UPSTREAM_WAIT_DEVICE_READY
+    )
+    monkeypatch.setattr(
+        torch.accelerator, "current_stream", lambda device=None: "consumer-stream"
+    )
+    tpu = _StreamRecordingTensor("tpu")
+    other = _StreamRecordingTensor("cuda")
+    output = DiffusionOutput(output=None)
+
+    output._ready_tensors = (tpu, other)
+    with pytest.raises(RuntimeError, match="record_stream"):
+        output._wait_device_ready()
+
+    _patch_diffusion_output_wait_device_ready()
+    patched = DiffusionOutput._wait_device_ready
+    assert getattr(patched, _WAIT_DEVICE_READY_PATCHED, False)
+    _patch_diffusion_output_wait_device_ready()
+    assert DiffusionOutput._wait_device_ready is patched
+
+    event = MagicMock()
+    output._ready_event = event
+    output._ready_tensors = (tpu, other)
+    output._wait_device_ready()
+    event.wait.assert_called_once_with()
+    assert other.recorded_streams == ["consumer-stream"]
+    assert output._ready_tensors == ()
+    assert output._ready_event is None
+
+
+def test_general_plugin_patches_wait_device_ready(monkeypatch):
+    def _unpatched_warmup(self):
+        return None
+
+    # Keep the warmup-sync patch that the general plugin also installs scoped
+    # to this test.
+    monkeypatch.setattr(DiffusionEngine, "run_startup_warmup", _unpatched_warmup)
+    monkeypatch.setattr(
+        DiffusionOutput, "_wait_device_ready", _UPSTREAM_WAIT_DEVICE_READY
+    )
+    patches.apply_omni_general_plugin_patches()
+    assert getattr(
+        DiffusionOutput._wait_device_ready, _WAIT_DEVICE_READY_PATCHED, False
+    )
+
+
+def test_tpu_reports_no_pinned_memory():
+    # OmniVoice's chunked decode creates its side copy stream, and calls the
+    # Tensor.record_stream that torch_tpu lacks, only when
+    # is_pin_memory_available(). TPU must keep reporting False so that
+    # _copy_audio_to_cpu stays on its synchronous path without a TPU patch.
+    assert TpuPlatform.is_pin_memory_available() is False

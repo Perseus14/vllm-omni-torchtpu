@@ -15,8 +15,8 @@
 # Omni image for vllm-omni-torchtpu, layered on the upstream vllm-torchtpu
 # developer image. Docker Hub publishes a dated per-commit tag for every
 # nightly (`nightly-<date>-<vllm-torchtpu commit>-<vllm tag>`); the default
-# pins one by digest alongside `CORE_COMMIT` so CI builds stay reproducible.
-# Release tags such as `v0.33.0` are the slimmer `prod` variant without the
+# pins one by digest so CI builds stay reproducible.
+# Release tags such as `v0.34.0` are the slimmer `prod` variant without the
 # test tooling (bktec, buildkite-agent, gcloud) the TPU pipeline needs, so
 # override `BASE_IMAGE` (setup_docker_env.sh reads it from the environment)
 # only with another `nightly-*` developer image.
@@ -25,8 +25,8 @@
 #   DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile --target omni -t vllm-omni-torchtpu:dev .
 #
 # Stages (docker/build_image.sh --target <stage> wraps the build args):
-#   omni  CI image (.buildkite/scripts/setup_docker_env.sh): core reinstalled
-#         at CORE_COMMIT, test tools, this repository installed editable.
+#   omni  CI image (.buildkite/scripts/setup_docker_env.sh): the base image's
+#         vllm-torchtpu-core, test tools, this repository installed editable.
 #   dev   the omni stage on an unpinned dev base (vllm/vllm-torchtpu:nightly),
 #         with CORE_COMMIT and VLLM_COMMIT_HASH empty, so it keeps the base
 #         image's vllm-torchtpu-core and vLLM. Published to Docker Hub as
@@ -34,7 +34,7 @@
 #   prod  vllm-omni-torchtpu installed as a regular package on a vllm-torchtpu
 #         release image (PROD_BASE_IMAGE, vllm/vllm-torchtpu:vX.Y.Z), without
 #         test tooling. Published to Docker Hub as vllm/vllm-omni-torchtpu:vX.Y.Z.
-ARG BASE_IMAGE=vllm/vllm-torchtpu:nightly-20261112-e9cf148-v0.33.0@sha256:43d090dac793f9dfa2fcf4339c915fed0d10438d618068436fc37a959df56ff9
+ARG BASE_IMAGE=vllm/vllm-torchtpu:nightly-20261204-08cbd64-v0.34.0@sha256:6d7318d7957dbf6ce8bdb63545531f67e928fb207d952df2466472fea40d114d
 ARG PROD_BASE_IMAGE=vllm/vllm-torchtpu:latest
 FROM ${BASE_IMAGE} AS omni
 
@@ -44,23 +44,22 @@ RUN apt-get update && apt-get install -y --no-install-recommends libgl1 libglib2
 
 WORKDIR /workspace/vllm-omni-torchtpu
 
-# When CORE_COMMIT is set (default for the CI `omni` stage), reinstall
-# vllm-torchtpu-core at that upstream commit (`--no-deps` preserves all
-# pre-installed base runtime pins). The upstream `dev` image installs core
-# editable from `/workspace/vllm-torchtpu` and puts
-# `/workspace/vllm-torchtpu/src` on PYTHONPATH, so remove that tree first to
-# prevent an older checkout from shadowing the reinstalled package.
-# uv builds the commit without release tags, so setuptools-scm would stamp a
-# version below the `>=0.33.0` floor and the next step would swap in the PyPI
-# 0.33.0 wheel; the PRETEND version keeps this git build installed.
-# When CORE_COMMIT is empty (default for `dev`), keep the base image's own
+# By default (CORE_COMMIT empty) every stage keeps the base image's own
 # editable vllm-torchtpu-core; the `--overrides` pin below keeps the omni
 # install from moving it even if it is stamped 0.0.0.
-ARG CORE_COMMIT=a0275aad4f81a8befa40f8dc7a3fbeebaaff4355
-ARG CORE_VERSION=0.34.0.dev0
+# Optional override (docker/build_image.sh --core-commit): reinstall
+# vllm-torchtpu-core at that upstream commit (`--no-deps` preserves all
+# pre-installed base runtime pins). The upstream `dev` image installs core
+# editable from `/workspace/vllm-torchtpu`, so remove that tree first to
+# prevent an older checkout from shadowing the reinstalled package.
+# CORE_VERSION (--core-version), if set, stamps the git build's version.
+ARG CORE_COMMIT=""
+ARG CORE_VERSION=""
 RUN if [ -n "${CORE_COMMIT}" ]; then \
       rm -rf /workspace/vllm-torchtpu && \
-      SETUPTOOLS_SCM_PRETEND_VERSION_FOR_VLLM_TORCHTPU_CORE=${CORE_VERSION} \
+      if [ -n "${CORE_VERSION}" ]; then \
+        export SETUPTOOLS_SCM_PRETEND_VERSION_FOR_VLLM_TORCHTPU_CORE="${CORE_VERSION}"; \
+      fi && \
       uv pip install --system --no-cache --no-deps --reinstall-package vllm-torchtpu-core \
         "vllm-torchtpu-core @ git+https://github.com/vllm-project/vllm-torchtpu.git@${CORE_COMMIT}"; \
     fi
@@ -100,9 +99,10 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     uv pip install --system --no-deps -e . && \
     git config --global --add safe.directory /workspace/vllm-omni-torchtpu
 
-# Select this package's omni and vLLM platform entry points over core's legacy
-# `torchtpu` entry, plus core's custom layers and vllm-omni model registration.
-ENV VLLM_PLUGINS=torchtpu_omni,torchtpu_layers,vllm_omni_register_models
+# Select core's vLLM platform (torchtpu), this package's Omni platform and
+# general plugin (torchtpu_omni), core's custom layers and vllm-omni model
+# registration.
+ENV VLLM_PLUGINS=torchtpu,torchtpu_omni,torchtpu_layers,vllm_omni_register_models
 ENV PYTHONPATH="/workspace/vllm-omni-torchtpu/src:/workspace/vllm-omni-torchtpu"
 CMD ["/bin/bash"]
 
@@ -135,7 +135,7 @@ ENV UV_TORCH_BACKEND=cpu
 
 # The base image's vllm-torchtpu-core (the release this image pairs with) and
 # vLLM stay as they are: the override pins core to whatever version the base
-# reports (its source build may stamp 0.0.0, below the >=0.33.0 floor), while
+# reports (its source build may stamp 0.0.0, below the >=0.34.0 floor), while
 # the other protected base packages are pinned to their installed versions as
 # constraints so uv refuses to move them at resolve time. `uv pip check
 # --system` verifies the final package set (allowing only the single known
@@ -159,7 +159,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
     python3 docker/check_prod_deps.py check-pip
 
 WORKDIR /workspace
-# Select this package's omni and vLLM platform entry points over core's legacy
-# `torchtpu` entry, plus core's custom layers and vllm-omni model registration.
-ENV VLLM_PLUGINS=torchtpu_omni,torchtpu_layers,vllm_omni_register_models
+# Select core's vLLM platform (torchtpu), this package's Omni platform and
+# general plugin (torchtpu_omni), core's custom layers and vllm-omni model
+# registration.
+ENV VLLM_PLUGINS=torchtpu,torchtpu_omni,torchtpu_layers,vllm_omni_register_models
 CMD ["/bin/bash"]

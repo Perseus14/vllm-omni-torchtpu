@@ -7,13 +7,12 @@ local Python 3.12 install, or build
 [`docker/Dockerfile`](../docker/Dockerfile) from the repository root with
 `DOCKER_BUILDKIT=1 docker build -f docker/Dockerfile --target omni -t vllm-omni-torchtpu:dev .`
 (which sets
-`ENV VLLM_PLUGINS=torchtpu_omni,torchtpu_layers,vllm_omni_register_models`).
+`ENV VLLM_PLUGINS=torchtpu,torchtpu_omni,torchtpu_layers,vllm_omni_register_models`).
 When `VLLM_PLUGINS` selects `torchtpu_omni`, the `vllm_omni.platform_plugins`
 entry point `torchtpu_omni`
 (`vllm_omni_torchtpu:register_omni_tpu_platform`) registers
 `vllm_omni_torchtpu.platform.OmniTpuPlatform` when a TPU is present, while
-`vllm_omni_torchtpu:register_tpu_platform_alias` in `vllm.platform_plugins`
-aliases `vllm-torchtpu-core`'s `TpuPlatform`.
+`torchtpu` selects `vllm-torchtpu-core`'s `TpuPlatform` for vLLM itself.
 Each diffusion rank binds one logical TPU device, so a recipe uses as many
 devices as the product of its parallel degrees (for example
 `--cfg-parallel-size 2 --usp 4` uses 8), or one device when none is set.
@@ -28,10 +27,10 @@ devices as the product of its parallel degrees (for example
 Defaults that apply to every recipe below:
 
 - **Plugin allowlist**:
-  `export VLLM_PLUGINS=torchtpu_omni,torchtpu_layers,vllm_omni_register_models`
-  is required alongside `vllm-torchtpu-core` builds that carry the legacy
-  `torchtpu` omni entry point (see
-  [installation.md](installation.md#required-vllm_plugins-coexistence-setting)).
+  `export VLLM_PLUGINS=torchtpu,torchtpu_omni,torchtpu_layers,vllm_omni_register_models`
+  (or leave it unset). An allowlist must name both `torchtpu` and
+  `torchtpu_omni` (see
+  [installation.md](installation.md#vllm_plugins-setting)).
 - **Attention**: the Pallas flash-attention backend (`TPU_FLASH_ATTN`) is the
   default ([vllm-torchtpu#1432](https://github.com/vllm-project/vllm-torchtpu/pull/1432));
   `--diffusion-attention-backend TORCH_SDPA` selects the SDPA fallback (`SDPA`

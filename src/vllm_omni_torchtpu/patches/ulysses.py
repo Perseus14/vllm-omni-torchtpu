@@ -84,7 +84,7 @@ def _ulysses_all_to_all_4d_layout(
 def _patch_ulysses_inference_all_to_all_4d() -> None:
     """Run inference Ulysses 4D all-to-all without autograd boxing.
 
-    Upstream provenance (vllm-omni 0.32.0rc1):
+    Upstream provenance (vllm-omni 0.32.0rc1, unchanged in 0.34.0):
     ``vllm_omni/diffusion/distributed/comm.py`` (``all_to_all_4D`` and
     ``SeqAllToAll4D``).
 

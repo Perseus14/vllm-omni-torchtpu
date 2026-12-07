@@ -68,7 +68,7 @@ def build_protected_constraints(
     for name in sorted({canonicalize_name(pkg) for pkg in packages}):
         # Exclude vllm-torchtpu-core: the Dockerfile's --overrides already pins
         # it to the installed version, and a constraint alone cannot satisfy
-        # omni's >=0.33.0 floor when a source-built base stamps 0.0.0.
+        # omni's >=0.34.0 floor when a source-built base stamps 0.0.0.
         if name == "vllm-torchtpu-core":
             continue
         try:

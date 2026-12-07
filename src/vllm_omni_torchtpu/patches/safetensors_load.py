@@ -31,7 +31,7 @@ Scope: the wrapper replaces the ``safetensors.torch.load_file`` attribute, so it
 applies to every caller in the process that looks the function up at call
 time, not only to OmniVoice. A module that bound the name with
 ``from safetensors.torch import load_file`` before the patch ran keeps the
-original. At the pinned vLLM-Omni (0.32.0rc1) the OmniVoice and HiggsAudio
+original. At the pinned vLLM-Omni (0.34.0) the OmniVoice and HiggsAudio
 loaders import ``load_file`` inside the loading function, so they are covered.
 
 Effect: k2-fsa/OmniVoice loads its generator and decoder weights on TPU.

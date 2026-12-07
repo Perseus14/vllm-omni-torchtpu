@@ -67,7 +67,7 @@ if [[ "${CI_IMAGE_REBUILD:-0}" != "1" ]] \
   exit 0
 fi
 
-BASE_IMAGE="${BASE_IMAGE:-vllm/vllm-torchtpu:nightly-20261112-e9cf148-v0.33.0@sha256:43d090dac793f9dfa2fcf4339c915fed0d10438d618068436fc37a959df56ff9}"
+BASE_IMAGE="${BASE_IMAGE:-vllm/vllm-torchtpu:nightly-20261204-08cbd64-v0.34.0@sha256:6d7318d7957dbf6ce8bdb63545531f67e928fb207d952df2466472fea40d114d}"
 
 echo "--- Building Docker Image: ${BASE_IMAGE_TAG} (target: ${TARGET})"
 DOCKER_ARGS=(

@@ -5,12 +5,12 @@ Maintainers adapted this guide from the omni testing documentation in
 
 ## Omni Multimodal and Diffusion Tests (`tests/`)
 
-Install `vllm-omni-torchtpu` with the `core-git` and `test` dependency groups
+Install `vllm-omni-torchtpu` with the `test` dependency group
 (see [installation.md](installation.md)), export `VLLM_PLUGINS`, and run
 `pytest` from the repository root:
 
 ```bash
-export VLLM_PLUGINS=torchtpu_omni,torchtpu_layers,vllm_omni_register_models
+export VLLM_PLUGINS=torchtpu,torchtpu_omni,torchtpu_layers,vllm_omni_register_models
 
 # PR lane on a single-host TPU
 pytest tests -sv --timeout=1200 -m 'not nightly'

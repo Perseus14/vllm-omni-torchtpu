@@ -310,7 +310,7 @@ def _patch_ltx2_per_batch_timestep() -> None:
     # patch once vLLM-Omni's LTXRuntime._denoise_timestep_kwargs stops expanding
     # unconditioned timesteps for sequence parallelism.
     #
-    # Problem: In vllm-omni 0.32.0rc1
+    # Problem: In vllm-omni 0.32.0rc1 (unchanged in 0.34.0)
     #   (vllm_omni/diffusion/models/ltx2/ltx2_runtime.py::
     #   LTXRuntime._denoise_timestep_kwargs), the method discards forward_ctx
     #   and denoise_ctx and calls guidance_executor.timestep_kwargs with
@@ -376,7 +376,7 @@ def _patch_ltx2_per_batch_timestep() -> None:
 def _patch_ltx2_guidance_sigma_scalar() -> None:
     """Pre-materialize LTX-2 scheduler sigmas on CPU to avoid per-step D2H syncs.
 
-    Upstream provenance (vllm-omni 0.32.0rc1):
+    Upstream provenance (vllm-omni 0.32.0rc1, unchanged in 0.34.0):
     ``vllm_omni/diffusion/models/ltx2/ltx2_guidance.py``
     (``LTXGuidanceExecutor.predict_noise``, ``predict_parallel_guidance``, and
     ``_guide_modality``) and ``ltx2_denoise.py`` (``prepare_scheduler_stage``).
@@ -526,7 +526,7 @@ def _patch_ltx2_guidance_sigma_scalar() -> None:
 def _patch_ltx2_async_guidance_step() -> None:
     """Replace CUDA-only per-step device synchronize() with non-blocking flush.
 
-    Upstream provenance (vllm-omni 0.32.0rc1):
+    Upstream provenance (vllm-omni 0.32.0rc1, unchanged in 0.34.0):
     ``vllm_omni/diffusion/models/ltx2/ltx2_runtime.py``
     (``LTXRuntime._synchronize_guidance_parallel_step_output``).
 

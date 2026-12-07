@@ -175,7 +175,7 @@ def test_patch_raises_on_upstream_drift(wan_vae_modules, monkeypatch, drift):
     with pytest.raises(
         RuntimeError,
         match=(
-            r"vLLM-Omni wan_spatial_shard\..*drifted from 0\.32\.0rc1.*"
+            r"vLLM-Omni wan_spatial_shard\..*drifted from 0\.34\.0.*"
             r"update vllm_omni_torchtpu\.patches\.wan_vae_multichip\."
             r"_patch_wan_vae_halo_allgather\."
         ),
@@ -761,7 +761,7 @@ def test_host_metadata_patch_raises_on_upstream_drift(
     with pytest.raises(
         RuntimeError,
         match=(
-            r"vLLM-Omni .*drifted from 0\.32\.0rc1; update "
+            r"vLLM-Omni .*drifted from 0\.34\.0; update "
             r"vllm_omni_torchtpu\.patches\.wan_vae_multichip\."
             r"_patch_distributed_vae_host_metadata_collectives\."
         ),
@@ -889,7 +889,7 @@ def test_wan_vae_replicated_encode_raises_on_upstream_drift(
         RuntimeError,
         match=(
             r"vLLM-Omni DistributedAutoencoderKLWan\..*drifted from "
-            r"0\.32\.0rc1; update vllm_omni_torchtpu\.patches\."
+            r"0\.34\.0; update vllm_omni_torchtpu\.patches\."
             r"wan_vae_multichip\._patch_wan_vae_replicated_encode\."
         ),
     ):

@@ -124,7 +124,12 @@ class TestOmniVoicePrCiOnTpu:
         self, omni_runner: OmniRunner, asr, text: str, lang: str, asr_lang: str
     ):
         prompt = {"prompt": text, "lang": lang}
-        params = OmniDiffusionSamplingParams(extra_args={"seed": 42})
+        # vllm-omni 0.34 enables step_execution for OmniVoice; explicit sampling
+        # params replace omnivoice.yaml's default num_inference_steps=32, and
+        # StepScheduler._get_total_steps asserts on None.
+        params = OmniDiffusionSamplingParams(
+            num_inference_steps=32, extra_args={"seed": 42}
+        )
         outputs = list(omni_runner.generate(prompt, [params]))
         assert outputs, "Omni returned no output"
 

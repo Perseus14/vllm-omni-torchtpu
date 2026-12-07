@@ -166,7 +166,7 @@ def _patch_qwen_image_mask_once() -> None:
     # -------------------------------------------------------------------------
     # TODO: Remove once vLLM-Omni resolves the Qwen-Image prompt mask without
     # a per-step .all() device-to-host synchronization (wraps
-    # QwenImageTransformer2DModel.forward from vllm-omni 0.32.0rc1 across
+    # QwenImageTransformer2DModel.forward from vllm-omni 0.34.0 across
     # QwenImagePipeline, QwenImageEditPipeline, QwenImageEditPlusPipeline, and
     # QwenImageLayeredPipeline).
     # Upstream: https://github.com/vllm-project/vllm-omni/blob/119044e4754673a77f6ea440a6a66027e27298f3/vllm_omni/diffusion/models/qwen_image/qwen_image_transformer.py#L1664-L1690

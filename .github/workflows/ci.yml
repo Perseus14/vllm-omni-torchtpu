@@ -99,8 +99,9 @@ jobs:
               assert dict(cp["vllm_omni.platform_plugins"]) == {
                   "torchtpu_omni": "vllm_omni_torchtpu:register_omni_tpu_platform"
               }
-              assert dict(cp["vllm.platform_plugins"]) == {
-                  "torchtpu_omni": "vllm_omni_torchtpu:register_tpu_platform_alias"
+              assert dict(cp["vllm_omni.general_plugins"]) == {
+                  "torchtpu_omni": "vllm_omni_torchtpu:register_omni_general_plugins"
               }
+              assert "vllm.platform_plugins" not in cp, cp.sections()
           print(f"Verified wheel {wheels[0]} ({len(names)} entries)")
           PY

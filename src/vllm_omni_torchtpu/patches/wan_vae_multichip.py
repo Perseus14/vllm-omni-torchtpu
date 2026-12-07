@@ -55,14 +55,14 @@ def _patch_wan_vae_halo_allgather() -> None:
     if orig_halo_exchange_p2p is None:
         raise RuntimeError(
             "vLLM-Omni wan_spatial_shard._halo_exchange_p2p drifted from "
-            "0.32.0rc1; update vllm_omni_torchtpu.patches.wan_vae_multichip."
+            "0.34.0; update vllm_omni_torchtpu.patches.wan_vae_multichip."
             "_patch_wan_vae_halo_allgather."
         )
     params = tuple(inspect.signature(orig_halo_exchange_p2p).parameters)
     if params != _HALO_EXCHANGE_P2P_PARAMS:
         raise RuntimeError(
             "vLLM-Omni wan_spatial_shard._halo_exchange_p2p drifted from "
-            f"0.32.0rc1 (parameters {params}, expected "
+            f"0.34.0 (parameters {params}, expected "
             f"{_HALO_EXCHANGE_P2P_PARAMS}); update "
             "vllm_omni_torchtpu.patches.wan_vae_multichip."
             "_patch_wan_vae_halo_allgather."
@@ -71,13 +71,13 @@ def _patch_wan_vae_halo_allgather() -> None:
     if orig_all_gather is None:
         raise RuntimeError(
             "vLLM-Omni wan_spatial_shard.all_gather_along_dim drifted from "
-            "0.32.0rc1; update vllm_omni_torchtpu.patches.wan_vae_multichip."
+            "0.34.0; update vllm_omni_torchtpu.patches.wan_vae_multichip."
             "_patch_wan_vae_halo_allgather."
         )
     for attr in ("_rank_world", "_maybe_contiguous_for_shard_gather", "dist"):
         if getattr(wan_spatial_shard, attr, None) is None:
             raise RuntimeError(
-                f"vLLM-Omni wan_spatial_shard.{attr} drifted from 0.32.0rc1; "
+                f"vLLM-Omni wan_spatial_shard.{attr} drifted from 0.34.0; "
                 "update vllm_omni_torchtpu.patches.wan_vae_multichip."
                 "_patch_wan_vae_halo_allgather."
             )
@@ -120,7 +120,7 @@ def _patch_wan_vae_halo_allgather() -> None:
             recv_bottom_buf.zero_()
 
     # Copied from wan_spatial_shard.all_gather_along_dim in vllm-omni
-    # 0.32.0rc1 because synchronize_tensors(gathered, wait=False) must run
+    # 0.34.0 because synchronize_tensors(gathered, wait=False) must run
     # between dist.all_gather and the rank != dst early return before
     # non-dst ranks drop gathered.
     def _all_gather_along_dim(
@@ -163,7 +163,9 @@ def _patch_wan_vae_halo_allgather() -> None:
 def _patch_distributed_vae_host_metadata_collectives() -> None:
     # TODO: Remove once ProcessGroupTpu lowers ReduceOp.MAX and integer metadata.
     # Copies and wraps DistributedVaeExecutor methods using _sync_errors and the
-    # host _error_group from vLLM-Omni 0.32.0rc1.
+    # host _error_group from vLLM-Omni 0.34.0. gather_tensors keeps the
+    # all_gather form of 0.32.0rc1; 0.34.0 switched non-HCCL backends to
+    # dist.gather.
     from vllm_omni.diffusion.distributed.autoencoders import (
         distributed_vae_executor,
     )
@@ -172,7 +174,7 @@ def _patch_distributed_vae_host_metadata_collectives() -> None:
     if executor_cls is None:
         raise RuntimeError(
             "vLLM-Omni distributed_vae_executor.DistributedVaeExecutor drifted "
-            "from 0.32.0rc1; update vllm_omni_torchtpu.patches."
+            "from 0.34.0; update vllm_omni_torchtpu.patches."
             "wan_vae_multichip._patch_distributed_vae_host_metadata_collectives."
         )
     if hasattr(executor_cls, "_tpu_orig_compute_global_padding_shape"):
@@ -187,30 +189,30 @@ def _patch_distributed_vae_host_metadata_collectives() -> None:
     if orig_compute is None:
         raise RuntimeError(
             "vLLM-Omni DistributedVaeExecutor._compute_global_padding_shape "
-            "drifted from 0.32.0rc1; update vllm_omni_torchtpu.patches."
+            "drifted from 0.34.0; update vllm_omni_torchtpu.patches."
             "wan_vae_multichip._patch_distributed_vae_host_metadata_collectives."
         )
     if orig_gather is None:
         raise RuntimeError(
             "vLLM-Omni DistributedVaeExecutor.gather_tensors drifted from "
-            "0.32.0rc1; update vllm_omni_torchtpu.patches.wan_vae_multichip."
+            "0.34.0; update vllm_omni_torchtpu.patches.wan_vae_multichip."
             "_patch_distributed_vae_host_metadata_collectives."
         )
     if orig_sync is None:
         raise RuntimeError(
             "vLLM-Omni DistributedVaeExecutor._sync_final_result drifted from "
-            "0.32.0rc1; update vllm_omni_torchtpu.patches.wan_vae_multichip."
+            "0.34.0; update vllm_omni_torchtpu.patches.wan_vae_multichip."
             "_patch_distributed_vae_host_metadata_collectives."
         )
     if not callable(sync_errors):
         raise RuntimeError(
             "vLLM-Omni DistributedVaeExecutor._sync_errors drifted from "
-            "0.32.0rc1; update vllm_omni_torchtpu.patches.wan_vae_multichip."
+            "0.34.0; update vllm_omni_torchtpu.patches.wan_vae_multichip."
             "_patch_distributed_vae_host_metadata_collectives."
         )
     if dist is None:
         raise RuntimeError(
-            "vLLM-Omni distributed_vae_executor.dist drifted from 0.32.0rc1; "
+            "vLLM-Omni distributed_vae_executor.dist drifted from 0.34.0; "
             "update vllm_omni_torchtpu.patches.wan_vae_multichip."
             "_patch_distributed_vae_host_metadata_collectives."
         )
@@ -309,7 +311,7 @@ def _patch_wan_vae_replicated_encode() -> None:
     if orig_encode is None:
         raise RuntimeError(
             "vLLM-Omni DistributedAutoencoderKLWan._encode drifted from "
-            "0.32.0rc1; update vllm_omni_torchtpu.patches.wan_vae_multichip."
+            "0.34.0; update vllm_omni_torchtpu.patches.wan_vae_multichip."
             "_patch_wan_vae_replicated_encode."
         )
     if getattr(orig_encode, _WAN_VAE_REPLICATED_ENCODE_PATCHED, False):
@@ -319,7 +321,7 @@ def _patch_wan_vae_replicated_encode() -> None:
     ):
         raise RuntimeError(
             "vLLM-Omni DistributedAutoencoderKLWan.is_distributed_enabled "
-            "drifted from 0.32.0rc1; update vllm_omni_torchtpu.patches."
+            "drifted from 0.34.0; update vllm_omni_torchtpu.patches."
             "wan_vae_multichip._patch_wan_vae_replicated_encode."
         )
 

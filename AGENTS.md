@@ -16,8 +16,8 @@
    declared in `pyproject.toml`.
 4. **Leave core changes in core.** Drop hunks to `vllm_torchtpu/envs.py`,
    `compilation/tpu_compiler.py`, `docs/reference/env_vars.md`, and
-   `tests/test_envs_builders.py`. Any core helper you import must exist at both
-   `v0.33.0` and the `core-git` pin in `pyproject.toml`.
+   `tests/test_envs_builders.py`. Any core helper you import must exist in the
+   `vllm-torchtpu-core` floor pinned in `pyproject.toml` (`>=0.34.0`).
 5. **Env knobs.** Rename `VLLM_TPU_OMNI_*` to `VLLM_OMNI_*` (the only prefix
    `TpuPlatform.validate_environ` exempts from the unread-variable warning). Read
    them with `vllm_torchtpu.envs.env_bool(name, default)()` and document them in
@@ -32,7 +32,7 @@
      `envs.VLLM_TPU_OMNI`.
    - CPU tests: run touched tests with `JAX_PLATFORMS=cpu` and `--noconftest`.
      That also skips conftest's `VLLM_PLUGINS` default, so set
-     `VLLM_PLUGINS=torchtpu_omni,torchtpu_layers,vllm_omni_register_models`.
+     `VLLM_PLUGINS=torchtpu,torchtpu_omni,torchtpu_layers,vllm_omni_register_models`.
    - TPU: follow the "Unit Tests - Omni (PR)" Buildkite step; stage goldens with
      `.buildkite/scripts/stage_model_snapshot.sh` first.
 8. **Never push or open a PR without maintainer approval.**

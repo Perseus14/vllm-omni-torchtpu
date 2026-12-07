@@ -23,24 +23,23 @@ def register_omni_tpu_platform() -> str | None:
     return "vllm_omni_torchtpu.platform.OmniTpuPlatform"
 
 
-def register_tpu_platform_alias() -> str | None:
-    """Alias core's vLLM platform plugin only when selected via VLLM_PLUGINS.
+def register_omni_general_plugins() -> None:
+    """Plugin entry point for vllm_omni.general_plugins.
 
-    When ``VLLM_PLUGINS`` is unset (or already includes ``torchtpu``),
-    ``vllm-torchtpu-core``'s ``torchtpu`` entry point activates ``TpuPlatform``
-    on its own, so returning ``None`` keeps plain vLLM processes from seeing
-    two activated out-of-tree platform plugins.
+    vLLM-Omni runs its general plugins in every process before it builds or
+    warms up a DiffusionEngine, so startup-warmup device sync is installed in
+    the engine process for both uniproc and multiprocess executors. Returns
+    early unless register_omni_tpu_platform() finds TPU chips
+    (get_num_chips() > 0); safe to call more than once.
     """
-    import vllm.envs as envs
+    if register_omni_tpu_platform() is None:
+        return
+    from vllm_omni_torchtpu.patches import apply_omni_general_plugin_patches
 
-    if envs.VLLM_PLUGINS is None or "torchtpu" in envs.VLLM_PLUGINS:
-        return None
-    from vllm_torchtpu.platforms import register_tpu_platform
-
-    return register_tpu_platform()
+    apply_omni_general_plugin_patches()
 
 
 __all__ = [
+    "register_omni_general_plugins",
     "register_omni_tpu_platform",
-    "register_tpu_platform_alias",
 ]

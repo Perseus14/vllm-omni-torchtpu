@@ -34,8 +34,8 @@ Options:
                          reinstall vllm-torchtpu-core from (default: keep the
                          base image's core)
       --core-version V   dev: version stamped on that core build when
-                         --core-commit is set (default: the Dockerfile's
-                         CORE_VERSION)
+                         --core-commit is set (default: none; setuptools-scm
+                         stamps it)
   -h, --help             Show this help and exit
 
 Targets:
@@ -45,7 +45,7 @@ Targets:
          base image's vllm-torchtpu-core (unless --core-commit is given) and
          vLLM. What Docker Hub serves as nightly.
   omni   the CI image, exactly as .buildkite/scripts/setup_docker_env.sh
-         builds it (core at CORE_COMMIT, vLLM at the pyproject.toml pin).
+         builds it (the base image's core, vLLM at the pyproject.toml pin).
 USAGE
 }
 
