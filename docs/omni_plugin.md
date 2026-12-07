@@ -16,7 +16,6 @@ and `torchtpu_omni` (see [installation.md](installation.md#vllm_plugins-setting)
 Model code comes from vLLM-Omni; TPU fixes are applied as runtime patches.
 
 ## Environment variables
-
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `VLLM_OMNI_RING_KERNEL` | `True` | Enables the Pallas ICI-DMA diffusion ring attention kernel on TPU v7. Set this variable to `0` to fall back to the `ppermute` residual ring attention path. |
@@ -24,7 +23,7 @@ Model code comes from vLLM-Omni; TPU fixes are applied as runtime patches.
 | `VLLM_OMNI_RING_UNIFORM` | `False` | Enables the uniform all-fixed-m fast path in the Pallas ICI-DMA diffusion ring attention kernel (omitting the `m` VMEM scratch buffer and per-head online branch when all heads satisfy the fixed-m bound, falling back to hybrid via `lax.cond` otherwise). |
 | `VLLM_OMNI_RING_DYNAMIC_C` | `False` | Computes sequence-length-aware fixed-m recenter and safety-bound constants (`get_fixed_m_constants`, assuming `max(\|V\|) <= 256.0`) instead of static defaults in the Pallas ICI-DMA diffusion ring attention kernel. |
 | `VLLM_OMNI_RING_FUSED_PREP` | `False` | Fuses Wan self-attention Q/K RMSNorm, interleaved RoPE, head-major padding, Q score scaling, and local row-norm reductions into one Pallas kernel inside the ring attention `shard_map`. |
-| `VLLM_OMNI_WAN_FAST_OUTPUT` | `0` | Applies to all diffusion pipelines, not only Wan. Copies large diffusion output tensors directly from TPU into POSIX shared memory (transferring `bfloat16` as borrowed `uint16` views) and uses a bit-exact fast path in `finalize_diffusion_media` for `BCTHW` `NORMALIZED_FLOAT` NumPy output. |
+| `VLLM_OMNI_FAST_OUTPUT` | `0` | Applies to all diffusion pipelines. Copies large diffusion output tensors directly from TPU into POSIX shared memory (transferring `bfloat16` as borrowed `uint16` views) and uses a bit-exact fast path in `finalize_diffusion_media` for `BCTHW` `NORMALIZED_FLOAT` NumPy output. |
 
 ## Roadmap
 
