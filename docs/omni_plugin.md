@@ -25,7 +25,7 @@ Model code comes from vLLM-Omni; TPU fixes are applied as runtime patches.
 | `VLLM_OMNI_RING_DYNAMIC_C` | `False` | Computes sequence-length-aware fixed-m recenter and safety-bound constants (`get_fixed_m_constants`, assuming `max(\|V\|) <= 256.0`) instead of static defaults in the Pallas ICI-DMA diffusion ring attention kernel. |
 | `VLLM_OMNI_RING_FUSED_PREP` | `False` | Fuses Wan self-attention Q/K RMSNorm, interleaved RoPE, head-major padding, Q score scaling, and local row-norm reductions into one Pallas kernel inside the ring attention `shard_map`. |
 | `VLLM_OMNI_FAST_OUTPUT` | `0` | Applies to all diffusion pipelines. Copies large diffusion output tensors directly from TPU into POSIX shared memory (transferring `bfloat16` as borrowed `uint16` views) and uses a bit-exact fast path in `finalize_diffusion_media` for `BCTHW` `NORMALIZED_FLOAT` NumPy output. |
-| `VLLM_OMNI_WAN_VAE_CONV_PAD` | `0` | On TPU, with autograd disabled, zero-pads the weights/bias of every `WanCausalConv3d` with `out_channels == 3` and `groups == 1` (the decoder `conv_out` of any `AutoencoderKLWan` with 3 output channels; not the 12-channel Wan2.2 TI2V-5B VAE) to 128 vector lanes and slices the result back to 3 channels. |
+| `VLLM_OMNI_WAN_VAE_CONV_PAD` | `0` | On TPU, with autograd disabled, zero-pads the weights/bias of every `WanCausalConv3d` with `out_channels == 3` and `groups == 1` (the decoder `conv_out` of any `AutoencoderKLWan` with 3 output channels; not the 12-channel Wan2.2 TI2V-5B VAE) to 128 vector lanes and slices the result back to 3 channels. Applies to the non-sharded and tile-parallel decode paths only; spatial-shard decode (`WanDistCausalConv3d`) is unaffected. |
 
 ## Roadmap
 

@@ -132,8 +132,9 @@ def apply_wan_vae_conv_pad_patch() -> bool:
         out = orig_conv_forward(
             self, input, self._tpu_padded_weight, self._tpu_padded_bias
         )
-        # A view into the 128-channel result (contiguous only at batch size 1).
-        return out[:, : self.out_channels]
+        # Clone the 3-channel slice so callers that hold temporal chunks until
+        # torch.cat do not retain the 128-channel padded buffer.
+        return out[:, : self.out_channels].clone()
 
     setattr(_lane_dense_conv_forward, _CONV_OUT_LANE_PADDING_PATCHED, True)
     WanCausalConv3d._conv_forward = _lane_dense_conv_forward
