@@ -541,6 +541,7 @@ class Blocks(NamedTuple):
         use_fixed_m: bool = False,
         uniform_fixed_m: bool = False,
         per_q_block: bool = False,
+        unpadded_kv: bool = False,
         mk: Any = None,
         fixed_m_recenter: float = FIXED_M_RECENTER,
         enable_cost_estimate: bool | None = None,
@@ -550,8 +551,9 @@ class Blocks(NamedTuple):
         shard_len = q.shape[2] if seq_len is None else seq_len
         if seq_len is None:
             q = _pad_seq(q, self.block_q, axis=2)
-            k = _pad_seq(k, self.block_kv, axis=2)
-            v = _pad_seq(v, self.block_kv, axis=2)
+            kv_mult = _LANE if unpadded_kv else self.block_kv
+            k = _pad_seq(k, kv_mult, axis=2)
+            v = _pad_seq(v, kv_mult, axis=2)
         q_sub = self.block_q_sub or auto_block_q_sub(self.block_q)
         if self.block_q % q_sub:
             raise ValueError(
@@ -605,6 +607,7 @@ def _ring_attention_kernel(
     bkv_compute_in: int,
     head_dim_v: int,
     kv_seq_len: int,
+    kv_pad: int,
     q_heads_per_kv_head: int,
     num_kv_heads: int,
     use_fixed_m: bool,
@@ -665,16 +668,32 @@ def _ring_attention_kernel(
     upstream = _neighbor(axis_names, ring_axis, -1)
     downstream = _neighbor(axis_names, ring_axis, +1)
 
-    def _local_load(dst_slot: Any, kv_head: Any, block: Any) -> tuple[Any, Any]:
-        src = (pl.ds(kv_head, 1), pl.ds(block * bkv, bkv))
-        dst = pl.ds(dst_slot, 1)
+    partial_last_kv = kv_pad < grid_width * bkv
+    tail_dma = kv_pad - (grid_width - 1) * bkv if partial_last_kv else bkv
+
+    def _local_load(
+        dst_slot: Any, kv_head: Any, block: Any, length: int = bkv
+    ) -> tuple[Any, Any]:
+        src = (pl.ds(kv_head, 1), pl.ds(block * bkv, length))
+        dst: Any = (
+            pl.ds(dst_slot, 1)
+            if length == bkv
+            else (pl.ds(dst_slot, 1), pl.ds(0, length))
+        )
         return (
             pltpu.make_async_copy(k_hbm.at[src], k_buf.at[dst], local_sem.at[0]),
             pltpu.make_async_copy(v_hbm.at[src], v_buf.at[dst], local_sem.at[1]),
         )
 
-    def _remote_push(src_slot: Any, dst_slot: Any) -> tuple[Any, Any]:
-        src, dst = pl.ds(src_slot, 1), pl.ds(dst_slot, 1)
+    def _remote_push(
+        src_slot: Any, dst_slot: Any, length: int = bkv
+    ) -> tuple[Any, Any]:
+        if length == bkv:
+            src: Any = pl.ds(src_slot, 1)
+            dst: Any = pl.ds(dst_slot, 1)
+        else:
+            src = (pl.ds(src_slot, 1), pl.ds(0, length))
+            dst = (pl.ds(dst_slot, 1), pl.ds(0, length))
         return (
             pltpu.make_async_remote_copy(
                 k_buf.at[src],
@@ -692,6 +711,54 @@ def _ring_attention_kernel(
             ),
         )
 
+    def _run_local_load(dst_slot: Any, kv_head: Any, block: Any, action: str) -> None:
+        def _do(dmas: tuple[Any, Any]) -> None:
+            for dma in dmas:
+                if action == "start":
+                    dma.start()
+                else:
+                    dma.wait()
+
+        if not partial_last_kv:
+            _do(_local_load(dst_slot, kv_head, block, bkv))
+            return
+        if grid_width == 1:
+            _do(_local_load(dst_slot, kv_head, 0, tail_dma))
+            return
+
+        @pl.when(block != grid_width - 1)
+        def _full() -> None:
+            _do(_local_load(dst_slot, kv_head, block, bkv))
+
+        @pl.when(block == grid_width - 1)
+        def _tail() -> None:
+            _do(_local_load(dst_slot, kv_head, grid_width - 1, tail_dma))
+
+    def _run_remote_push(src_slot: Any, dst_slot: Any, action: str) -> None:
+        def _do(dmas: tuple[Any, Any]) -> None:
+            for dma in dmas:
+                if action == "start":
+                    dma.start()
+                elif action == "wait_recv":
+                    dma.wait_recv()
+                else:
+                    dma.wait_send()
+
+        if not partial_last_kv:
+            _do(_remote_push(src_slot, dst_slot, bkv))
+            return
+        if grid_width == 1:
+            _do(_remote_push(src_slot, dst_slot, tail_dma))
+            return
+
+        @pl.when(j != grid_width - 1)
+        def _full() -> None:
+            _do(_remote_push(src_slot, dst_slot, bkv))
+
+        @pl.when(j == grid_width - 1)
+        def _tail() -> None:
+            _do(_remote_push(src_slot, dst_slot, tail_dma))
+
     @pl.when(is_first_step)
     def _barrier() -> None:
         sem = pltpu.get_barrier_semaphore()
@@ -701,27 +768,25 @@ def _ring_attention_kernel(
 
     @pl.when(is_first_step)
     def _prime() -> None:
-        for dma in _local_load(0, hk, 0):
+        prime_len = tail_dma if (partial_last_kv and grid_width == 1) else bkv
+        for dma in _local_load(0, hk, 0, prime_len):
             dma.start()
-        for dma in _local_load(0, hk, 0):
+        for dma in _local_load(0, hk, 0, prime_len):
             dma.wait()
 
     @pl.when(jnp.logical_not(is_first_step))
     def _await_current() -> None:
         @pl.when(r == 0)
         def _await_local() -> None:
-            for dma in _local_load(slot, hk, j):
-                dma.wait()
+            _run_local_load(slot, hk, j, "wait")
 
         @pl.when(r > 0)
         def _await_remote() -> None:
-            for dma in _remote_push(nslot, slot):
-                dma.wait_recv()
+            _run_remote_push(nslot, slot, "wait_recv")
 
     @pl.when(r > 0)
     def _retire_send() -> None:
-        for dma in _remote_push(nslot, slot):
-            dma.wait_send()
+        _run_remote_push(nslot, slot, "wait_send")
 
     # Release nslot in hop t's prologue so Mosaic cannot hoist it early.
     @pl.when((r < ring_size - 1) & (ring_size > 1))
@@ -733,8 +798,7 @@ def _ring_attention_kernel(
         @pl.when(r < ring_size - 1)
         def _push() -> None:
             pl.semaphore_wait(credit_sem, 1)
-            for dma in _remote_push(slot, nslot):
-                dma.start()
+            _run_remote_push(slot, nslot, "start")
 
         @pl.when(r == ring_size - 1)
         def _reload_own() -> None:
@@ -746,8 +810,7 @@ def _ring_attention_kernel(
             next_hk = next_b * num_kv_heads + lax.div(next_h, q_heads_per_kv_head)
             load_hk = jnp.where(at_q_end, next_hk, hk)
             load_j = jnp.where(at_q_end, 0, j + 1)
-            for dma in _local_load(nslot, load_hk, load_j):
-                dma.start()
+            _run_local_load(nslot, load_hk, load_j, "start")
 
     n_q = q_ref.shape[0] // q_sub
     two_body_last = (not fixed_only) and (n_q > 1 or grid_width == 1)
@@ -1144,6 +1207,22 @@ def ring_attention_forward(
         )
     grid_width = (kv_seq_len + bkv - 1) // bkv
     grid_height = (q_seq_len + bq - 1) // bq
+    if v.shape[2] != kv_pad:
+        raise ValueError(
+            f"k ({kv_pad}) and v ({v.shape[2]}) sequence buffer lengths must match"
+        )
+    if kv_pad < kv_seq_len:
+        raise ValueError(
+            f"k/v buffer length ({kv_pad}) must be >= kv_seq_len ({kv_seq_len})"
+        )
+    if kv_pad < grid_width * bkv:
+        tail_dma = kv_pad - (grid_width - 1) * bkv
+        if tail_dma <= 0 or tail_dma % NUM_SUBLANES != 0:
+            raise ValueError(
+                f"Partial last KV block length ({tail_dma}, from kv_pad={kv_pad}, "
+                f"grid_width={grid_width}, bkv={bkv}) must be a positive multiple "
+                f"of {NUM_SUBLANES}"
+            )
     if not use_fixed_m:
         mk = jnp.zeros((2, 1), jnp.float32)
     elif mk is None:
@@ -1206,7 +1285,7 @@ def ring_attention_forward(
         k_bytes = jnp.dtype(k.dtype).itemsize
         v_bytes = jnp.dtype(v.dtype).itemsize
         active_q = grid_height * bq
-        active_kv = grid_width * bkv
+        active_kv = min(kv_pad, grid_width * bkv)
         bytes_accessed = batch * num_q_heads * active_q * (
             head_dim_qk * q_bytes + head_dim_v * v_bytes
         ) + batch * grid_height * num_q_heads * active_kv * (
@@ -1229,6 +1308,7 @@ def ring_attention_forward(
             bkv_compute_in=block_kv_compute_in,
             head_dim_v=head_dim_v,
             kv_seq_len=kv_seq_len,
+            kv_pad=kv_pad,
             q_heads_per_kv_head=q_heads_per_kv_head,
             num_kv_heads=num_kv_heads,
             use_fixed_m=use_fixed_m,
@@ -1335,6 +1415,7 @@ def ring_attention_sharded(
     uniform_fixed_m: bool = False,
     use_dynamic_c: bool = False,
     per_q_block: bool = False,
+    unpadded_kv: bool = False,
     pinned: Mapping[str, Any] | None = None,
     interpret: Any = False,
 ) -> Any:
@@ -1357,6 +1438,7 @@ def ring_attention_sharded(
         head_dim=head_dim,
         use_fixed_m=use_fixed_m,
     )
+    kv_pad_mult = _LANE if unpadded_kv else blocks.block_kv
 
     recenter = FIXED_M_RECENTER
     dyn_safe_bound: float | None = None
@@ -1371,8 +1453,8 @@ def ring_attention_sharded(
             # does not serialize Q/K norm reductions.
             q_s, k_s = jax.lax.optimization_barrier((q_s, k_s))
         q_b = _pad_seq(jnp.swapaxes(q_s, 1, 2), blocks.block_q, axis=2)
-        k_b = _pad_seq(jnp.swapaxes(k_s, 1, 2), blocks.block_kv, axis=2)
-        v_b = _pad_seq(jnp.swapaxes(v_s, 1, 2), blocks.block_kv, axis=2)
+        k_b = _pad_seq(jnp.swapaxes(k_s, 1, 2), kv_pad_mult, axis=2)
+        v_b = _pad_seq(jnp.swapaxes(v_s, 1, 2), kv_pad_mult, axis=2)
         if use_fixed_m:
             assert dyn_safe_bound is not None
             q_sub = blocks.block_q_sub or auto_block_q_sub(blocks.block_q)
@@ -1414,8 +1496,8 @@ def ring_attention_sharded(
             else:
                 mk = ring_fixed_m_operands(qn_max, mk_h)
         q_b = _pad_seq(jnp.swapaxes(q_s, 1, 2), blocks.block_q, axis=2)
-        k_b = _pad_seq(jnp.swapaxes(k_s, 1, 2), blocks.block_kv, axis=2)
-        v_b = _pad_seq(jnp.swapaxes(v_s, 1, 2), blocks.block_kv, axis=2)
+        k_b = _pad_seq(jnp.swapaxes(k_s, 1, 2), kv_pad_mult, axis=2)
+        v_b = _pad_seq(jnp.swapaxes(v_s, 1, 2), kv_pad_mult, axis=2)
 
     return _launch_ring_blocks(
         blocks,

@@ -501,6 +501,7 @@ def ring_prep_attention_sharded(
     uniform_fixed_m: bool = False,
     use_dynamic_c: bool = False,
     per_q_block: bool = False,
+    unpadded_kv: bool = False,
     pinned: Mapping[str, Any] | None = None,
     block_rows: int | None = None,
     interpret: Any = False,
@@ -524,7 +525,14 @@ def ring_prep_attention_sharded(
         use_fixed_m=use_fixed_m,
     )
     s_pad_q = blocks.block_q * ((shard_len + blocks.block_q - 1) // blocks.block_q)
-    s_pad_kv = blocks.block_kv * ((shard_len + blocks.block_kv - 1) // blocks.block_kv)
+    if unpadded_kv:
+        s_pad_kv = _MIN_BLOCK_ROWS * (
+            (shard_len + _MIN_BLOCK_ROWS - 1) // _MIN_BLOCK_ROWS
+        )
+    else:
+        s_pad_kv = blocks.block_kv * (
+            (shard_len + blocks.block_kv - 1) // blocks.block_kv
+        )
 
     cos_2 = jnp.repeat(cos_s, 2, axis=-1)
     sin_2 = jnp.repeat(sin_s, 2, axis=-1)

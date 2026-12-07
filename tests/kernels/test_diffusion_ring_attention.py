@@ -833,3 +833,197 @@ def test_ring4_interpret_per_q_block_mixed_uniform_and_v_ok() -> None:
             assert rel_l2 < 1e-2, (
                 f"case={case_name}, pinned={pinned}: rel_l2={rel_l2:.6f}"
             )
+
+
+def test_ring_opt_config_unpadded_kv(monkeypatch) -> None:
+    from vllm_omni_torchtpu import attention
+
+    monkeypatch.delenv("VLLM_OMNI_RING_UNIFORM", raising=False)
+    monkeypatch.delenv("VLLM_OMNI_RING_DYNAMIC_C", raising=False)
+    monkeypatch.delenv("VLLM_OMNI_RING_PER_Q_BLOCK", raising=False)
+    monkeypatch.delenv("VLLM_OMNI_RING_UNPADDED_KV", raising=False)
+    default_cfg = attention._ring_opt_config()
+    assert default_cfg.unpadded_kv is False
+    assert attention._ring_opt_suffix(default_cfg) == ""
+
+    monkeypatch.setenv("VLLM_OMNI_RING_UNPADDED_KV", "1")
+    cfg = attention._ring_opt_config()
+    assert cfg.unpadded_kv is True
+    assert attention._ring_opt_suffix(cfg) == "_ukv1"
+
+
+def test_unpadded_kv_validation_errors() -> None:
+    import jax.numpy as jnp
+
+    q = jnp.zeros((1, 2, 256, 128), dtype=jnp.bfloat16)
+    k = jnp.zeros((1, 2, 200, 128), dtype=jnp.bfloat16)
+    v = jnp.zeros((1, 2, 200, 128), dtype=jnp.bfloat16)
+    kwargs = dict(
+        block_q=256,
+        block_kv=256,
+        block_kv_compute=256,
+        block_kv_compute_in=256,
+        q_sub_block=128,
+        q_seq_len=210,
+        kv_seq_len=210,
+        ring_axis="ring",
+        ring_size=1,
+        axis_names=("batch", "ring", "uly"),
+    )
+    with pytest.raises(ValueError, match="must be >= kv_seq_len"):
+        ring_kernel.ring_attention_forward(q, k, v, **kwargs)
+
+    # Mismatched k/v lengths
+    with pytest.raises(ValueError, match="must match"):
+        ring_kernel.ring_attention_forward(
+            q,
+            jnp.zeros((1, 2, 256, 128), dtype=jnp.bfloat16),
+            jnp.zeros((1, 2, 240, 128), dtype=jnp.bfloat16),
+            **kwargs,
+        )
+
+    # Non-sublane-aligned tail_dma (212 % 8 == 4)
+    k_bad = jnp.zeros((1, 2, 212, 128), dtype=jnp.bfloat16)
+    v_bad = jnp.zeros((1, 2, 212, 128), dtype=jnp.bfloat16)
+    with pytest.raises(ValueError, match="Partial last KV block length"):
+        ring_kernel.ring_attention_forward(q, k_bad, v_bad, **kwargs)
+
+
+def test_interpret_ring_unpadded_kv_parity() -> None:
+    """CPU interpret parity (detect_races=True) for unpadded_kv=True vs False."""
+    if os.environ.get("_VLLM_OMNI_INTERPRET_SUBPROCESS") != "1":
+        env = os.environ.copy()
+        env["_VLLM_OMNI_INTERPRET_SUBPROCESS"] = "1"
+        env["JAX_PLATFORMS"] = "cpu"
+        env["XLA_FLAGS"] = "--xla_force_host_platform_device_count=4"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-q",
+                f"{__file__}::test_interpret_ring_unpadded_kv_parity",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        return
+
+    import jax
+    import jax.numpy as jnp
+    from jax._src.pallas.mosaic.interpret import interpret_pallas_call as ipc
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    rng = np.random.default_rng(123)
+    batch = 1
+    ring_size = 4
+    head_dim = 128
+    scale = head_dim**-0.5
+
+    axis_names = ("batch", "ring", "uly")
+    mesh = Mesh(
+        np.asarray(jax.devices()[:ring_size]).reshape(1, ring_size, 1), axis_names
+    )
+    spec = PartitionSpec(*axis_names)
+    sharding = NamedSharding(mesh, spec)
+
+    # Test:
+    # 1) grid_width=2, bkv=384, shard_len=390 -> s_pad_kv=512 (tail_dma=128 < 384)
+    # 2) grid_width=2, bkv=384, bkv_compute=128, shard_len=390
+    # 3) grid_width=1, bkv=512, shard_len=300 -> s_pad_kv=384 (tail_dma=384 < 512)
+    cases = [
+        (
+            390,
+            {
+                "block_q": 512,
+                "block_kv": 384,
+                "block_kv_compute": 384,
+                "block_q_sub": 128,
+            },
+            True,
+        ),
+        (
+            390,
+            {
+                "block_q": 512,
+                "block_kv": 384,
+                "block_kv_compute": 128,
+                "block_q_sub": 128,
+            },
+            False,
+        ),
+        (
+            300,
+            {
+                "block_q": 384,
+                "block_kv": 512,
+                "block_kv_compute": 256,
+                "block_q_sub": 128,
+            },
+            True,
+        ),
+    ]
+
+    for shard_len, pinned, uniform_fixed_m in cases:
+        seq_len = ring_size * shard_len
+        q_np = rng.standard_normal((batch, seq_len, 4, head_dim), dtype=np.float32)
+        k_np = rng.standard_normal((batch, seq_len, 2, head_dim), dtype=np.float32)
+        v_np = rng.standard_normal((batch, seq_len, 2, head_dim), dtype=np.float32)
+        q_bf16 = jnp.asarray(q_np, dtype=jnp.bfloat16)
+        k_bf16 = jnp.asarray(k_np, dtype=jnp.bfloat16)
+        v_bf16 = jnp.asarray(v_np, dtype=jnp.bfloat16)
+        ref = _fp32_attention_reference(q_bf16, k_bf16, v_bf16, scale)
+
+        def _put(x: object, heads: int, sl: int = shard_len) -> object:
+            reshaped = jnp.swapaxes(
+                jnp.asarray(x).reshape(batch, ring_size, sl, heads, head_dim), 0, 1
+            )
+            return jax.device_put(reshaped[None, :, None, :, :, :, :], sharding)
+
+        q_in, k_in, v_in = _put(q_bf16, 4), _put(k_bf16, 2), _put(v_bf16, 2)
+
+        outs: dict[bool, np.ndarray] = {}
+        for unpadded_kv in (False, True):
+            pltpu.reset_tpu_interpret_mode_state()
+            fn = jax.jit(
+                jax.shard_map(
+                    functools.partial(
+                        ring_kernel.ring_attention_sharded,
+                        ring_axis="ring",
+                        axis_names=axis_names,
+                        scale=scale,
+                        use_fixed_m=True,
+                        uniform_fixed_m=uniform_fixed_m,
+                        use_dynamic_c=True,
+                        unpadded_kv=unpadded_kv,
+                        pinned=pinned,
+                        interpret=pltpu.InterpretParams(detect_races=True),
+                    ),
+                    mesh=mesh,
+                    in_specs=(spec, spec, spec),
+                    out_specs=spec,
+                    check_vma=False,
+                )
+            )
+            out_sharded = np.asarray(fn(q_in, k_in, v_in), dtype=np.float32)[0, :, 0]
+            out = np.swapaxes(out_sharded, 0, 1).reshape(batch, seq_len, 4, head_dim)
+            assert not (ipc.races is not None and ipc.races.races_found), (
+                f"Interpret race (unpadded_kv={unpadded_kv}, shard_len={shard_len}, "
+                f"pinned={pinned})"
+            )
+            assert np.all(np.isfinite(out))
+            rel_l2 = float(np.linalg.norm(out - ref) / np.linalg.norm(ref))
+            assert rel_l2 < 1e-2, (
+                f"unpadded_kv={unpadded_kv}, pinned={pinned}: rel_l2={rel_l2:.6f}"
+            )
+            outs[unpadded_kv] = out
+
+        assert np.array_equal(outs[True], outs[False]), (
+            f"Expected bit-identical output for unpadded_kv=True vs False "
+            f"(shard_len={shard_len}, pinned={pinned}, "
+            f"max_abs={np.max(np.abs(outs[True] - outs[False]))})"
+        )

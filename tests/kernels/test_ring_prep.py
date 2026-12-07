@@ -833,3 +833,119 @@ def test_ring_prep_attention_sharded_per_q_block_interpret_parity() -> None:
         assert np.all(np.isfinite(got_out))
         rel_l2 = float(np.linalg.norm(got_out - ref_out) / np.linalg.norm(ref_out))
         assert rel_l2 <= 7e-3, f"{case_name}: rel_l2={rel_l2} > 7e-3"
+
+
+def test_interpret_ring_prep_unpadded_kv_parity() -> None:
+    """CPU interpret parity for ring_prep_attention_sharded with unpadded_kv=True."""
+    if os.environ.get("_VLLM_OMNI_RING_PREP_SUBPROCESS") != "1":
+        env = os.environ.copy()
+        env["_VLLM_OMNI_RING_PREP_SUBPROCESS"] = "1"
+        env["JAX_PLATFORMS"] = "cpu"
+        env["XLA_FLAGS"] = "--xla_force_host_platform_device_count=4"
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-q",
+                f"{__file__}::test_interpret_ring_prep_unpadded_kv_parity",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        return
+
+    import jax
+    import jax.numpy as jnp
+    from jax._src.pallas.mosaic.interpret import interpret_pallas_call as ipc
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    rng = np.random.default_rng(77)
+    batch, ring_size, shard_len, heads, head_dim = 1, 4, 390, 2, 128
+    dim = heads * head_dim
+    eps = 1e-6
+    scale = head_dim**-0.5
+
+    qkv_bf16 = jnp.asarray(
+        rng.standard_normal((batch, ring_size, shard_len, 3 * dim)), dtype=jnp.bfloat16
+    )
+    wq_bf16 = jnp.asarray(rng.standard_normal((dim,)) * 0.5 + 1.0, dtype=jnp.bfloat16)
+    wk_bf16 = jnp.asarray(rng.standard_normal((dim,)) * 0.5 + 1.0, dtype=jnp.bfloat16)
+    angles = rng.uniform(-np.pi, np.pi, size=(batch, ring_size, shard_len, 64))
+    cos_bf16 = jnp.asarray(np.cos(angles), dtype=jnp.bfloat16)
+    sin_bf16 = jnp.asarray(np.sin(angles), dtype=jnp.bfloat16)
+
+    axis_names = ("batch", "ring", "uly")
+    mesh = Mesh(
+        np.asarray(jax.devices()[:ring_size]).reshape(1, ring_size, 1), axis_names
+    )
+    sharded_spec = PartitionSpec(*axis_names)
+    replicated_spec = PartitionSpec(None)
+    sharded = NamedSharding(mesh, sharded_spec)
+    replicated = NamedSharding(mesh, replicated_spec)
+
+    qkv_in = jax.device_put(jnp.swapaxes(qkv_bf16, 0, 1)[None, :, None], sharded)
+    wq_in = jax.device_put(wq_bf16, replicated)
+    wk_in = jax.device_put(wk_bf16, replicated)
+    cos_in = jax.device_put(jnp.swapaxes(cos_bf16, 0, 1)[None, :, None], sharded)
+    sin_in = jax.device_put(jnp.swapaxes(sin_bf16, 0, 1)[None, :, None], sharded)
+
+    # shard_len=390, block_q=512, block_kv=384:
+    # unpadded_kv=False -> s_pad_kv=768 (full 2*384)
+    # unpadded_kv=True  -> s_pad_kv=512 (tail_dma=128 < 384, s_out=512 < 768)
+    pinned = {
+        "block_q": 512,
+        "block_kv": 384,
+        "block_kv_compute": 384,
+        "block_q_sub": 128,
+    }
+
+    outs: dict[bool, np.ndarray] = {}
+    for unpadded_kv in (False, True):
+        pltpu.reset_tpu_interpret_mode_state()
+        fused_fn = jax.jit(
+            jax.shard_map(
+                functools.partial(
+                    ring_prep.ring_prep_attention_sharded,
+                    ring_axis="ring",
+                    axis_names=axis_names,
+                    scale=scale,
+                    eps_q=eps,
+                    eps_k=eps,
+                    head_dim=head_dim,
+                    use_fixed_m=True,
+                    uniform_fixed_m=True,
+                    use_dynamic_c=True,
+                    unpadded_kv=unpadded_kv,
+                    pinned=pinned,
+                    interpret=pltpu.InterpretParams(detect_races=True),
+                ),
+                mesh=mesh,
+                in_specs=(
+                    sharded_spec,
+                    replicated_spec,
+                    replicated_spec,
+                    sharded_spec,
+                    sharded_spec,
+                ),
+                out_specs=sharded_spec,
+                check_vma=False,
+            )
+        )
+        got = np.asarray(
+            fused_fn(qkv_in, wq_in, wk_in, cos_in, sin_in), dtype=np.float32
+        )
+        assert not (ipc.races is not None and ipc.races.races_found), (
+            f"Interpret race (unpadded_kv={unpadded_kv})"
+        )
+        assert np.all(np.isfinite(got))
+        outs[unpadded_kv] = got
+
+    assert np.array_equal(outs[True], outs[False]), (
+        f"Expected bit-identical ring_prep output for unpadded_kv=True vs False "
+        f"(max_abs={np.max(np.abs(outs[True] - outs[False]))})"
+    )
