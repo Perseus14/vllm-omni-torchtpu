@@ -915,12 +915,19 @@ def _ring_attention_kernel(
                 qsl = pl.ds(qs, q_sub)
                 q_blk = i * n_q + c
                 is_fixed_c = mk_ref[1, h, q_blk] > 0.5
-                qk = lax.dot_general(
-                    k_blk, q_ref[qsl, :], NT_DIM_NUMBERS, preferred_element_type=float32
-                )
 
+                # Compute qk inside each mutually-exclusive @pl.when branch so
+                # Mosaic never keeps the full (bkv_compute, q_sub) f32 tile
+                # live across branch boundaries (which would spill ~42 MiB to
+                # VMEM at Wan2.2 720p).
                 @pl.when(is_fixed_c)
                 def _do_fixed() -> None:
+                    qk = lax.dot_general(
+                        k_blk,
+                        q_ref[qsl, :],
+                        NT_DIM_NUMBERS,
+                        preferred_element_type=float32,
+                    )
                     l_prev, o_prev = _fixed_inner(
                         qk,
                         v_chunk,
@@ -934,6 +941,12 @@ def _ring_attention_kernel(
                 @pl.when(jnp.logical_not(is_fixed_c))
                 def _do_online() -> None:
                     assert m_scratch_ref is not None
+                    qk = lax.dot_general(
+                        k_blk,
+                        q_ref[qsl, :],
+                        NT_DIM_NUMBERS,
+                        preferred_element_type=float32,
+                    )
                     m_prev, l_prev, o_prev = _online_inner(
                         qk,
                         v_chunk,
