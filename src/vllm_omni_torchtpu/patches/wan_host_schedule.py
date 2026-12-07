@@ -38,15 +38,17 @@ forward, in ``patches._wrap_fresh_timestep``.
 from __future__ import annotations
 
 import importlib
+import inspect
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
-from diffusers.schedulers.scheduling_utils import SchedulerOutput
-from diffusers.utils import deprecate
 from vllm_torchtpu.envs import env_bool
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
+
+if TYPE_CHECKING:
+    from diffusers.schedulers.scheduling_utils import SchedulerOutput
 
 logger = init_logger(__name__)
 
@@ -55,6 +57,30 @@ _HOST_SCHEDULE_PATCHED = "_tpu_wan_host_schedule_patched"
 _WAN_HOST_SCHEDULE_PIPELINE_MODULES = (
     "vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2",
     "vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2_s2v",
+)
+_EXPECTED_SET_TIMESTEPS_PARAMS = (
+    "self",
+    "num_inference_steps",
+    "device",
+    "sigmas",
+    "mu",
+    "shift",
+)
+_EXPECTED_STEP_PARAMS = (
+    "self",
+    "model_output",
+    "timestep",
+    "sample",
+    "return_dict",
+    "generator",
+)
+_EXPECTED_SCHEDULER_ATTRS = (
+    "set_timesteps",
+    "step",
+    "_init_step_index",
+    "step_index",
+    "multistep_uni_p_bh_update",
+    "multistep_uni_c_bh_update",
 )
 
 
@@ -105,7 +131,8 @@ def _compute_unipc_bh_scalars(
         lambda_si = torch.log(alpha_si) - torch.log(sigma_si)
         rks_list.append((lambda_si - lambda_s0) / h)
 
-    rks = torch.stack([*rks_list, torch.ones_like(h)]).to(torch.get_default_dtype())
+    solve_dtype = torch.promote_types(h.dtype, torch.get_default_dtype())
+    rks = torch.stack([*rks_list, torch.ones_like(h)]).to(solve_dtype)
 
     hh = -h if predict_x0 else h
     h_phi_1 = torch.expm1(hh)
@@ -128,7 +155,7 @@ def _compute_unipc_bh_scalars(
         h_phi_k = h_phi_k / hh - 1 / factorial_i
 
     r_mat = torch.stack(r_rows)
-    b_vec = torch.stack(b_list).to(torch.get_default_dtype())
+    b_vec = torch.stack(b_list).to(solve_dtype)
 
     if is_corrector:
         if order == 1:
@@ -364,6 +391,8 @@ def _unipc_bh_update_no_sync(
         model_t = None
 
     if timestep_arg is not None:
+        from diffusers.utils import deprecate
+
         dep_name = "this_timestep" if is_corrector else "prev_timestep"
         deprecate(
             dep_name,
@@ -400,6 +429,7 @@ def _unipc_bh_update_no_sync(
 
 def _make_host_unipc_cls(base_cls: type) -> type:
     """Create the Wan host-resident + precomputed-constant UniPC subclass."""
+    from diffusers.schedulers.scheduling_utils import SchedulerOutput
 
     class _WanHostFlowUniPCMultistepScheduler(base_cls):  # type: ignore[valid-type, misc]
         def set_timesteps(
@@ -608,6 +638,44 @@ def _make_host_unipc_cls(base_cls: type) -> type:
     return _WanHostFlowUniPCMultistepScheduler
 
 
+def _check_upstream_unipc_contract(base_cls: type) -> bool:
+    """Return True if ``FlowUniPCMultistepScheduler`` matches 0.32.0rc1."""
+    for attr in _EXPECTED_SCHEDULER_ATTRS:
+        if not hasattr(base_cls, attr):
+            logger.warning(
+                "Skipping TPU patch apply_wan_host_schedule_patch: "
+                "FlowUniPCMultistepScheduler.%s missing (drifted from 0.32.0rc1).",
+                attr,
+            )
+            return False
+
+    for method_name, expected_params in (
+        ("set_timesteps", _EXPECTED_SET_TIMESTEPS_PARAMS),
+        ("step", _EXPECTED_STEP_PARAMS),
+    ):
+        method = getattr(base_cls, method_name)
+        if not callable(method):
+            logger.warning(
+                "Skipping TPU patch apply_wan_host_schedule_patch: "
+                "FlowUniPCMultistepScheduler.%s is not callable.",
+                method_name,
+            )
+            return False
+        params = tuple(inspect.signature(method).parameters)
+        if params != expected_params:
+            logger.warning(
+                "Skipping TPU patch apply_wan_host_schedule_patch: "
+                "FlowUniPCMultistepScheduler.%s drifted from 0.32.0rc1 "
+                "(parameters %s, expected %s).",
+                method_name,
+                params,
+                expected_params,
+            )
+            return False
+
+    return True
+
+
 def apply_wan_host_schedule_patch() -> bool:
     """Install host-resident UniPC schedule and precomputed B(h) step constants."""
     if not env_bool(ENV, False)():
@@ -616,6 +684,9 @@ def apply_wan_host_schedule_patch() -> bool:
     from vllm_omni.diffusion.models.schedulers.scheduling_flow_unipc_multistep import (
         FlowUniPCMultistepScheduler,
     )
+
+    if not _check_upstream_unipc_contract(FlowUniPCMultistepScheduler):
+        return False
 
     modules = [
         importlib.import_module(module_name)
