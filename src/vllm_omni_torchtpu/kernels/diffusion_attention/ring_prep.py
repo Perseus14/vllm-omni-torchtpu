@@ -501,6 +501,7 @@ def ring_prep_attention_sharded(
     uniform_fixed_m: bool = False,
     use_dynamic_c: bool = False,
     per_q_block: bool = False,
+    hybrid_deferred: bool | None = None,
     pinned: Mapping[str, Any] | None = None,
     block_rows: int | None = None,
     interpret: Any = False,
@@ -619,6 +620,7 @@ def ring_prep_attention_sharded(
         fixed_m_recenter=recenter,
         lead_axes=lead_axes,
         per_q_block=per_q_block,
+        hybrid_deferred=hybrid_deferred,
         all_fixed=all_fixed,
         interpret=interpret,
     )

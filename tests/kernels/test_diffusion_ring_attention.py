@@ -833,3 +833,126 @@ def test_ring4_interpret_per_q_block_mixed_uniform_and_v_ok() -> None:
             assert rel_l2 < 1e-2, (
                 f"case={case_name}, pinned={pinned}: rel_l2={rel_l2:.6f}"
             )
+
+
+def test_ring4_interpret_hybrid_deferred_matches_baseline() -> None:
+    import jax
+    import jax.numpy as jnp
+    from jax._src.pallas.mosaic.interpret import interpret_pallas_call as ipc
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    cpu_devices = jax.devices("cpu")
+    if len(cpu_devices) < 4:
+        xla_flags = " ".join(
+            tok
+            for tok in os.environ.get("XLA_FLAGS", "").split()
+            if not tok.startswith("--xla_force_host_platform_device_count=")
+        )
+        env = {
+            **os.environ,
+            "JAX_PLATFORMS": "cpu",
+            "XLA_FLAGS": (
+                f"{xla_flags} --xla_force_host_platform_device_count=8".strip()
+            ),
+        }
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "--noconftest",
+                (
+                    f"{os.path.abspath(__file__)}"
+                    "::test_ring4_interpret_hybrid_deferred_matches_baseline"
+                ),
+                "-q",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+        return
+
+    rng = np.random.default_rng(2026)
+    ring_size, batch, shard_len, head_dim = 4, 1, 300, 128
+    seq_len = ring_size * shard_len
+    scale = head_dim**-0.5
+
+    axis_names = ("batch", "ring", "uly")
+    mesh = Mesh(
+        np.asarray(cpu_devices[:ring_size]).reshape(1, ring_size, 1), axis_names
+    )
+    spec = PartitionSpec(*axis_names)
+    sharding = NamedSharding(mesh, spec)
+
+    q_np = rng.standard_normal((batch, seq_len, 4, head_dim), dtype=np.float32)
+    # Force head 3 to fail fixed-m (hybrid fallback) while heads 0..2 stay fixed-m.
+    q_np[0, :128, 3, :] *= 20.0
+    k_np = rng.standard_normal((batch, seq_len, 4, head_dim), dtype=np.float32)
+    v_np = rng.standard_normal((batch, seq_len, 4, head_dim), dtype=np.float32)
+
+    q_bf16 = jnp.asarray(q_np, dtype=jnp.bfloat16)
+    k_bf16 = jnp.asarray(k_np, dtype=jnp.bfloat16)
+    v_bf16 = jnp.asarray(v_np, dtype=jnp.bfloat16)
+    ref = _fp32_attention_reference(q_bf16, k_bf16, v_bf16, scale)
+
+    def _put(x: object) -> object:
+        reshaped = jnp.swapaxes(
+            jnp.asarray(x).reshape(batch, ring_size, shard_len, 4, head_dim), 0, 1
+        )
+        return jax.device_put(reshaped[None, :, None, :, :, :, :], sharding)
+
+    q_in, k_in, v_in = _put(q_bf16), _put(k_bf16), _put(v_bf16)
+    pinned = {
+        "block_q": 384,
+        "block_kv": 256,
+        "block_kv_compute": 256,
+        "block_kv_compute_in": 128,
+        "block_q_sub": 128,
+    }
+
+    for per_q_block in (False, True):
+        outs: dict[bool, np.ndarray] = {}
+        for hybrid_deferred in (False, True):
+            pltpu.reset_tpu_interpret_mode_state()
+            fn = jax.jit(
+                jax.shard_map(
+                    functools.partial(
+                        ring_kernel.ring_attention_sharded,
+                        ring_axis="ring",
+                        axis_names=axis_names,
+                        scale=scale,
+                        use_fixed_m=True,
+                        uniform_fixed_m=True,
+                        use_dynamic_c=True,
+                        per_q_block=per_q_block,
+                        hybrid_deferred=hybrid_deferred,
+                        pinned=pinned,
+                        interpret=pltpu.InterpretParams(detect_races=True),
+                    ),
+                    mesh=mesh,
+                    in_specs=(spec, spec, spec),
+                    out_specs=spec,
+                    check_vma=False,
+                )
+            )
+            out_sharded = np.asarray(fn(q_in, k_in, v_in), dtype=np.float32)[0, :, 0]
+            out = np.swapaxes(out_sharded, 0, 1).reshape(batch, seq_len, 4, head_dim)
+            assert not (ipc.races is not None and ipc.races.races_found), (
+                f"Interpret race (per_q_block={per_q_block}, "
+                f"hybrid_deferred={hybrid_deferred})"
+            )
+            assert np.all(np.isfinite(out))
+            rel_ref = float(np.linalg.norm(out - ref) / np.linalg.norm(ref))
+            assert rel_ref < 1e-2, f"rel_ref={rel_ref:.6f}"
+            outs[hybrid_deferred] = out
+
+        diff_l2 = float(
+            np.linalg.norm(outs[True] - outs[False]) / np.linalg.norm(outs[False])
+        )
+        assert diff_l2 < 1e-5, (
+            f"per_q_block={per_q_block}: deferred vs baseline diff_l2={diff_l2:.3e}"
+        )

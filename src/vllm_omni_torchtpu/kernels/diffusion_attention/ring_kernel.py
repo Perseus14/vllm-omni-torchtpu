@@ -19,6 +19,7 @@
 
 import functools
 import math
+import os
 from collections.abc import Mapping
 from typing import Any, NamedTuple
 
@@ -49,6 +50,13 @@ _DEFAULT_BLOCK_KV = 2048
 _UNTUNED_VMEM_BUDGET = 56 * 2**20
 _V7X_VMEM_CAP_BYTES = int(63.94 * 2**20)
 _HYBRID_RAGGED_SCORE_LIMIT = 8_700_000
+_HYBRID_DEFERRED_ENV = "VLLM_OMNI_RING_HYBRID_DEFERRED"
+
+
+def _env_hybrid_deferred() -> bool:
+    val = os.environ.get(_HYBRID_DEFERRED_ENV, "").strip().lower()
+    return val in ("1", "true", "yes", "on")
+
 
 # Tuned (block_q, block_kv, block_kv_compute, block_q_sub) tiles on TPU v7x
 # keyed by (ring_size, shard_len).
@@ -541,6 +549,7 @@ class Blocks(NamedTuple):
         use_fixed_m: bool = False,
         uniform_fixed_m: bool = False,
         per_q_block: bool = False,
+        hybrid_deferred: bool | None = None,
         mk: Any = None,
         fixed_m_recenter: float = FIXED_M_RECENTER,
         enable_cost_estimate: bool | None = None,
@@ -574,6 +583,7 @@ class Blocks(NamedTuple):
             use_fixed_m=use_fixed_m,
             uniform_fixed_m=uniform_fixed_m,
             per_q_block=per_q_block,
+            hybrid_deferred=hybrid_deferred,
             mk=mk,
             fixed_m_recenter=fixed_m_recenter,
             enable_cost_estimate=enable_cost_estimate,
@@ -610,6 +620,7 @@ def _ring_attention_kernel(
     use_fixed_m: bool,
     uniform_fixed_m: bool = False,
     per_q_block: bool = False,
+    hybrid_deferred: bool = False,
     fixed_m_recenter: float = FIXED_M_RECENTER,
     q_sub: int,
     axis_names: tuple[str, ...],
@@ -928,15 +939,24 @@ def _ring_attention_kernel(
                         NT_DIM_NUMBERS,
                         preferred_element_type=float32,
                     )
-                    l_prev, o_prev = _fixed_inner(
-                        qk,
-                        v_chunk,
-                        mk_ref[0, h, q_blk],
-                        l_scratch_ref[:, qsl],
-                        o_scratch_ref[:, qsl],
-                    )
-                    l_scratch_ref[:, qsl] = l_prev
-                    o_scratch_ref[:, qsl] = o_prev
+                    if hybrid_deferred:
+                        l_curr, o_curr = _fixed_inner_deferred(
+                            qk,
+                            v_chunk,
+                            mk_ref[0, h, q_blk],
+                        )
+                        l_scratch_ref[:, qsl] = l_scratch_ref[:, qsl] + l_curr
+                        o_scratch_ref[:, qsl] = o_scratch_ref[:, qsl] + o_curr
+                    else:
+                        l_prev, o_prev = _fixed_inner(
+                            qk,
+                            v_chunk,
+                            mk_ref[0, h, q_blk],
+                            l_scratch_ref[:, qsl],
+                            o_scratch_ref[:, qsl],
+                        )
+                        l_scratch_ref[:, qsl] = l_prev
+                        o_scratch_ref[:, qsl] = o_prev
 
                 @pl.when(jnp.logical_not(is_fixed_c))
                 def _do_online() -> None:
@@ -967,7 +987,7 @@ def _ring_attention_kernel(
                 k_blk, q_ref[qsl, :], NT_DIM_NUMBERS, preferred_element_type=float32
             )
             if fixed:
-                if fixed_only:
+                if fixed_only or hybrid_deferred:
                     l_curr, o_curr = _fixed_inner_deferred(qk, v_chunk, _m_fixed())
                     l_scratch_ref[:, qsl] = l_scratch_ref[:, qsl] + l_curr
                     o_scratch_ref[:, qsl] = o_scratch_ref[:, qsl] + o_curr
@@ -1002,9 +1022,11 @@ def _ring_attention_kernel(
     def compute_body_online(kv_compute_index: Any, _: Any) -> None:
         _step(kv_compute_index * bkv_compute, bkv_compute, False)
 
+    unroll_single = fixed_only or hybrid_deferred
+
     def _run_full(fixed: bool) -> None:
         n_iters = bkv // bkv_compute
-        if fixed_only and n_iters == 1:
+        if unroll_single and n_iters == 1:
             _step(0, bkv_compute, fixed)
         else:
             body = compute_body_fixed if fixed else compute_body_online
@@ -1013,7 +1035,7 @@ def _ring_attention_kernel(
     def _run_tail(fixed: bool) -> None:
         body = compute_body_fixed if fixed else compute_body_online
         if kv_seq_len % bkv == 0:
-            if fixed_only:
+            if unroll_single:
                 _run_full(fixed)
             else:
                 lax.fori_loop(0, bkv // bkv_compute, body, None)
@@ -1021,12 +1043,12 @@ def _ring_attention_kernel(
         remain = kv_seq_len % bkv
         iter_num = (remain + bkv_compute - 1) // bkv_compute
         if remain % bkv_compute == 0:
-            if fixed_only and iter_num == 1:
+            if unroll_single and iter_num == 1:
                 _step(0, bkv_compute, fixed)
             else:
                 lax.fori_loop(0, iter_num, body, None)
         else:
-            if fixed_only and iter_num == 2:
+            if unroll_single and iter_num == 2:
                 _step(0, bkv_compute, fixed)
             elif iter_num > 1:
                 lax.fori_loop(0, iter_num - 1, body, None)
@@ -1111,6 +1133,7 @@ def ring_attention_forward(
     use_fixed_m: bool = False,
     uniform_fixed_m: bool = False,
     per_q_block: bool = False,
+    hybrid_deferred: bool | None = None,
     mk: Any = None,
     fixed_m_recenter: float = FIXED_M_RECENTER,
     vmem_limit_bytes: int | None = VMEM_LIMIT_BYTES,
@@ -1122,6 +1145,9 @@ def ring_attention_forward(
     if uniform_fixed_m and not use_fixed_m:
         raise ValueError("uniform_fixed_m requires use_fixed_m")
     fixed_only = bool(use_fixed_m and uniform_fixed_m)
+    resolved_hybrid_deferred = (
+        _env_hybrid_deferred() if hybrid_deferred is None else bool(hybrid_deferred)
+    )
     if enable_cost_estimate is None:
         enable_cost_estimate = fixed_only
 
@@ -1234,6 +1260,7 @@ def ring_attention_forward(
             use_fixed_m=use_fixed_m,
             uniform_fixed_m=fixed_only,
             per_q_block=per_q_block,
+            hybrid_deferred=resolved_hybrid_deferred,
             fixed_m_recenter=fixed_m_recenter,
             q_sub=q_sub,
             axis_names=tuple(axis_names),
@@ -1288,6 +1315,7 @@ def _launch_ring_blocks(
     fixed_m_recenter: float,
     lead_axes: tuple[int, ...],
     per_q_block: bool = False,
+    hybrid_deferred: bool | None = None,
     all_fixed: Any = None,
     interpret: Any = False,
 ) -> Any:
@@ -1304,6 +1332,7 @@ def _launch_ring_blocks(
             use_fixed_m=use_fixed_m,
             uniform_fixed_m=uniform,
             per_q_block=per_q_block,
+            hybrid_deferred=hybrid_deferred,
             mk=mk_in,
             fixed_m_recenter=fixed_m_recenter,
             seq_len=shard_len,
@@ -1335,6 +1364,7 @@ def ring_attention_sharded(
     uniform_fixed_m: bool = False,
     use_dynamic_c: bool = False,
     per_q_block: bool = False,
+    hybrid_deferred: bool | None = None,
     pinned: Mapping[str, Any] | None = None,
     interpret: Any = False,
 ) -> Any:
@@ -1432,6 +1462,7 @@ def ring_attention_sharded(
         fixed_m_recenter=recenter,
         lead_axes=lead_axes,
         per_q_block=per_q_block,
+        hybrid_deferred=hybrid_deferred,
         all_fixed=all_fixed,
         interpret=interpret,
     )
