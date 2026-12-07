@@ -147,6 +147,8 @@ def apply_omni_general_plugin_patches() -> None:
     """
     _patch_diffusion_startup_warmup_sync()
     _patch_diffusion_output_wait_device_ready()
+
+
 def _patch_diffusion_ipc_cpu_pack() -> None:
     # -------------------------------------------------------------------------
     # Upstream torch_tpu Root Cause Tracking:
