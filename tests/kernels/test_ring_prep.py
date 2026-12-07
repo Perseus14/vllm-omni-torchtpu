@@ -542,3 +542,294 @@ def test_ring_prep_attention_sharded_interpret_matches_stock_ring() -> None:
             assert rel_l2 <= 7e-3, (
                 f"rel_l2={rel_l2} > 7e-3 (pinned={pinned}, use_fixed_m={use_fixed_m})"
             )
+
+
+@pytest.mark.parametrize(
+    "batch,seq_len,heads,s_pad_q,s_pad_kv,block_rows,q_block_size",
+    [
+        # block_rows=256 with q_block_size=128 exercises 128-row sub-chunking
+        # (matching Wan 2.2's block_rows=256 with q_sub=3200 % 256 == 128).
+        (2, 310, 4, 384, 512, 256, 128),
+        # block_rows=128 with unaligned tail + s_pad_q > s_pad_kv.
+        (1, 310, 6, 384, 256, 128, 128),
+        # block_rows=256 with q_block_size=256 + pure pad blocks.
+        (2, 310, 4, 512, 768, 256, 256),
+    ],
+)
+def test_qk_norm_rope_ring_prep_per_q_block_interpret_parity(
+    batch: int,
+    seq_len: int,
+    heads: int,
+    s_pad_q: int,
+    s_pad_kv: int,
+    block_rows: int,
+    q_block_size: int,
+) -> None:
+    import jax
+    import jax.numpy as jnp
+    from jax._src.pallas.mosaic.interpret import interpret_pallas_call as ipc
+    from jax.experimental.pallas import tpu as pltpu
+
+    from vllm_omni_torchtpu.kernels.diffusion_attention import ring_kernel
+
+    head_dim = 128
+    dim = heads * head_dim
+    eps_q, eps_k = 1e-6, 1e-5
+    score_scale = (head_dim**-0.5) * ring_kernel.LOG2_E
+
+    kx, kw, kp = jax.random.split(jax.random.PRNGKey(123), 3)
+    qkv = (3.0 * jax.random.normal(kx, (batch, seq_len, 3 * dim))).astype(jnp.bfloat16)
+    # Plant a distinct V peak in the real rows to verify v_max_sq tracking.
+    qkv = qkv.at[0, seq_len - 1, 2 * dim + 3].set(jnp.bfloat16(17.5))
+    wq = (1.0 + 0.1 * jax.random.normal(kw, (dim,))).astype(jnp.bfloat16)
+    wk = (1.0 + 0.1 * jax.random.normal(kp, (dim,))).astype(jnp.bfloat16)
+    pos = jax.random.randint(kp, (1, seq_len, 1), 0, 64).astype(jnp.float32)
+    freqs = 1.0 / 10000 ** (jnp.arange(0, head_dim, 2) / head_dim)
+    cos_half = jnp.cos(pos * freqs).astype(jnp.bfloat16)
+    sin_half = jnp.sin(pos * freqs).astype(jnp.bfloat16)
+
+    pltpu.reset_tpu_interpret_mode_state()
+    q_out, k_out, v_out, qn_max_sq, kn_max_sq, v_max_sq = (
+        ring_prep.qk_norm_rope_ring_prep(
+            qkv,
+            wq,
+            wk,
+            jnp.repeat(cos_half, 2, axis=-1),
+            jnp.repeat(sin_half, 2, axis=-1),
+            eps_q=eps_q,
+            eps_k=eps_k,
+            head_dim=head_dim,
+            s_pad_q=s_pad_q,
+            s_pad_kv=s_pad_kv,
+            score_scale=score_scale,
+            block_rows=block_rows,
+            per_q_block=True,
+            q_block_size=q_block_size,
+            interpret=pltpu.InterpretParams(detect_races=True),
+        )
+    )
+    assert not (ipc.races is not None and ipc.races.races_found)
+
+    num_q_blocks = s_pad_q // q_block_size
+    assert qn_max_sq.shape == (heads, num_q_blocks)
+    assert kn_max_sq.shape == (heads,)
+    assert v_max_sq.shape == ()
+
+    # Exact parity against reference computed directly on q_out / k_out / v_out.
+    ref_qn_sq = np.asarray(
+        ring_kernel.max_row_norm_sq_per_q_block(q_out[:, :, :s_pad_q, :], q_block_size),
+        dtype=np.float32,
+    )
+    ref_kn_sq = np.asarray(
+        ring_kernel.max_row_norm_sq_per_head(k_out[:, :, :seq_len, :], seq_axis=2),
+        dtype=np.float32,
+    )
+    ref_v_max_sq = float(
+        jnp.max(jnp.square(v_out[:, :, :seq_len, :].astype(jnp.float32)))
+    )
+    np.testing.assert_allclose(
+        np.asarray(qn_max_sq, dtype=np.float32), ref_qn_sq, rtol=1e-5, atol=1e-5
+    )
+    np.testing.assert_allclose(
+        np.asarray(kn_max_sq, dtype=np.float32), ref_kn_sq, rtol=1e-5, atol=1e-5
+    )
+    np.testing.assert_allclose(float(v_max_sq), ref_v_max_sq, rtol=1e-5, atol=1e-5)
+
+
+def test_ring_prep_attention_sharded_per_q_block_interpret_parity() -> None:
+    import jax
+
+    cpu_devices = jax.devices("cpu")
+    if len(cpu_devices) < 4:
+        xla_flags = " ".join(
+            tok
+            for tok in os.environ.get("XLA_FLAGS", "").split()
+            if not tok.startswith("--xla_force_host_platform_device_count=")
+        )
+        env = {
+            **os.environ,
+            "JAX_PLATFORMS": "cpu",
+            "XLA_FLAGS": (
+                f"{xla_flags} --xla_force_host_platform_device_count=8".strip()
+            ),
+        }
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "--noconftest",
+                (
+                    f"{os.path.abspath(__file__)}"
+                    "::test_ring_prep_attention_sharded_per_q_block_interpret_parity"
+                ),
+                "-q",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+        return
+
+    import jax.numpy as jnp
+    from jax._src.pallas.mosaic.interpret import interpret_pallas_call as ipc
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    from vllm_omni_torchtpu.kernels.diffusion_attention import ring_kernel
+
+    rng = np.random.default_rng(29)
+    ring_size = 4
+    shard_len = 310
+    batch = 1
+    heads = 4
+    head_dim = 128
+    dim = heads * head_dim
+    eps = 1e-6
+    scale = head_dim**-0.5
+
+    wq_np = (1.0 + 0.1 * rng.standard_normal((dim,))).astype(np.float32)
+    wk_np = (1.0 + 0.1 * rng.standard_normal((dim,))).astype(np.float32)
+    pos = rng.integers(0, 64, size=(1, ring_size, shard_len, 1)).astype(np.float32)
+    freqs = 1.0 / 10000 ** (np.arange(0, head_dim, 2) / head_dim)
+    cos_half = jnp.asarray(np.cos(pos * freqs), dtype=jnp.bfloat16)
+    sin_half = jnp.asarray(np.sin(pos * freqs), dtype=jnp.bfloat16)
+
+    axis_names = ("batch", "ring", "uly")
+    mesh = Mesh(
+        np.asarray(cpu_devices[:ring_size]).reshape(1, ring_size, 1), axis_names
+    )
+    sharded_spec = PartitionSpec(*axis_names)
+    replicated_spec = PartitionSpec()
+    sharded = NamedSharding(mesh, sharded_spec)
+    replicated = NamedSharding(mesh, replicated_spec)
+
+    wq_bf16 = jnp.asarray(wq_np, dtype=jnp.bfloat16)
+    wk_bf16 = jnp.asarray(wk_np, dtype=jnp.bfloat16)
+    cos_in = jax.device_put(jnp.swapaxes(cos_half, 0, 1)[None, :, None], sharded)
+    sin_in = jax.device_put(jnp.swapaxes(sin_half, 0, 1)[None, :, None], sharded)
+    wq_in = jax.device_put(wq_bf16, replicated)
+    wk_in = jax.device_put(wk_bf16, replicated)
+
+    c_2 = jnp.repeat(cos_half, 2, axis=-1)
+    s_2 = jnp.repeat(sin_half, 2, axis=-1)
+    p_mat = jnp.asarray(qk_norm_rope._pair_swap(head_dim), jnp.bfloat16)
+
+    def _nr(x, w, eps_val):
+        x_heads = x.reshape(batch, ring_size, shard_len, heads, head_dim)
+        sum_sq = jnp.sum(
+            jnp.sum(jnp.square(x_heads.astype(jnp.float32)), axis=-1, keepdims=True),
+            axis=-2,
+            keepdims=True,
+        )
+        inv_rms = jax.lax.rsqrt(sum_sq * (1.0 / dim) + eps_val)
+        w_h = w.reshape(1, 1, 1, heads, head_dim).astype(jnp.float32)
+        y = (x_heads.astype(jnp.float32) * inv_rms * w_h).astype(jnp.bfloat16)
+        swapped = jnp.dot(y, p_mat, preferred_element_type=jnp.float32)
+        return (
+            y.astype(jnp.float32) * c_2[:, :, :, None, :]
+            + swapped * s_2[:, :, :, None, :]
+        ).astype(jnp.bfloat16)
+
+    pinned = {
+        "block_q": 384,
+        "block_kv": 256,
+        "block_kv_compute": 256,
+        "block_q_sub": 128,
+    }
+
+    for case_name in ("uniform_all_fixed", "v_ok_false"):
+        qkv_np = rng.standard_normal((batch, ring_size, shard_len, 3 * dim)).astype(
+            np.float32
+        )
+        if case_name == "v_ok_false":
+            qkv_np[0, 3, 10, 2 * dim + 7] = 300.0
+        qkv_bf16 = jnp.asarray(qkv_np, dtype=jnp.bfloat16)
+        qkv_in = jax.device_put(jnp.swapaxes(qkv_bf16, 0, 1)[None, :, None], sharded)
+
+        q_stock_in = jax.device_put(
+            jnp.swapaxes(_nr(qkv_bf16[..., :dim], wq_bf16, eps), 0, 1)[None, :, None],
+            sharded,
+        )
+        k_stock_in = jax.device_put(
+            jnp.swapaxes(_nr(qkv_bf16[..., dim : 2 * dim], wk_bf16, eps), 0, 1)[
+                None, :, None
+            ],
+            sharded,
+        )
+        v_stock_in = jax.device_put(
+            jnp.swapaxes(
+                qkv_bf16[..., 2 * dim :].reshape(
+                    batch, ring_size, shard_len, heads, head_dim
+                ),
+                0,
+                1,
+            )[None, :, None],
+            sharded,
+        )
+
+        stock_fn = jax.jit(
+            jax.shard_map(
+                functools.partial(
+                    ring_kernel.ring_attention_sharded,
+                    ring_axis="ring",
+                    axis_names=axis_names,
+                    scale=scale,
+                    use_fixed_m=True,
+                    uniform_fixed_m=True,
+                    per_q_block=True,
+                    pinned=pinned,
+                    interpret=pltpu.InterpretParams(detect_races=False),
+                ),
+                mesh=mesh,
+                in_specs=(sharded_spec, sharded_spec, sharded_spec),
+                out_specs=sharded_spec,
+                check_vma=False,
+            )
+        )
+        ref_out = np.asarray(
+            stock_fn(q_stock_in, k_stock_in, v_stock_in), dtype=np.float32
+        )
+
+        pltpu.reset_tpu_interpret_mode_state()
+        fused_fn = jax.jit(
+            jax.shard_map(
+                functools.partial(
+                    ring_prep.ring_prep_attention_sharded,
+                    ring_axis="ring",
+                    axis_names=axis_names,
+                    scale=scale,
+                    eps_q=eps,
+                    eps_k=eps,
+                    head_dim=head_dim,
+                    use_fixed_m=True,
+                    uniform_fixed_m=True,
+                    per_q_block=True,
+                    pinned=pinned,
+                    block_rows=256,
+                    interpret=pltpu.InterpretParams(detect_races=True),
+                ),
+                mesh=mesh,
+                in_specs=(
+                    sharded_spec,
+                    replicated_spec,
+                    replicated_spec,
+                    sharded_spec,
+                    sharded_spec,
+                ),
+                out_specs=sharded_spec,
+                check_vma=False,
+            )
+        )
+        got_out = np.asarray(
+            fused_fn(qkv_in, wq_in, wk_in, cos_in, sin_in), dtype=np.float32
+        )
+        assert not (ipc.races is not None and ipc.races.races_found), (
+            f"Interpret race ({case_name})"
+        )
+        assert got_out.shape == ref_out.shape
+        assert np.all(np.isfinite(got_out))
+        rel_l2 = float(np.linalg.norm(got_out - ref_out) / np.linalg.norm(ref_out))
+        assert rel_l2 <= 7e-3, f"{case_name}: rel_l2={rel_l2} > 7e-3"

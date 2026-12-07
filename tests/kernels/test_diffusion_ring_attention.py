@@ -561,7 +561,24 @@ with patch.dict(
     cfg = omni_attn._ring_opt_config()
     assert cfg.uniform_fixed_m is True
     assert cfg.use_dynamic_c is True
+    assert cfg.per_q_block is False
     assert omni_attn._ring_opt_suffix(cfg) == "_u1_dc1"
+
+with patch.dict(
+    os.environ,
+    {
+        "VLLM_OMNI_RING_UNIFORM": "1",
+        "VLLM_OMNI_RING_DYNAMIC_C": "1",
+        "VLLM_OMNI_RING_PER_Q_BLOCK": "1",
+    },
+):
+    cfg = omni_attn._ring_opt_config()
+    assert cfg.per_q_block is True
+    assert omni_attn._ring_opt_suffix(cfg) == "_u1_dc1_pqb1"
+
+with patch.dict(os.environ, {"VLLM_OMNI_RING_PER_Q_BLOCK": "0"}):
+    assert omni_attn._ring_opt_config() == omni_attn._RingOptConfig()
+    assert omni_attn._ring_opt_suffix(omni_attn._ring_opt_config()) == ""
 
 assert omni_attn._ring_metadata_supported(None) is True
 assert omni_attn._ring_metadata_supported(SimpleNamespace(extra={})) is True
@@ -581,3 +598,238 @@ assert (
         check=False,
     )
     assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+
+
+def test_per_q_block_operands_gate_m_b_v_ok_and_gqa() -> None:
+    import jax.numpy as jnp
+
+    recenter, safe_bound = ring_kernel.get_fixed_m_constants(75600)
+    assert (recenter, safe_bound) == (102.0, 113.0)
+
+    assert ring_kernel.fixed_m_dtype_is_safe(jnp.bfloat16, recenter) is True
+    assert ring_kernel.fixed_m_dtype_is_safe(jnp.float32, recenter) is True
+    assert ring_kernel.fixed_m_dtype_is_safe(jnp.float16, recenter) is False
+
+    # GQA 4:2 with 3 Q-blocks per head.
+    # Head 0: all eligible (exact boundary on block 2: 113^2 / 10^2 = 127.69).
+    # Head 1: single outlier on block 1 (114^2 / 10^2 = 129.96 > 127.69).
+    # Head 2: inf / nan on blocks 0, 1 -> rejected, m_B must stay finite.
+    # Head 3: all eligible with small norms.
+    mk_h_sq = jnp.array([100.0, 100.0], dtype=jnp.float32)
+    qn_max_sq = jnp.array(
+        [
+            [25.0, 100.0, 127.69],
+            [25.0, 129.96, 16.0],
+            [np.inf, np.nan, 4.0],
+            [0.0, 1.0, 9.0],
+        ],
+        dtype=jnp.float32,
+    )
+    mk = np.asarray(
+        ring_kernel.ring_fixed_m_operands_per_q_block(
+            qn_max_sq, mk_h_sq, safe_bound=safe_bound, recenter=recenter, v_ok=True
+        )
+    )
+    assert mk.shape == (2, 4, 3)
+    assert np.all(np.isfinite(mk))
+    expected_gate = np.array(
+        [
+            [1.0, 1.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 1.0, 1.0],
+        ],
+        dtype=np.float32,
+    )
+    np.testing.assert_array_equal(mk[1], expected_gate)
+    # Precomputed m_B = ceil(sqrt(bound_sq)) - recenter on eligible blocks.
+    np.testing.assert_allclose(mk[0, 0], [50.0 - 102.0, 100.0 - 102.0, 113.0 - 102.0])
+    np.testing.assert_allclose(mk[0, 1, [0, 2]], [50.0 - 102.0, 40.0 - 102.0])
+    np.testing.assert_allclose(mk[0, 2, 2], 20.0 - 102.0)
+    np.testing.assert_allclose(mk[0, 3], [0.0 - 102.0, 10.0 - 102.0, 30.0 - 102.0])
+
+    # v_ok=False forces every block onto online softmax with finite m_B.
+    mk_vfail = np.asarray(
+        ring_kernel.ring_fixed_m_operands_per_q_block(
+            qn_max_sq, mk_h_sq, safe_bound=safe_bound, recenter=recenter, v_ok=False
+        )
+    )
+    assert np.all(np.isfinite(mk_vfail))
+    np.testing.assert_array_equal(mk_vfail[1], np.zeros((4, 3), dtype=np.float32))
+
+    with pytest.raises(ValueError, match="2D"):
+        ring_kernel.ring_fixed_m_operands_per_q_block(
+            jnp.ones((4,), dtype=jnp.float32),
+            mk_h_sq,
+            safe_bound=safe_bound,
+            recenter=recenter,
+        )
+    with pytest.raises(ValueError, match="divisible"):
+        ring_kernel.ring_fixed_m_operands_per_q_block(
+            qn_max_sq,
+            jnp.ones((3,), dtype=jnp.float32),
+            safe_bound=safe_bound,
+            recenter=recenter,
+        )
+
+
+def test_ring4_interpret_per_q_block_mixed_uniform_and_v_ok() -> None:
+    import jax
+
+    cpu_devices = jax.devices("cpu")
+    if len(cpu_devices) < 4:
+        xla_flags = " ".join(
+            tok
+            for tok in os.environ.get("XLA_FLAGS", "").split()
+            if not tok.startswith("--xla_force_host_platform_device_count=")
+        )
+        env = {
+            **os.environ,
+            "JAX_PLATFORMS": "cpu",
+            "XLA_FLAGS": (
+                f"{xla_flags} --xla_force_host_platform_device_count=8".strip()
+            ),
+        }
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "--noconftest",
+                (
+                    f"{os.path.abspath(__file__)}"
+                    "::test_ring4_interpret_per_q_block_mixed_uniform_and_v_ok"
+                ),
+                "-q",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+        return
+
+    import jax.numpy as jnp
+    from jax._src.pallas.mosaic.interpret import interpret_pallas_call as ipc
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    rng = np.random.default_rng(19)
+    ring_size = 4
+    shard_len = 310
+    batch = 2
+    seq_len = ring_size * shard_len
+    head_dim = 128
+    scale = head_dim**-0.5
+
+    axis_names = ("batch", "ring", "uly")
+    mesh = Mesh(
+        np.asarray(cpu_devices[:ring_size]).reshape(1, ring_size, 1), axis_names
+    )
+    spec = PartitionSpec(*axis_names)
+    sharding = NamedSharding(mesh, spec)
+
+    def _put(x: object, heads: int) -> object:
+        reshaped = jnp.swapaxes(
+            jnp.asarray(x).reshape(batch, ring_size, shard_len, heads, head_dim), 0, 1
+        )
+        return jax.device_put(reshaped[None, :, None, :, :, :, :], sharding)
+
+    # Test both n_q > 1 (block_q=384, q_sub=128 -> 3 Q-blocks in 1 Q-pass)
+    # and n_q == 1 (block_q=256, q_sub=256 -> 2 Q-blocks across 2 Q-passes).
+    configs = [
+        {"block_q": 384, "block_kv": 256, "block_kv_compute": 256, "block_q_sub": 128},
+        {"block_q": 256, "block_kv": 128, "block_kv_compute": 128, "block_q_sub": 256},
+    ]
+
+    for pinned in configs:
+        q_sub = pinned["block_q_sub"]
+        s_pad_q = pinned["block_q"] * (
+            (shard_len + pinned["block_q"] - 1) // pinned["block_q"]
+        )
+        recenter, safe_bound = ring_kernel.get_fixed_m_constants(seq_len)
+
+        for case_name in ("uniform_all_fixed", "single_outlier_q_block", "v_ok_false"):
+            q_np = rng.standard_normal((batch, seq_len, 4, head_dim), dtype=np.float32)
+            k_np = rng.standard_normal((batch, seq_len, 2, head_dim), dtype=np.float32)
+            v_np = rng.standard_normal((batch, seq_len, 2, head_dim), dtype=np.float32)
+            if case_name == "single_outlier_q_block":
+                # Amplify ONLY Q-block 0 of head 3 on shard 0 so other Q-blocks
+                # of head 3 (and all other heads/shards) stay on fixed-m.
+                q_np[0, :q_sub, 3, :] *= 20.0
+            elif case_name == "v_ok_false":
+                # Violate |V| <= 256 on shard 2 only -> must fail closed across
+                # all ring ranks to online softmax without overflowing.
+                v_np[0, 2 * shard_len + 5, 1, 0] = 300.0
+
+            q_bf16 = jnp.asarray(q_np, dtype=jnp.bfloat16)
+            k_bf16 = jnp.asarray(k_np, dtype=jnp.bfloat16)
+            v_bf16 = jnp.asarray(v_np, dtype=jnp.bfloat16)
+
+            # Verify expected per-(head, Q-block) gate on shard 0.
+            q0_scaled = (q_bf16[:, :shard_len] * (scale * ring_kernel.LOG2_E)).astype(
+                jnp.bfloat16
+            )
+            q0_b = ring_kernel._pad_seq(
+                jnp.swapaxes(q0_scaled, 1, 2), pinned["block_q"], axis=2
+            )
+            assert q0_b.shape[2] == s_pad_q
+            qn0_sq = ring_kernel.max_row_norm_sq_per_q_block(q0_b, q_sub)
+            kn_sq = ring_kernel.max_row_norm_sq_per_head(k_bf16, seq_axis=1)
+            v_ok = bool(
+                float(jnp.max(jnp.square(v_bf16.astype(jnp.float32))))
+                <= ring_kernel.DEFAULT_MAX_V_BOUND**2
+            )
+            mk0 = np.asarray(
+                ring_kernel.ring_fixed_m_operands_per_q_block(
+                    qn0_sq, kn_sq, safe_bound=safe_bound, recenter=recenter, v_ok=v_ok
+                )
+            )
+            if case_name == "uniform_all_fixed":
+                assert v_ok is True
+                assert np.all(mk0[1] > 0.5)
+            elif case_name == "single_outlier_q_block":
+                assert v_ok is True
+                assert mk0[1, 3, 0] < 0.5
+                assert np.all(mk0[1, 3, 1:] > 0.5)
+                assert np.all(mk0[1, :3, :] > 0.5)
+            else:
+                assert v_ok is False
+                assert np.all(mk0[1] < 0.5)
+
+            ref = _fp32_attention_reference(q_bf16, k_bf16, v_bf16, scale)
+            q_in, k_in, v_in = _put(q_bf16, 4), _put(k_bf16, 2), _put(v_bf16, 2)
+
+            pltpu.reset_tpu_interpret_mode_state()
+            fn = jax.jit(
+                jax.shard_map(
+                    functools.partial(
+                        ring_kernel.ring_attention_sharded,
+                        ring_axis="ring",
+                        axis_names=axis_names,
+                        scale=scale,
+                        use_fixed_m=True,
+                        uniform_fixed_m=True,
+                        per_q_block=True,
+                        pinned=pinned,
+                        interpret=pltpu.InterpretParams(detect_races=True),
+                    ),
+                    mesh=mesh,
+                    in_specs=(spec, spec, spec),
+                    out_specs=spec,
+                    check_vma=False,
+                )
+            )
+            out_sharded = np.asarray(fn(q_in, k_in, v_in), dtype=np.float32)[0, :, 0]
+            out = np.swapaxes(out_sharded, 0, 1).reshape(batch, seq_len, 4, head_dim)
+            assert not (ipc.races is not None and ipc.races.races_found), (
+                f"Interpret race (case={case_name}, pinned={pinned})"
+            )
+            assert np.all(np.isfinite(out)), (
+                f"Non-finite output (case={case_name}, pinned={pinned})"
+            )
+            rel_l2 = float(np.linalg.norm(out - ref) / np.linalg.norm(ref))
+            assert rel_l2 < 1e-2, (
+                f"case={case_name}, pinned={pinned}: rel_l2={rel_l2:.6f}"
+            )

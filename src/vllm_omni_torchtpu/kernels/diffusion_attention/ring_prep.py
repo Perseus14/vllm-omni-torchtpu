@@ -38,12 +38,16 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_omni_torchtpu.kernels.diffusion_attention.qk_norm_rope import _pair_swap
 from vllm_omni_torchtpu.kernels.diffusion_attention.ring_kernel import (
+    DEFAULT_MAX_V_BOUND,
     FIXED_M_RECENTER,
     LOG2_E,
     Blocks,
     _launch_ring_blocks,
+    auto_block_q_sub,
+    fixed_m_dtype_is_safe,
     get_fixed_m_constants,
     ring_fixed_m_operands,
+    ring_fixed_m_operands_per_q_block,
 )
 
 _DEFAULT_BLOCK_ROWS = 256
@@ -87,10 +91,12 @@ def _ring_prep_kernel(
     block_rows: int,
     q_scale: float,
     has_pad_blocks: bool,
+    per_q_block: bool = False,
 ) -> None:
     i = pl.program_id(1)
     num_real_blocks = (seq_len + block_rows - 1) // block_rows
     need_row_mask = (seq_len % block_rows) != 0
+    sub_chunks = block_rows // _MIN_BLOCK_ROWS
 
     def _compute_real() -> None:
         cos = cos_ref[...].astype(jnp.float32)
@@ -108,6 +114,11 @@ def _ring_prep_kernel(
             valid_col = None
 
         lane_norm = jax.lax.broadcasted_iota(jnp.int32, (8, head_pad), 1)
+        sublane_norm = (
+            jax.lax.broadcasted_iota(jnp.int32, (8, head_pad), 0)
+            if per_q_block
+            else None
+        )
 
         def _emit_norm_rope_branch(
             x_ref: Any,
@@ -117,7 +128,9 @@ def _ring_prep_kernel(
             *,
             eps: float,
             scale_val: float,
-        ) -> None:
+            split_128: bool = False,
+            write_norm: bool = True,
+        ) -> Any:
             sum_sq = sum(
                 jnp.sum(jnp.square(x_ref[:, sl].astype(jnp.float32)), -1, keepdims=True)
                 for sl in heads
@@ -125,7 +138,10 @@ def _ring_prep_kernel(
             inv_rms = jax.lax.rsqrt(sum_sq * inv_dim + eps)
             scale_bf16 = jnp.asarray(scale_val, dtype=out_ref.dtype)
             zero_tile = jnp.zeros((block_rows, head_dim), dtype=out_ref.dtype)
-            head_maxes = []
+            if split_128 and sub_chunks > 1:
+                head_chunk_maxes: list[list[Any]] = [[] for _ in range(sub_chunks)]
+            else:
+                head_maxes: list[Any] = []
             for h_idx, sl in enumerate(heads):
                 x_h = x_ref[:, sl].astype(jnp.float32)
                 y_h = (x_h * inv_rms * w_ref[:, sl].astype(jnp.float32)).astype(
@@ -137,35 +153,98 @@ def _ring_prep_kernel(
                 rot = (y_h.astype(jnp.float32) * cos + swapped * sin).astype(
                     out_ref.dtype
                 )
-                row_sq = jnp.sum(jnp.square(rot.astype(jnp.float32)), -1, keepdims=True)
-                if valid_col is not None:
-                    row_sq = jnp.where(valid_col, row_sq, 0.0)
-                head_maxes.append(jnp.max(row_sq))
                 out_tile = (rot * scale_bf16) if scale_val != 1.0 else rot
                 if valid_col is not None:
                     out_tile = jnp.where(valid_col, out_tile, zero_tile)
                 out_ref[h_idx, :, :] = out_tile
-            norm_acc = jnp.zeros((8, head_pad), dtype=jnp.float32)
-            for h_idx, hm in enumerate(head_maxes):
-                norm_acc = jnp.where(
-                    lane_norm == h_idx, jnp.broadcast_to(hm, (8, head_pad)), norm_acc
-                )
-            norm_max_ref[...] = norm_acc
+                if split_128:
+                    # Measure squared row norms on the exact scaled/masked output
+                    # tile fed to ring attention so Cauchy-Schwarz bounds match
+                    # without bf16 scale-rounding drift.
+                    row_sq = jnp.sum(
+                        jnp.square(out_tile.astype(jnp.float32)), -1, keepdims=True
+                    )
+                    if sub_chunks > 1:
+                        for sc in range(sub_chunks):
+                            sl_sc = slice(
+                                sc * _MIN_BLOCK_ROWS, (sc + 1) * _MIN_BLOCK_ROWS
+                            )
+                            head_chunk_maxes[sc].append(jnp.max(row_sq[sl_sc]))
+                    else:
+                        head_maxes.append(jnp.max(row_sq))
+                else:
+                    row_sq = jnp.sum(
+                        jnp.square(rot.astype(jnp.float32)), -1, keepdims=True
+                    )
+                    if valid_col is not None:
+                        row_sq = jnp.where(valid_col, row_sq, 0.0)
+                    head_maxes.append(jnp.max(row_sq))
+            if split_128 and sub_chunks > 1:
+                assert sublane_norm is not None
+                norm_acc = jnp.zeros((8, head_pad), dtype=jnp.float32)
+                for sc in range(sub_chunks):
+                    sc_acc = jnp.zeros((8, head_pad), dtype=jnp.float32)
+                    for h_idx, hm in enumerate(head_chunk_maxes[sc]):
+                        sc_acc = jnp.where(
+                            lane_norm == h_idx,
+                            jnp.broadcast_to(hm, (8, head_pad)),
+                            sc_acc,
+                        )
+                    norm_acc = jnp.where(sublane_norm == sc, sc_acc, norm_acc)
+            else:
+                norm_acc = jnp.zeros((8, head_pad), dtype=jnp.float32)
+                for h_idx, hm in enumerate(head_maxes):
+                    norm_acc = jnp.where(
+                        lane_norm == h_idx,
+                        jnp.broadcast_to(hm, (8, head_pad)),
+                        norm_acc,
+                    )
+            if write_norm:
+                norm_max_ref[...] = norm_acc
+            return norm_acc
 
         _emit_norm_rope_branch(
-            q_ref, wq_ref, q_out_ref, qn_max_ref, eps=eps_q, scale_val=q_scale
+            q_ref,
+            wq_ref,
+            q_out_ref,
+            qn_max_ref,
+            eps=eps_q,
+            scale_val=q_scale,
+            split_128=per_q_block,
         )
-        _emit_norm_rope_branch(
-            k_ref, wk_ref, k_out_ref, kn_max_ref, eps=eps_k, scale_val=1.0
+        kn_norm_acc = _emit_norm_rope_branch(
+            k_ref,
+            wk_ref,
+            k_out_ref,
+            kn_max_ref,
+            eps=eps_k,
+            scale_val=1.0,
+            write_norm=not per_q_block,
         )
 
         # V branch: direct head-major scatter (with tail zero-mask if needed).
+        # Under per_q_block, also track max(V^2) in VMEM with zero extra HBM
+        # reads and pack it into sublane 1 of kn_max_ref.
+        v_sq_max = jnp.asarray(0.0, dtype=jnp.float32)
         for h_idx, sl in enumerate(heads):
             if valid_col is not None:
                 v_f32 = jnp.where(valid_col, v_ref[:, sl].astype(jnp.float32), 0.0)
                 v_out_ref[h_idx, :, :] = v_f32.astype(v_out_ref.dtype)
+            elif per_q_block:
+                v_f32 = v_ref[:, sl].astype(jnp.float32)
+                v_out_ref[h_idx, :, :] = v_f32.astype(v_out_ref.dtype)
             else:
                 v_out_ref[h_idx, :, :] = v_ref[:, sl].astype(v_out_ref.dtype)
+            if per_q_block:
+                v_sq_max = jnp.maximum(v_sq_max, jnp.max(jnp.square(v_f32)))
+
+        if per_q_block:
+            assert sublane_norm is not None
+            kn_max_ref[...] = jnp.where(
+                sublane_norm == 1,
+                jnp.broadcast_to(v_sq_max, (8, head_pad)),
+                kn_norm_acc,
+            )
 
     if not has_pad_blocks:
         _compute_real()
@@ -201,8 +280,10 @@ def qk_norm_rope_ring_prep(
     s_pad_kv: int,
     score_scale: float,
     block_rows: int | None = None,
+    per_q_block: bool = False,
+    q_block_size: int | None = None,
     interpret: Any = False,
-) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+) -> tuple[jax.Array, ...]:
     """Fused q/k RMSNorm + RoPE + head-major ring prep in one Pallas kernel.
 
     Args:
@@ -215,12 +296,20 @@ def qk_norm_rope_ring_prep(
         s_pad_q, s_pad_kv: Padded sequence lengths required by ``Blocks``.
         score_scale: Attention ``softmax_scale * LOG2_E``.
         block_rows: Optional row tile size (defaults to 256 when aligned, else 128).
+        per_q_block: When ``True``, emit squared per-``(head, Q-block)`` Q norms,
+            per-head K norms, and scalar ``max(V^2)`` with zero extra HBM reads.
+        q_block_size: Q-block size (multiple of 128 dividing ``s_pad_q``),
+            required when ``per_q_block=True``.
         interpret: Pallas interpret mode argument (``False`` on TPU).
 
     Returns:
-        ``(q_out, k_out, v_out, qn_max, kn_max)`` where ``q_out, k_out, v_out``
-        have shape ``(B, H, S_out, head_dim)`` and ``qn_max, kn_max`` have shape
-        ``(H,)`` float32 (already scaled by ``score_scale`` for ``qn_max``).
+        When ``per_q_block=False``: ``(q_out, k_out, v_out, qn_max, kn_max)``
+        where ``q_out, k_out, v_out`` have shape ``(B, H, S_out, head_dim)`` and
+        ``qn_max, kn_max`` have shape ``(H,)`` float32.
+        When ``per_q_block=True``:
+        ``(q_out, k_out, v_out, qn_max_sq, kn_max_sq, v_max_sq)`` where
+        ``qn_max_sq`` has shape ``(H, s_pad_q // q_block_size)``,
+        ``kn_max_sq`` has shape ``(H,)``, and ``v_max_sq`` is scalar float32.
     """
     if qkv.ndim != 3:
         raise ValueError(f"Expected 3D qkv (B, S, 3C), got {qkv.shape}")
@@ -249,6 +338,21 @@ def qk_norm_rope_ring_prep(
     eff_block_rows = _resolve_block_rows(s_pad_q, s_pad_kv, block_rows)
     if eff_block_rows % 128 != 0:
         raise ValueError(f"block_rows ({eff_block_rows}) must be a multiple of 128")
+    if per_q_block:
+        if q_block_size is None or q_block_size <= 0 or q_block_size % 128 != 0:
+            raise ValueError(
+                "per_q_block=True requires q_block_size to be a positive multiple "
+                f"of 128, got {q_block_size}"
+            )
+        if s_pad_q % q_block_size != 0:
+            raise ValueError(
+                f"s_pad_q ({s_pad_q}) must be divisible by q_block_size "
+                f"({q_block_size})"
+            )
+        if eff_block_rows // _MIN_BLOCK_ROWS > 8:
+            raise ValueError(
+                f"per_q_block=True requires block_rows <= 1024, got {eff_block_rows}"
+            )
 
     num_real_blocks = pl.cdiv(seq_len, eff_block_rows)
     num_out_blocks = pl.cdiv(max(s_pad_q, s_pad_kv), eff_block_rows)
@@ -304,6 +408,7 @@ def qk_norm_rope_ring_prep(
             block_rows=eff_block_rows,
             q_scale=float(score_scale),
             has_pad_blocks=has_pad_blocks,
+            per_q_block=per_q_block,
         ),
         grid=(batch, num_out_blocks),
         in_specs=[
@@ -347,6 +452,29 @@ def qk_norm_rope_ring_prep(
         jnp.asarray(_pair_swap(head_dim), jnp.bfloat16),
     )
 
+    if per_q_block:
+        assert q_block_size is not None
+        sub_chunks = eff_block_rows // _MIN_BLOCK_ROWS
+        qn_sq_128 = qn_sq_blocks[:, :, :sub_chunks, :num_heads].reshape(
+            batch, num_out_blocks * sub_chunks, num_heads
+        )
+        n_128_q = s_pad_q // _MIN_BLOCK_ROWS
+        num_q_blocks = s_pad_q // q_block_size
+        chunks_per_q_block = q_block_size // _MIN_BLOCK_ROWS
+        qn_max_sq = jnp.swapaxes(
+            jnp.max(
+                qn_sq_128[:, :n_128_q, :].reshape(
+                    batch, num_q_blocks, chunks_per_q_block, num_heads
+                ),
+                axis=(0, 2),
+            ),
+            0,
+            1,
+        )
+        kn_max_sq = jnp.max(kn_sq_blocks[:, :, 0, :num_heads], axis=(0, 1))
+        v_max_sq = jnp.max(kn_sq_blocks[:, :, 1, 0])
+        return q_out, k_out, v_out, qn_max_sq, kn_max_sq, v_max_sq
+
     eff_score_scale = jnp.asarray(score_scale, qkv.dtype).astype(jnp.float32)
     qn_max = (
         jnp.sqrt(jnp.max(qn_sq_blocks[:, :, 0, :num_heads], axis=(0, 1)))
@@ -372,6 +500,7 @@ def ring_prep_attention_sharded(
     use_fixed_m: bool = True,
     uniform_fixed_m: bool = False,
     use_dynamic_c: bool = False,
+    per_q_block: bool = False,
     pinned: Mapping[str, Any] | None = None,
     block_rows: int | None = None,
     interpret: Any = False,
@@ -399,39 +528,78 @@ def ring_prep_attention_sharded(
 
     cos_2 = jnp.repeat(cos_s, 2, axis=-1)
     sin_2 = jnp.repeat(sin_s, 2, axis=-1)
-    q_b, k_b, v_b, qn_max, kn_max = qk_norm_rope_ring_prep(
-        qkv_s,
-        wq,
-        wk,
-        cos_2,
-        sin_2,
-        eps_q=eps_q,
-        eps_k=eps_k,
-        head_dim=head_dim,
-        s_pad_q=s_pad_q,
-        s_pad_kv=s_pad_kv,
-        score_scale=full_score_scale,
-        block_rows=block_rows,
-        interpret=interpret,
-    )
 
     recenter = FIXED_M_RECENTER
     dyn_safe_bound: float | None = None
-    if use_dynamic_c:
+    if use_dynamic_c or per_q_block:
         recenter, dyn_safe_bound = get_fixed_m_constants(shard_len * ring_size)
 
     mk = None
-    if use_fixed_m:
-        qn_max_g, kn_max_g = jax.lax.pmax((qn_max, kn_max), ring_axis)
-        if use_dynamic_c:
-            mk = ring_fixed_m_operands(
-                qn_max_g,
-                kn_max_g,
+    all_fixed: Any = None
+    if per_q_block:
+        q_sub = blocks.block_q_sub or auto_block_q_sub(blocks.block_q)
+        q_b, k_b, v_b, qn_max_sq, kn_max_sq, v_max_sq = qk_norm_rope_ring_prep(
+            qkv_s,
+            wq,
+            wk,
+            cos_2,
+            sin_2,
+            eps_q=eps_q,
+            eps_k=eps_k,
+            head_dim=head_dim,
+            s_pad_q=s_pad_q,
+            s_pad_kv=s_pad_kv,
+            score_scale=full_score_scale,
+            block_rows=block_rows,
+            per_q_block=True,
+            q_block_size=q_sub,
+            interpret=interpret,
+        )
+        if use_fixed_m:
+            assert dyn_safe_bound is not None
+            qn_head_max_sq_local = jnp.max(qn_max_sq, axis=1)
+            qn_head_max_sq_g, kn_max_sq_g, v_max_sq_g = jax.lax.pmax(
+                (qn_head_max_sq_local, kn_max_sq, v_max_sq), ring_axis
+            )
+            dtype_ok = fixed_m_dtype_is_safe(q_b.dtype, recenter)
+            v_ok = (v_max_sq_g <= DEFAULT_MAX_V_BOUND**2) & dtype_ok
+            mk = ring_fixed_m_operands_per_q_block(
+                qn_max_sq,
+                kn_max_sq_g,
                 safe_bound=dyn_safe_bound,
                 recenter=recenter,
+                v_ok=v_ok,
             )
-        else:
-            mk = ring_fixed_m_operands(qn_max_g, kn_max_g)
+            all_fixed = (
+                jnp.all((qn_head_max_sq_g * kn_max_sq_g) <= (dyn_safe_bound**2)) & v_ok
+            )
+    else:
+        q_b, k_b, v_b, qn_max, kn_max = qk_norm_rope_ring_prep(
+            qkv_s,
+            wq,
+            wk,
+            cos_2,
+            sin_2,
+            eps_q=eps_q,
+            eps_k=eps_k,
+            head_dim=head_dim,
+            s_pad_q=s_pad_q,
+            s_pad_kv=s_pad_kv,
+            score_scale=full_score_scale,
+            block_rows=block_rows,
+            interpret=interpret,
+        )
+        if use_fixed_m:
+            qn_max_g, kn_max_g = jax.lax.pmax((qn_max, kn_max), ring_axis)
+            if use_dynamic_c:
+                mk = ring_fixed_m_operands(
+                    qn_max_g,
+                    kn_max_g,
+                    safe_bound=dyn_safe_bound,
+                    recenter=recenter,
+                )
+            else:
+                mk = ring_fixed_m_operands(qn_max_g, kn_max_g)
 
     q_in = q_b[:, :, :s_pad_q, :] if q_b.shape[2] != s_pad_q else q_b
     k_in = k_b[:, :, :s_pad_kv, :] if k_b.shape[2] != s_pad_kv else k_b
@@ -450,5 +618,7 @@ def ring_prep_attention_sharded(
         mk=mk,
         fixed_m_recenter=recenter,
         lead_axes=lead_axes,
+        per_q_block=per_q_block,
+        all_fixed=all_fixed,
         interpret=interpret,
     )

@@ -257,6 +257,7 @@ def _pallas_ring_prep_attention_op(
         "use_fixed_m": use_fixed_m,
         "uniform_fixed_m": opt_cfg.uniform_fixed_m,
         "use_dynamic_c": opt_cfg.use_dynamic_c,
+        "per_q_block": opt_cfg.per_q_block,
     }
 
     def _fn(

@@ -341,12 +341,14 @@ class _RingOptConfig(NamedTuple):
 
     uniform_fixed_m: bool = False
     use_dynamic_c: bool = False
+    per_q_block: bool = False
 
 
 def _ring_opt_config() -> _RingOptConfig:
     return _RingOptConfig(
         uniform_fixed_m=env_bool("VLLM_OMNI_RING_UNIFORM", False)(),
         use_dynamic_c=env_bool("VLLM_OMNI_RING_DYNAMIC_C", False)(),
+        per_q_block=env_bool("VLLM_OMNI_RING_PER_Q_BLOCK", False)(),
     )
 
 
@@ -358,6 +360,8 @@ def _ring_opt_suffix(cfg: _RingOptConfig) -> str:
         parts.append("u1")
     if cfg.use_dynamic_c:
         parts.append("dc1")
+    if cfg.per_q_block:
+        parts.append("pqb1")
     return "_" + "_".join(parts)
 
 
@@ -387,6 +391,7 @@ def _build_pallas_ring_attention_op(
         "use_fixed_m": use_fixed_m,
         "uniform_fixed_m": opt_cfg.uniform_fixed_m,
         "use_dynamic_c": opt_cfg.use_dynamic_c,
+        "per_q_block": opt_cfg.per_q_block,
     }
 
     def _body(q: jax.Array, k: jax.Array, v: jax.Array) -> jax.Array:
