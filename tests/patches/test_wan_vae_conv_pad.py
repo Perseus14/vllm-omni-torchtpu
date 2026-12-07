@@ -74,6 +74,7 @@ def test_vae_conv_pad_apply_gated_and_idempotent(
     assert WanCausalConv3d._conv_forward is patched
 
 
+@pytest.mark.parametrize("batch", [1, 2])
 @pytest.mark.parametrize("out_channels", [3, 12, 96])
 @pytest.mark.parametrize("cached_frames", [None, 1, 2])
 @pytest.mark.parametrize("frames", [2, 3])
@@ -82,6 +83,7 @@ def test_vae_conv_pad_matches_reference(
     clean_vae_conv_pad: None,
     pad_on_cpu: None,
     monkeypatch: pytest.MonkeyPatch,
+    batch: int,
     out_channels: int,
     cached_frames: int | None,
     frames: int,
@@ -90,11 +92,11 @@ def test_vae_conv_pad_matches_reference(
     del clean_vae_conv_pad, pad_on_cpu
     torch.manual_seed(0)
     conv = WanCausalConv3d(96, out_channels, kernel_size=3, padding=1).to(dtype=dtype)
-    x = torch.randn(1, 96, frames, 8, 8, dtype=dtype)
+    x = torch.randn(batch, 96, frames, 8, 8, dtype=dtype)
     cache_x = (
         None
         if cached_frames is None
-        else torch.randn(1, 96, cached_frames, 8, 8, dtype=dtype)
+        else torch.randn(batch, 96, cached_frames, 8, 8, dtype=dtype)
     )
     with torch.inference_mode():
         ref = conv(x, cache_x=cache_x)
@@ -108,6 +110,8 @@ def test_vae_conv_pad_matches_reference(
     assert out.dtype == ref.dtype
     if out_channels == 3:
         _assert_conv_close(out, ref)
+        assert out.is_contiguous()
+        assert out.untyped_storage().nbytes() == out.numel() * out.element_size()
         assert conv._tpu_padded_weight.shape == (128, 96, 3, 3, 3)
         assert conv._tpu_padded_bias.shape == (128,)
     else:
