@@ -374,6 +374,7 @@ def _build_pallas_ring_attention_op(
     scale: float,
     use_fixed_m: bool,
     opt_cfg: _RingOptConfig,
+    real_seq_len: int | None = None,
 ):
     """Builds the torch custom op for ICI-DMA Pallas ring attention."""
     validate_ring_mesh_groups(outer_size, ring_size, uly_size)
@@ -393,6 +394,8 @@ def _build_pallas_ring_attention_op(
         "use_dynamic_c": opt_cfg.use_dynamic_c,
         "per_q_block": opt_cfg.per_q_block,
     }
+    if real_seq_len is not None:
+        ring_kwargs["real_seq_len"] = int(real_seq_len)
 
     def _body(q: jax.Array, k: jax.Array, v: jax.Array) -> jax.Array:
         if do_fuse:
@@ -447,9 +450,10 @@ def _build_pallas_ring_attention_op(
     fm_tag = "fm1" if use_fixed_m else "fm0"
     mode = "ring_ulysses_ici" if do_fuse else "ring_ici"
     suffix = _ring_opt_suffix(opt_cfg)
+    rseq_tag = f"_r{int(real_seq_len)}" if real_seq_len is not None else ""
     op_name = (
         f"pallas::diffusion_{mode}_attn_"
-        f"{outer_size}_{ring_size}_{uly_size}_{fm_tag}_{scale_hex}{suffix}"
+        f"{outer_size}_{ring_size}_{uly_size}_{fm_tag}_{scale_hex}{suffix}{rseq_tag}"
     )
     # jax_op's stub types partition specs as tuple[tuple[str, ...], ...].
     # pyrefly: ignore[no-matching-overload]
@@ -471,6 +475,7 @@ def _pallas_ring_attention_op(
     fuse_ulysses: bool,
     scale: float,
     use_fixed_m: bool,
+    real_seq_len: int | None = None,
 ):
     """Builds the env-configured torch custom op for ICI-DMA Pallas ring attention."""
     return _build_pallas_ring_attention_op(
@@ -481,6 +486,7 @@ def _pallas_ring_attention_op(
         scale,
         use_fixed_m,
         _ring_opt_config(),
+        real_seq_len,
     )
 
 
@@ -630,6 +636,18 @@ def tpu_ring_flash_attention(
         ):
             short_op = _short_2d_ring_attention_op(outer_size, ring_size, float(scale))
             return short_op(q, k, v).reshape(*query.shape[:3], value.shape[-1])
+        from vllm_omni_torchtpu.patches.wan_seq_pad import (
+            get_active_wan_real_seq_len,
+        )
+
+        active_real_seq_len = get_active_wan_real_seq_len()
+        real_seq_len = (
+            active_real_seq_len
+            if active_real_seq_len is not None
+            and not fuse
+            and active_real_seq_len < query.shape[1]
+            else None
+        )
         ring_op = _pallas_ring_attention_op(
             outer_size,
             ring_size,
@@ -637,6 +655,7 @@ def tpu_ring_flash_attention(
             fuse,
             float(scale),
             env_bool("VLLM_OMNI_RING_FIXED_M", True)(),
+            real_seq_len,
         )
         return ring_op(q, k, v).reshape(*query.shape[:3], value.shape[-1])
 

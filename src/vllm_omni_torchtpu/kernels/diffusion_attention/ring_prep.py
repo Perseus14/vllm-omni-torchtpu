@@ -279,6 +279,7 @@ def qk_norm_rope_ring_prep(
     s_pad_q: int,
     s_pad_kv: int,
     score_scale: float,
+    valid_seq_len: int | None = None,
     block_rows: int | None = None,
     per_q_block: bool = False,
     q_block_size: int | None = None,
@@ -354,7 +355,12 @@ def qk_norm_rope_ring_prep(
                 f"per_q_block=True requires block_rows <= 1024, got {eff_block_rows}"
             )
 
-    num_real_blocks = pl.cdiv(seq_len, eff_block_rows)
+    eff_seq_len = seq_len if valid_seq_len is None else int(valid_seq_len)
+    if eff_seq_len <= 0 or eff_seq_len > seq_len:
+        raise ValueError(
+            f"valid_seq_len ({eff_seq_len}) must be in (0, seq_len={seq_len}]"
+        )
+    num_real_blocks = pl.cdiv(eff_seq_len, eff_block_rows)
     num_out_blocks = pl.cdiv(max(s_pad_q, s_pad_kv), eff_block_rows)
     s_out = num_out_blocks * eff_block_rows
     has_pad_blocks = num_out_blocks > num_real_blocks
@@ -404,7 +410,7 @@ def qk_norm_rope_ring_prep(
             head_dim=head_dim,
             num_heads=num_heads,
             head_pad=head_pad,
-            seq_len=seq_len,
+            seq_len=eff_seq_len,
             block_rows=eff_block_rows,
             q_scale=float(score_scale),
             has_pad_blocks=has_pad_blocks,
@@ -501,6 +507,7 @@ def ring_prep_attention_sharded(
     uniform_fixed_m: bool = False,
     use_dynamic_c: bool = False,
     per_q_block: bool = False,
+    real_seq_len: int | None = None,
     pinned: Mapping[str, Any] | None = None,
     block_rows: int | None = None,
     interpret: Any = False,
@@ -514,17 +521,24 @@ def ring_prep_attention_sharded(
 
     ring_size = jax.lax.axis_size(ring_axis)
     shard_len = qkv_s.shape[1]
+    valid_seq_len = shard_len if real_seq_len is None else int(real_seq_len)
+    if valid_seq_len <= 0 or valid_seq_len > shard_len:
+        raise ValueError(
+            f"real_seq_len ({valid_seq_len}) must be in (0, shard_len={shard_len}]"
+        )
     full_score_scale = float(scale) * LOG2_E
 
     blocks = Blocks.for_shard(
-        shard_len,
+        valid_seq_len,
         ring_size,
         pinned,
         head_dim=head_dim,
         use_fixed_m=use_fixed_m,
     )
     s_pad_q = blocks.block_q * ((shard_len + blocks.block_q - 1) // blocks.block_q)
-    s_pad_kv = blocks.block_kv * ((shard_len + blocks.block_kv - 1) // blocks.block_kv)
+    s_pad_kv = blocks.block_kv * (
+        (valid_seq_len + blocks.block_kv - 1) // blocks.block_kv
+    )
 
     cos_2 = jnp.repeat(cos_s, 2, axis=-1)
     sin_2 = jnp.repeat(sin_s, 2, axis=-1)
@@ -532,7 +546,7 @@ def ring_prep_attention_sharded(
     recenter = FIXED_M_RECENTER
     dyn_safe_bound: float | None = None
     if use_dynamic_c or per_q_block:
-        recenter, dyn_safe_bound = get_fixed_m_constants(shard_len * ring_size)
+        recenter, dyn_safe_bound = get_fixed_m_constants(valid_seq_len * ring_size)
 
     mk = None
     all_fixed: Any = None
@@ -550,6 +564,7 @@ def ring_prep_attention_sharded(
             s_pad_q=s_pad_q,
             s_pad_kv=s_pad_kv,
             score_scale=full_score_scale,
+            valid_seq_len=valid_seq_len,
             block_rows=block_rows,
             per_q_block=True,
             q_block_size=q_sub,
@@ -586,6 +601,7 @@ def ring_prep_attention_sharded(
             s_pad_q=s_pad_q,
             s_pad_kv=s_pad_kv,
             score_scale=full_score_scale,
+            valid_seq_len=valid_seq_len,
             block_rows=block_rows,
             interpret=interpret,
         )
@@ -610,6 +626,7 @@ def ring_prep_attention_sharded(
         k_in,
         v_in,
         shard_len=shard_len,
+        kv_seq_len=valid_seq_len,
         ring_axis=ring_axis,
         ring_size=ring_size,
         axis_names=axis_names,

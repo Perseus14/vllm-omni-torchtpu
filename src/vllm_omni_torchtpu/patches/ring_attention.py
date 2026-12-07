@@ -222,6 +222,7 @@ def _pallas_ring_prep_attention_op(
     eps_k: float,
     use_fixed_m: bool,
     opt_cfg: Any,
+    real_seq_len: int | None = None,
 ):
     """Builds the torch custom op wrapping fused ring prep + ring attention."""
     import jax
@@ -259,6 +260,8 @@ def _pallas_ring_prep_attention_op(
         "use_dynamic_c": opt_cfg.use_dynamic_c,
         "per_q_block": opt_cfg.per_q_block,
     }
+    if real_seq_len is not None:
+        prep_kwargs["real_seq_len"] = int(real_seq_len)
 
     def _fn(
         qkv: jax.Array,
@@ -297,10 +300,11 @@ def _pallas_ring_prep_attention_op(
 
     fm_tag = "fm1" if use_fixed_m else "fm0"
     suffix = _ring_opt_suffix(opt_cfg)
+    rseq_tag = f"_r{int(real_seq_len)}" if real_seq_len is not None else ""
     op_name = (
         f"pallas::wan_ring_prep_attn_"
         f"{outer_size}_{ring_size}_{uly_size}_{fm_tag}_"
-        f"{_hex64(scale)}_{_hex64(eps_q)}_{_hex64(eps_k)}{suffix}"
+        f"{_hex64(scale)}_{_hex64(eps_q)}_{_hex64(eps_k)}{suffix}{rseq_tag}"
     )
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
@@ -424,9 +428,16 @@ def wan_self_attention_ring_prep(
     """Runs ``WanSelfAttention.forward`` with fused ring prep + ICI ring."""
     del attn_metadata
     from vllm_omni_torchtpu.attention import _ring_opt_config
+    from vllm_omni_torchtpu.patches.wan_seq_pad import get_active_wan_real_seq_len
 
     qkv, _ = attn.to_qkv(hidden_states)
     batch, seq, _ = qkv.shape
+    active_real_seq_len = get_active_wan_real_seq_len()
+    real_seq_len = (
+        active_real_seq_len
+        if active_real_seq_len is not None and active_real_seq_len < seq
+        else None
+    )
     cos, sin = rotary_emb
     cos_t = cos.reshape(1 if cos.ndim == 2 else cos.shape[0], seq, -1)
     sin_t = sin.reshape(1 if sin.ndim == 2 else sin.shape[0], seq, -1)
@@ -459,6 +470,7 @@ def wan_self_attention_ring_prep(
         float(attn.norm_k.variance_epsilon),
         use_fixed_m,
         _ring_opt_config(),
+        real_seq_len,
     )
     out = op(
         qkv.unsqueeze(0).unsqueeze(0).unsqueeze(0),

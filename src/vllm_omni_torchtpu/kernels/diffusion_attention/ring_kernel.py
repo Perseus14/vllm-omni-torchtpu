@@ -545,9 +545,11 @@ class Blocks(NamedTuple):
         fixed_m_recenter: float = FIXED_M_RECENTER,
         enable_cost_estimate: bool | None = None,
         seq_len: int | None = None,
+        kv_seq_len: int | None = None,
         interpret: Any = False,
     ) -> Any:
         shard_len = q.shape[2] if seq_len is None else seq_len
+        eff_kv_seq_len = shard_len if kv_seq_len is None else kv_seq_len
         if seq_len is None:
             q = _pad_seq(q, self.block_q, axis=2)
             k = _pad_seq(k, self.block_kv, axis=2)
@@ -567,7 +569,7 @@ class Blocks(NamedTuple):
             block_kv_compute_in=self.block_kv_compute_in,
             q_sub_block=q_sub,
             q_seq_len=shard_len,
-            kv_seq_len=shard_len,
+            kv_seq_len=eff_kv_seq_len,
             ring_axis=ring_axis,
             ring_size=ring_size,
             axis_names=axis_names,
@@ -1279,6 +1281,7 @@ def _launch_ring_blocks(
     v_b: Any,
     *,
     shard_len: int,
+    kv_seq_len: int | None = None,
     ring_axis: str,
     ring_size: int,
     axis_names: tuple[str, ...],
@@ -1307,6 +1310,7 @@ def _launch_ring_blocks(
             mk=mk_in,
             fixed_m_recenter=fixed_m_recenter,
             seq_len=shard_len,
+            kv_seq_len=kv_seq_len,
             interpret=interpret,
         )
         return jnp.expand_dims(jnp.swapaxes(out_b, 1, 2), axis=lead_axes)
@@ -1335,6 +1339,7 @@ def ring_attention_sharded(
     uniform_fixed_m: bool = False,
     use_dynamic_c: bool = False,
     per_q_block: bool = False,
+    real_seq_len: int | None = None,
     pinned: Mapping[str, Any] | None = None,
     interpret: Any = False,
 ) -> Any:
@@ -1347,11 +1352,21 @@ def ring_attention_sharded(
 
     ring_size = jax.lax.axis_size(ring_axis)
     shard_len = q_s.shape[1]
+    valid_seq_len = shard_len if real_seq_len is None else int(real_seq_len)
+    if valid_seq_len <= 0 or valid_seq_len > shard_len:
+        raise ValueError(
+            f"real_seq_len ({valid_seq_len}) must be in (0, shard_len={shard_len}]"
+        )
     head_dim = q_s.shape[-1]
     q_s = (q_s * (scale * LOG2_E)).astype(q_s.dtype)
+    if valid_seq_len < shard_len:
+        valid_mask = (jnp.arange(shard_len) < valid_seq_len)[None, :, None, None]
+        q_s = jnp.where(valid_mask, q_s, jnp.asarray(0, dtype=q_s.dtype))
+        k_s = jnp.where(valid_mask, k_s, jnp.asarray(0, dtype=k_s.dtype))
+        v_s = jnp.where(valid_mask, v_s, jnp.asarray(0, dtype=v_s.dtype))
 
     blocks = Blocks.for_shard(
-        shard_len,
+        valid_seq_len,
         ring_size,
         pinned,
         head_dim=head_dim,
@@ -1361,7 +1376,10 @@ def ring_attention_sharded(
     recenter = FIXED_M_RECENTER
     dyn_safe_bound: float | None = None
     if use_dynamic_c or per_q_block:
-        recenter, dyn_safe_bound = get_fixed_m_constants(shard_len * ring_size)
+        recenter, dyn_safe_bound = get_fixed_m_constants(valid_seq_len * ring_size)
+
+    k_valid = k_s[:, :valid_seq_len] if valid_seq_len < shard_len else k_s
+    v_valid = v_s[:, :valid_seq_len] if valid_seq_len < shard_len else v_s
 
     mk = None
     all_fixed: Any = None
@@ -1371,8 +1389,8 @@ def ring_attention_sharded(
             # does not serialize Q/K norm reductions.
             q_s, k_s = jax.lax.optimization_barrier((q_s, k_s))
         q_b = _pad_seq(jnp.swapaxes(q_s, 1, 2), blocks.block_q, axis=2)
-        k_b = _pad_seq(jnp.swapaxes(k_s, 1, 2), blocks.block_kv, axis=2)
-        v_b = _pad_seq(jnp.swapaxes(v_s, 1, 2), blocks.block_kv, axis=2)
+        k_b = _pad_seq(jnp.swapaxes(k_valid, 1, 2), blocks.block_kv, axis=2)
+        v_b = _pad_seq(jnp.swapaxes(v_valid, 1, 2), blocks.block_kv, axis=2)
         if use_fixed_m:
             assert dyn_safe_bound is not None
             q_sub = blocks.block_q_sub or auto_block_q_sub(blocks.block_q)
@@ -1414,8 +1432,8 @@ def ring_attention_sharded(
             else:
                 mk = ring_fixed_m_operands(qn_max, mk_h)
         q_b = _pad_seq(jnp.swapaxes(q_s, 1, 2), blocks.block_q, axis=2)
-        k_b = _pad_seq(jnp.swapaxes(k_s, 1, 2), blocks.block_kv, axis=2)
-        v_b = _pad_seq(jnp.swapaxes(v_s, 1, 2), blocks.block_kv, axis=2)
+        k_b = _pad_seq(jnp.swapaxes(k_valid, 1, 2), blocks.block_kv, axis=2)
+        v_b = _pad_seq(jnp.swapaxes(v_valid, 1, 2), blocks.block_kv, axis=2)
 
     return _launch_ring_blocks(
         blocks,
@@ -1423,6 +1441,7 @@ def ring_attention_sharded(
         k_b,
         v_b,
         shard_len=shard_len,
+        kv_seq_len=valid_seq_len,
         ring_axis=ring_axis,
         ring_size=ring_size,
         axis_names=axis_names,

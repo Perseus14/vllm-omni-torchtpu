@@ -53,6 +53,7 @@ from vllm_omni_torchtpu.patches.wan_output_path import (
     apply_wan_output_path_engine_patch,
     apply_wan_output_path_patch,
 )
+from vllm_omni_torchtpu.patches.wan_seq_pad import apply_wan_seq_pad_patch
 from vllm_omni_torchtpu.patches.wan_vae_conv_pad import (
     apply_wan_vae_conv_pad_patch,
 )
@@ -135,6 +136,7 @@ def apply_omni_model_specific_patches() -> None:
     apply_wan_host_schedule_patch()
     apply_wan_vae_tile_merge_patches()
     patch_wan_ffn_megakernel()
+    apply_wan_seq_pad_patch()
     apply_wan_vae_whole_patches()
 
 
