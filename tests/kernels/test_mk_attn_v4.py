@@ -323,7 +323,8 @@ def test_per_tile_mk_partial_spike_isolation():
         {"sub_q": 0, "fixed_bkv_compute": 512, "split_uk": False, "inline_tail": False},
     ],
 )
-def test_v4_branch1_fixed_parity_variants(cfg_kwargs):
+def test_v4_branch1_fixed_parity_variants(cfg_kwargs, monkeypatch):
+    monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_V4_PERSISTENT_BRANCH0", "1")
     q, k, v = _make_qkv(heads=2, seed=11)
     ref = _baseline_3d(q, k, v)
     cfg = _V4KernelConfig(
@@ -339,7 +340,6 @@ def test_v4_branch1_fixed_parity_variants(cfg_kwargs):
         fast_barrier=True,
         db_q_out=True,
         rev_d2d_safe_barrier=True,
-        persistent_branch0=True,
     )
     ip = pltpu.InterpretParams(detect_races=False)
 
