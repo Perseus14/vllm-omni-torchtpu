@@ -2338,14 +2338,56 @@ def patch_wan_mk_oproj_xattn() -> None:
         nonlocal logged_first
         if not logged_first and hidden_states.shape[1] >= 1024:
             logged_first = True
+            diag = ""
+            if not used_reva2a:
+                from vllm_omni_torchtpu import ring_ulysses_bhsd as _ru
+                from vllm_omni_torchtpu import rope as _rp
+                from vllm_omni_torchtpu.kernels.diffusion_attention import (
+                    kernel as _ak,
+                )
+
+                _o1 = _get_linear_weight_and_bias(self.attn1.to_out)
+                _lay = _ru.ring_ulysses_layout(
+                    self.attn1, hidden_states, self_attn_metadata
+                )
+                _kv = (
+                    _ru._ring_padded_kv_seq_len(
+                        hidden_states.shape[1], ring_size=_lay[1], uly_size=_lay[2]
+                    )
+                    if _lay is not None
+                    else None
+                )
+                _plan = (
+                    _ak._uly_split_plan(
+                        hidden_states.shape[1], _kv, _lay[2], self.attn1.head_dim
+                    )
+                    if _lay is not None
+                    else None
+                )
+                _can_ru = _ru.can_use_ring_ulysses_bhsd(
+                    self.attn1, hidden_states, self_attn_metadata
+                )
+                _can_rope = _rp.can_fuse_qk_norm_rope(
+                    self.attn1, hidden_states, rotary_emb
+                )
+                diag = (
+                    f" [diag: o1_wb={'ok' if _o1 is not None else 'None'}"
+                    f" to_out={type(self.attn1.to_out).__name__}"
+                    f" drop={getattr(self.attn1.dropout, 'p', None)}"
+                    f" layout={_lay}"
+                    f" can_ru={_can_ru}"
+                    f" can_rope={_can_rope}"
+                    f" plan={'ok' if _plan is not None else 'None'}]"
+                )
             logger.info(
                 "Track D first block: shape=%s used_reva2a=%s "
-                "(o1_kn=%s, mk_qkv=%s) used_to_out_res2=%s",
+                "(o1_kn=%s, mk_qkv=%s) used_to_out_res2=%s%s",
                 tuple(hidden_states.shape),
                 used_reva2a,
                 o1_kn,
                 use_mk_qkv,
                 used_to_out_res2,
+                diag,
             )
 
         norm_hidden_states = self.norm3(

@@ -1328,13 +1328,15 @@ WAN_MK_QKV_M_SUB_ENV = "VLLM_OMNI_TPU_WAN_MK_QKV_M_SUB"
 WAN_MK_QKV_WEIGHT_LAYOUT_ENV = "VLLM_OMNI_TPU_WAN_MK_QKV_WEIGHT_LAYOUT"
 _PATCHED_ATTR = "_tpu_wan_mk_qkv_patched"
 _LOGGED_MK_QKV_ACTIVE = False
-_LOGGED_MK_QKV_BYPASS = False
+_LOGGED_MK_QKV_BYPASS_REASONS: set[str] = set()
 
 
 def _log_mk_qkv_bypass(reason: str) -> bool:
-    global _LOGGED_MK_QKV_BYPASS
-    if not _LOGGED_MK_QKV_BYPASS:
-        _LOGGED_MK_QKV_BYPASS = True
+    if (
+        reason not in _LOGGED_MK_QKV_BYPASS_REASONS
+        and len(_LOGGED_MK_QKV_BYPASS_REASONS) < 8
+    ):
+        _LOGGED_MK_QKV_BYPASS_REASONS.add(reason)
         _logger.warning("Track C wan_mk_qkv bypassed: %s", reason)
     return False
 
