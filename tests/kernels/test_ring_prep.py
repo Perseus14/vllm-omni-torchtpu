@@ -833,3 +833,45 @@ def test_ring_prep_attention_sharded_per_q_block_interpret_parity() -> None:
         assert np.all(np.isfinite(got_out))
         rel_l2 = float(np.linalg.norm(got_out - ref_out) / np.linalg.norm(ref_out))
         assert rel_l2 <= 7e-3, f"{case_name}: rel_l2={rel_l2} > 7e-3"
+
+
+def test_ring_prep_track_v_max_uniform_parity() -> None:
+    import jax.numpy as jnp
+    from jax._src.pallas.mosaic.interpret import interpret_pallas_call as ipc
+    from jax.experimental.pallas import tpu as pltpu
+
+    rng = np.random.default_rng(19)
+    batch, seq_len, heads, head_dim = 1, 256, 2, 128
+    dim = heads * head_dim
+    qkv = jnp.asarray(
+        rng.standard_normal((batch, seq_len, 3 * dim)) * 0.5, dtype=jnp.bfloat16
+    )
+    qkv = qkv.at[0, 42, 2 * dim + 17].set(jnp.bfloat16(-41.5))
+    wq = jnp.asarray(rng.uniform(0.5, 1.5, (dim,)), dtype=jnp.bfloat16)
+    wk = jnp.asarray(rng.uniform(0.5, 1.5, (dim,)), dtype=jnp.bfloat16)
+    angles = rng.uniform(-np.pi, np.pi, (1, seq_len, head_dim // 2))
+    cos = jnp.asarray(np.repeat(np.cos(angles), 2, axis=-1), dtype=jnp.bfloat16)
+    sin = jnp.asarray(np.repeat(np.sin(angles), 2, axis=-1), dtype=jnp.bfloat16)
+
+    pltpu.reset_tpu_interpret_mode_state()
+    _, _, v_out, _, _, v_max_sq = ring_prep.qk_norm_rope_ring_prep(
+        qkv,
+        wq,
+        wk,
+        cos,
+        sin,
+        eps_q=1e-6,
+        eps_k=1e-6,
+        head_dim=head_dim,
+        s_pad_q=seq_len,
+        s_pad_kv=seq_len,
+        score_scale=1.0,
+        block_rows=128,
+        track_v_max=True,
+        interpret=pltpu.InterpretParams(detect_races=True),
+    )
+    assert not (ipc.races is not None and ipc.races.races_found)
+    ref_v_max_sq = float(
+        jnp.max(jnp.square(v_out[:, :, :seq_len, :].astype(jnp.float32)))
+    )
+    np.testing.assert_allclose(float(v_max_sq), ref_v_max_sq, rtol=1e-5, atol=1e-5)

@@ -23,6 +23,7 @@ selects the StableHLO SDPA lowering.
 
 import functools
 import math
+import os
 from contextlib import nullcontext
 from functools import cache as run_once
 from typing import Any, NamedTuple
@@ -45,6 +46,7 @@ from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
     ring_ulysses_flash_attention_bshd,
 )
 from vllm_omni_torchtpu.kernels.diffusion_attention.ring_kernel import (
+    DEFAULT_MAX_V_BOUND,
     ring_attention_sharded,
 )
 
@@ -342,13 +344,21 @@ class _RingOptConfig(NamedTuple):
     uniform_fixed_m: bool = False
     use_dynamic_c: bool = False
     per_q_block: bool = False
+    v_max_bound: float = DEFAULT_MAX_V_BOUND
+    fixed_step: int | None = None
 
 
 def _ring_opt_config() -> _RingOptConfig:
+    raw_vmax = os.environ.get("VLLM_OMNI_RING_VMAX_BOUND")
+    v_max_bound = float(raw_vmax) if raw_vmax else DEFAULT_MAX_V_BOUND
+    raw_step = os.environ.get("VLLM_OMNI_RING_FIXED_STEP")
+    fixed_step = int(raw_step) if raw_step and int(raw_step) > 0 else None
     return _RingOptConfig(
         uniform_fixed_m=env_bool("VLLM_OMNI_RING_UNIFORM", False)(),
         use_dynamic_c=env_bool("VLLM_OMNI_RING_DYNAMIC_C", False)(),
         per_q_block=env_bool("VLLM_OMNI_RING_PER_Q_BLOCK", False)(),
+        v_max_bound=v_max_bound,
+        fixed_step=fixed_step,
     )
 
 
@@ -362,6 +372,10 @@ def _ring_opt_suffix(cfg: _RingOptConfig) -> str:
         parts.append("dc1")
     if cfg.per_q_block:
         parts.append("pqb1")
+    if cfg.v_max_bound != DEFAULT_MAX_V_BOUND:
+        parts.append(f"vm{cfg.v_max_bound:g}".replace(".", "p"))
+    if cfg.fixed_step is not None:
+        parts.append(f"fs{cfg.fixed_step}")
     return "_" + "_".join(parts)
 
 
@@ -392,6 +406,8 @@ def _build_pallas_ring_attention_op(
         "uniform_fixed_m": opt_cfg.uniform_fixed_m,
         "use_dynamic_c": opt_cfg.use_dynamic_c,
         "per_q_block": opt_cfg.per_q_block,
+        "v_max_bound": opt_cfg.v_max_bound,
+        "fixed_step": opt_cfg.fixed_step,
     }
 
     def _body(q: jax.Array, k: jax.Array, v: jax.Array) -> jax.Array:

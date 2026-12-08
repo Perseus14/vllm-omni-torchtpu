@@ -379,6 +379,7 @@ def ring_fixed_m_operands(
     *,
     safe_bound: float | None = None,
     recenter: float | None = None,
+    v_ok: Any = True,
 ) -> Any:
     """Build the (2, heads) scalar-prefetch array for hybrid/uniform fixed-m."""
     bound = qn_max * mk_h
@@ -393,7 +394,8 @@ def ring_fixed_m_operands(
     # and heads with bound < eff_safe retain 2^(eff_safe - bound) extra |V|
     # overflow headroom.
     m = jnp.full_like(bound, float(math.floor(eff_safe)))
-    return jnp.stack([m, (bound <= eff_safe).astype(jnp.float32)])
+    v_gate = jnp.asarray(v_ok, dtype=jnp.bool_)
+    return jnp.stack([m, ((bound <= eff_safe) & v_gate).astype(jnp.float32)])
 
 
 def ring_fixed_m_operands_per_q_block(
@@ -543,6 +545,7 @@ class Blocks(NamedTuple):
         per_q_block: bool = False,
         mk: Any = None,
         fixed_m_recenter: float = FIXED_M_RECENTER,
+        fixed_step: int | None = None,
         enable_cost_estimate: bool | None = None,
         seq_len: int | None = None,
         interpret: Any = False,
@@ -576,6 +579,7 @@ class Blocks(NamedTuple):
             per_q_block=per_q_block,
             mk=mk,
             fixed_m_recenter=fixed_m_recenter,
+            fixed_step=fixed_step,
             enable_cost_estimate=enable_cost_estimate,
             interpret=interpret,
         )
@@ -611,6 +615,7 @@ def _ring_attention_kernel(
     uniform_fixed_m: bool = False,
     per_q_block: bool = False,
     fixed_m_recenter: float = FIXED_M_RECENTER,
+    fixed_step: int | None = None,
     q_sub: int,
     axis_names: tuple[str, ...],
     ring_axis: str,
@@ -874,7 +879,11 @@ def _ring_attention_kernel(
         return l_prev, o_prev
 
     def _fixed_inner_deferred(qk: Any, v_chunk: Any, m_fix: Any) -> tuple[Any, Any]:
-        step = bkv_compute_in
+        step = (
+            fixed_step
+            if (fixed_step is not None and fixed_step > 0)
+            else bkv_compute_in
+        )
         l_acc: Any = None
         o_acc: Any = None
         for c in range(0, qk.shape[0], step):
@@ -1113,6 +1122,7 @@ def ring_attention_forward(
     per_q_block: bool = False,
     mk: Any = None,
     fixed_m_recenter: float = FIXED_M_RECENTER,
+    fixed_step: int | None = None,
     vmem_limit_bytes: int | None = VMEM_LIMIT_BYTES,
     mask_value: float = DEFAULT_MASK_VALUE,
     enable_cost_estimate: bool | None = None,
@@ -1235,6 +1245,7 @@ def ring_attention_forward(
             uniform_fixed_m=fixed_only,
             per_q_block=per_q_block,
             fixed_m_recenter=fixed_m_recenter,
+            fixed_step=fixed_step,
             q_sub=q_sub,
             axis_names=tuple(axis_names),
             ring_axis=ring_axis,
@@ -1289,6 +1300,7 @@ def _launch_ring_blocks(
     lead_axes: tuple[int, ...],
     per_q_block: bool = False,
     all_fixed: Any = None,
+    fixed_step: int | None = None,
     interpret: Any = False,
 ) -> Any:
     """Launch pre-padded BHSD ring attention with optional uniform fixed-m branch."""
@@ -1306,6 +1318,7 @@ def _launch_ring_blocks(
             per_q_block=per_q_block,
             mk=mk_in,
             fixed_m_recenter=fixed_m_recenter,
+            fixed_step=fixed_step,
             seq_len=shard_len,
             interpret=interpret,
         )
@@ -1335,6 +1348,8 @@ def ring_attention_sharded(
     uniform_fixed_m: bool = False,
     use_dynamic_c: bool = False,
     per_q_block: bool = False,
+    v_max_bound: float = DEFAULT_MAX_V_BOUND,
+    fixed_step: int | None = None,
     pinned: Mapping[str, Any] | None = None,
     interpret: Any = False,
 ) -> Any:
@@ -1361,7 +1376,9 @@ def ring_attention_sharded(
     recenter = FIXED_M_RECENTER
     dyn_safe_bound: float | None = None
     if use_dynamic_c or per_q_block:
-        recenter, dyn_safe_bound = get_fixed_m_constants(shard_len * ring_size)
+        recenter, dyn_safe_bound = get_fixed_m_constants(
+            shard_len * ring_size, v_max_bound=v_max_bound
+        )
 
     mk = None
     all_fixed: Any = None
@@ -1387,7 +1404,7 @@ def ring_attention_sharded(
             if q_s.shape[2] != k_s.shape[2]:
                 mk_h_sq_g = jnp.repeat(mk_h_sq_g, q_s.shape[2] // k_s.shape[2], axis=0)
             dtype_ok = fixed_m_dtype_is_safe(q_s.dtype, recenter)
-            v_ok = (v_max_sq_g <= DEFAULT_MAX_V_BOUND**2) & dtype_ok
+            v_ok = (v_max_sq_g <= v_max_bound**2) & dtype_ok
             mk = ring_fixed_m_operands_per_q_block(
                 qn_max_sq_local,
                 mk_h_sq_g,
@@ -1406,13 +1423,26 @@ def ring_attention_sharded(
             mk_h = max_row_norm_per_head(k_s, seq_axis=1)
             if q_s.shape[2] != k_s.shape[2]:
                 mk_h = jnp.repeat(mk_h, q_s.shape[2] // k_s.shape[2], axis=0)
-            qn_max, mk_h = jax.lax.pmax((qn_max, mk_h), ring_axis)
+            if v_max_bound < DEFAULT_MAX_V_BOUND:
+                v_max_sq_local = jnp.max(jnp.square(v_s.astype(jnp.float32)))
+                qn_max, mk_h, v_max_sq_g = jax.lax.pmax(
+                    (qn_max, mk_h, v_max_sq_local), ring_axis
+                )
+                dtype_ok = fixed_m_dtype_is_safe(q_s.dtype, recenter)
+                v_ok: Any = (v_max_sq_g <= v_max_bound**2) & dtype_ok
+            else:
+                qn_max, mk_h = jax.lax.pmax((qn_max, mk_h), ring_axis)
+                v_ok = True
             if use_dynamic_c:
                 mk = ring_fixed_m_operands(
-                    qn_max, mk_h, safe_bound=dyn_safe_bound, recenter=recenter
+                    qn_max,
+                    mk_h,
+                    safe_bound=dyn_safe_bound,
+                    recenter=recenter,
+                    v_ok=v_ok,
                 )
             else:
-                mk = ring_fixed_m_operands(qn_max, mk_h)
+                mk = ring_fixed_m_operands(qn_max, mk_h, v_ok=v_ok)
         q_b = _pad_seq(jnp.swapaxes(q_s, 1, 2), blocks.block_q, axis=2)
         k_b = _pad_seq(jnp.swapaxes(k_s, 1, 2), blocks.block_kv, axis=2)
         v_b = _pad_seq(jnp.swapaxes(v_s, 1, 2), blocks.block_kv, axis=2)
@@ -1433,5 +1463,6 @@ def ring_attention_sharded(
         lead_axes=lead_axes,
         per_q_block=per_q_block,
         all_fixed=all_fixed,
+        fixed_step=fixed_step,
         interpret=interpret,
     )

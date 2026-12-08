@@ -833,3 +833,125 @@ def test_ring4_interpret_per_q_block_mixed_uniform_and_v_ok() -> None:
             assert rel_l2 < 1e-2, (
                 f"case={case_name}, pinned={pinned}: rel_l2={rel_l2:.6f}"
             )
+
+
+def test_ring_fixed_m_operands_v_ok_gate() -> None:
+    import jax.numpy as jnp
+
+    qn = jnp.array([2.0, 3.0], dtype=jnp.float32)
+    kn = jnp.array([2.0, 3.0], dtype=jnp.float32)
+    mk_ok = ring_kernel.ring_fixed_m_operands(
+        qn, kn, safe_bound=10.0, recenter=100.0, v_ok=True
+    )
+    mk_bad = ring_kernel.ring_fixed_m_operands(
+        qn, kn, safe_bound=10.0, recenter=100.0, v_ok=False
+    )
+    np.testing.assert_array_equal(np.asarray(mk_ok[1]), np.array([1.0, 1.0]))
+    np.testing.assert_array_equal(np.asarray(mk_bad[1]), np.array([0.0, 0.0]))
+
+
+def test_ring_attention_sharded_vmax_bound_and_fixed_step_interpret() -> None:
+    import jax
+
+    cpu_devices = jax.devices("cpu")
+    if len(cpu_devices) < 4:
+        xla_flags = " ".join(
+            tok
+            for tok in os.environ.get("XLA_FLAGS", "").split()
+            if not tok.startswith("--xla_force_host_platform_device_count=")
+        )
+        env = {
+            **os.environ,
+            "JAX_PLATFORMS": "cpu",
+            "XLA_FLAGS": (
+                f"{xla_flags} --xla_force_host_platform_device_count=8".strip()
+            ),
+        }
+        res = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "--noconftest",
+                __file__,
+                "-k",
+                "test_ring_attention_sharded_vmax_bound_and_fixed_step_interpret",
+                "-q",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+        )
+        assert res.returncode == 0, f"{res.stdout}\n{res.stderr}"
+        return
+
+    import jax.numpy as jnp
+    from jax._src.pallas.mosaic.interpret import interpret_pallas_call as ipc
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    rng = np.random.default_rng(7)
+    mesh = Mesh(np.array(cpu_devices[:4]).reshape(1, 4, 1), ("batch", "ring", "uly"))
+    axis_names = ("batch", "ring", "uly")
+    spec = PartitionSpec("batch", "ring", "uly", None, None, None, None)
+
+    batch, seq_len, heads, head_dim = 1, 1024, 2, 128
+    shard_len = seq_len // 4
+    scale = 1.0 / np.sqrt(head_dim)
+    pinned = {
+        "block_q": 256,
+        "block_kv": 256,
+        "block_kv_compute": 256,
+        "block_q_sub": 128,
+    }
+
+    def _put(arr: jax.Array) -> jax.Array:
+        sharded = jnp.swapaxes(arr.reshape(batch, 4, shard_len, heads, head_dim), 0, 1)
+        return jax.device_put(sharded[None, :, None, ...], NamedSharding(mesh, spec))
+
+    for v_peak, v_max_bound, fixed_step in (
+        (1.0, 32.0, 128),
+        (50.0, 32.0, None),
+    ):
+        q_np = rng.standard_normal((batch, seq_len, heads, head_dim), dtype=np.float32)
+        k_np = rng.standard_normal((batch, seq_len, heads, head_dim), dtype=np.float32)
+        v_np = rng.standard_normal((batch, seq_len, heads, head_dim), dtype=np.float32)
+        if v_peak > 10.0:
+            v_np[0, 2 * shard_len + 3, 0, 0] = v_peak
+
+        q_bf16 = jnp.asarray(q_np, dtype=jnp.bfloat16)
+        k_bf16 = jnp.asarray(k_np, dtype=jnp.bfloat16)
+        v_bf16 = jnp.asarray(v_np, dtype=jnp.bfloat16)
+        ref = _fp32_attention_reference(q_bf16, k_bf16, v_bf16, scale)
+        q_in, k_in, v_in = _put(q_bf16), _put(k_bf16), _put(v_bf16)
+
+        pltpu.reset_tpu_interpret_mode_state()
+        fn = jax.jit(
+            jax.shard_map(
+                functools.partial(
+                    ring_kernel.ring_attention_sharded,
+                    ring_axis="ring",
+                    axis_names=axis_names,
+                    scale=scale,
+                    use_fixed_m=True,
+                    uniform_fixed_m=True,
+                    use_dynamic_c=True,
+                    v_max_bound=v_max_bound,
+                    fixed_step=fixed_step,
+                    pinned=pinned,
+                    interpret=pltpu.InterpretParams(detect_races=True),
+                ),
+                mesh=mesh,
+                in_specs=(spec, spec, spec),
+                out_specs=spec,
+                check_vma=False,
+            )
+        )
+        out_sharded = np.asarray(fn(q_in, k_in, v_in), dtype=np.float32)[0, :, 0]
+        assert not (ipc.races is not None and ipc.races.races_found)
+        out = np.swapaxes(out_sharded, 0, 1).reshape(batch, seq_len, heads, head_dim)
+        rel_l2 = float(np.linalg.norm(out - ref) / np.linalg.norm(ref))
+        assert rel_l2 < 1e-2, (
+            f"v_peak={v_peak}, v_max_bound={v_max_bound}, fixed_step={fixed_step}: "
+            f"rel_l2={rel_l2:.6f}"
+        )

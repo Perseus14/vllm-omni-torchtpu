@@ -92,11 +92,13 @@ def _ring_prep_kernel(
     q_scale: float,
     has_pad_blocks: bool,
     per_q_block: bool = False,
+    track_v_max: bool = False,
 ) -> None:
     i = pl.program_id(1)
     num_real_blocks = (seq_len + block_rows - 1) // block_rows
     need_row_mask = (seq_len % block_rows) != 0
     sub_chunks = block_rows // _MIN_BLOCK_ROWS
+    track_v = per_q_block or track_v_max
 
     def _compute_real() -> None:
         cos = cos_ref[...].astype(jnp.float32)
@@ -115,9 +117,7 @@ def _ring_prep_kernel(
 
         lane_norm = jax.lax.broadcasted_iota(jnp.int32, (8, head_pad), 1)
         sublane_norm = (
-            jax.lax.broadcasted_iota(jnp.int32, (8, head_pad), 0)
-            if per_q_block
-            else None
+            jax.lax.broadcasted_iota(jnp.int32, (8, head_pad), 0) if track_v else None
         )
 
         def _emit_norm_rope_branch(
@@ -219,26 +219,26 @@ def _ring_prep_kernel(
             kn_max_ref,
             eps=eps_k,
             scale_val=1.0,
-            write_norm=not per_q_block,
+            write_norm=not track_v,
         )
 
         # V branch: direct head-major scatter (with tail zero-mask if needed).
-        # Under per_q_block, also track max(V^2) in VMEM with zero extra HBM
-        # reads and pack it into sublane 1 of kn_max_ref.
+        # Under per_q_block or track_v_max, also track max(V^2) in VMEM with
+        # zero extra HBM reads and pack it into sublane 1 of kn_max_ref.
         v_sq_max = jnp.asarray(0.0, dtype=jnp.float32)
         for h_idx, sl in enumerate(heads):
             if valid_col is not None:
                 v_f32 = jnp.where(valid_col, v_ref[:, sl].astype(jnp.float32), 0.0)
                 v_out_ref[h_idx, :, :] = v_f32.astype(v_out_ref.dtype)
-            elif per_q_block:
+            elif track_v:
                 v_f32 = v_ref[:, sl].astype(jnp.float32)
                 v_out_ref[h_idx, :, :] = v_f32.astype(v_out_ref.dtype)
             else:
                 v_out_ref[h_idx, :, :] = v_ref[:, sl].astype(v_out_ref.dtype)
-            if per_q_block:
+            if track_v:
                 v_sq_max = jnp.maximum(v_sq_max, jnp.max(jnp.square(v_f32)))
 
-        if per_q_block:
+        if track_v:
             assert sublane_norm is not None
             kn_max_ref[...] = jnp.where(
                 sublane_norm == 1,
@@ -282,6 +282,7 @@ def qk_norm_rope_ring_prep(
     block_rows: int | None = None,
     per_q_block: bool = False,
     q_block_size: int | None = None,
+    track_v_max: bool = False,
     interpret: Any = False,
 ) -> tuple[jax.Array, ...]:
     """Fused q/k RMSNorm + RoPE + head-major ring prep in one Pallas kernel.
@@ -409,6 +410,7 @@ def qk_norm_rope_ring_prep(
             q_scale=float(score_scale),
             has_pad_blocks=has_pad_blocks,
             per_q_block=per_q_block,
+            track_v_max=track_v_max,
         ),
         grid=(batch, num_out_blocks),
         in_specs=[
@@ -481,6 +483,9 @@ def qk_norm_rope_ring_prep(
         * eff_score_scale
     )
     kn_max = jnp.sqrt(jnp.max(kn_sq_blocks[:, :, 0, :num_heads], axis=(0, 1)))
+    if track_v_max:
+        v_max_sq = jnp.max(kn_sq_blocks[:, :, 1, 0])
+        return q_out, k_out, v_out, qn_max, kn_max, v_max_sq
     return q_out, k_out, v_out, qn_max, kn_max
 
 
@@ -501,6 +506,8 @@ def ring_prep_attention_sharded(
     uniform_fixed_m: bool = False,
     use_dynamic_c: bool = False,
     per_q_block: bool = False,
+    v_max_bound: float = DEFAULT_MAX_V_BOUND,
+    fixed_step: int | None = None,
     pinned: Mapping[str, Any] | None = None,
     block_rows: int | None = None,
     interpret: Any = False,
@@ -532,7 +539,9 @@ def ring_prep_attention_sharded(
     recenter = FIXED_M_RECENTER
     dyn_safe_bound: float | None = None
     if use_dynamic_c or per_q_block:
-        recenter, dyn_safe_bound = get_fixed_m_constants(shard_len * ring_size)
+        recenter, dyn_safe_bound = get_fixed_m_constants(
+            shard_len * ring_size, v_max_bound=v_max_bound
+        )
 
     mk = None
     all_fixed: Any = None
@@ -562,7 +571,7 @@ def ring_prep_attention_sharded(
                 (qn_head_max_sq_local, kn_max_sq, v_max_sq), ring_axis
             )
             dtype_ok = fixed_m_dtype_is_safe(q_b.dtype, recenter)
-            v_ok = (v_max_sq_g <= DEFAULT_MAX_V_BOUND**2) & dtype_ok
+            v_ok = (v_max_sq_g <= v_max_bound**2) & dtype_ok
             mk = ring_fixed_m_operands_per_q_block(
                 qn_max_sq,
                 kn_max_sq_g,
@@ -574,7 +583,8 @@ def ring_prep_attention_sharded(
                 jnp.all((qn_head_max_sq_g * kn_max_sq_g) <= (dyn_safe_bound**2)) & v_ok
             )
     else:
-        q_b, k_b, v_b, qn_max, kn_max = qk_norm_rope_ring_prep(
+        track_v = bool(use_fixed_m and v_max_bound < DEFAULT_MAX_V_BOUND)
+        prep_out = qk_norm_rope_ring_prep(
             qkv_s,
             wq,
             wk,
@@ -587,19 +597,35 @@ def ring_prep_attention_sharded(
             s_pad_kv=s_pad_kv,
             score_scale=full_score_scale,
             block_rows=block_rows,
+            track_v_max=track_v,
             interpret=interpret,
         )
+        if track_v:
+            q_b, k_b, v_b, qn_max, kn_max, v_max_sq = prep_out
+        else:
+            q_b, k_b, v_b, qn_max, kn_max = prep_out
+            v_max_sq = None
         if use_fixed_m:
-            qn_max_g, kn_max_g = jax.lax.pmax((qn_max, kn_max), ring_axis)
+            if track_v:
+                assert v_max_sq is not None
+                qn_max_g, kn_max_g, v_max_sq_g = jax.lax.pmax(
+                    (qn_max, kn_max, v_max_sq), ring_axis
+                )
+                dtype_ok = fixed_m_dtype_is_safe(q_b.dtype, recenter)
+                v_ok = (v_max_sq_g <= v_max_bound**2) & dtype_ok
+            else:
+                qn_max_g, kn_max_g = jax.lax.pmax((qn_max, kn_max), ring_axis)
+                v_ok = True
             if use_dynamic_c:
                 mk = ring_fixed_m_operands(
                     qn_max_g,
                     kn_max_g,
                     safe_bound=dyn_safe_bound,
                     recenter=recenter,
+                    v_ok=v_ok,
                 )
             else:
-                mk = ring_fixed_m_operands(qn_max_g, kn_max_g)
+                mk = ring_fixed_m_operands(qn_max_g, kn_max_g, v_ok=v_ok)
 
     q_in = q_b[:, :, :s_pad_q, :] if q_b.shape[2] != s_pad_q else q_b
     k_in = k_b[:, :, :s_pad_kv, :] if k_b.shape[2] != s_pad_kv else k_b
@@ -620,5 +646,6 @@ def ring_prep_attention_sharded(
         lead_axes=lead_axes,
         per_q_block=per_q_block,
         all_fixed=all_fixed,
+        fixed_step=fixed_step,
         interpret=interpret,
     )
