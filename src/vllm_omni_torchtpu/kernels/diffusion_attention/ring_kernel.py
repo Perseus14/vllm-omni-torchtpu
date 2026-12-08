@@ -1272,6 +1272,54 @@ def ring_attention_forward(
     return jnp.swapaxes(out, 2, 3)
 
 
+RING_BRANCH_STATS_FIELDS = (
+    "uniform_branch",
+    "fail_heads",
+    "num_heads",
+    "fail_entries",
+    "num_entries",
+)
+
+
+def ring_branch_stats(
+    mk: Any,
+    pred: Any,
+    *,
+    head_ok: Any = None,
+    lead: int = 0,
+) -> Any:
+    """Diagnostic int32 ``RING_BRANCH_STATS_FIELDS`` vector for one ring call.
+
+    ``pred`` is the exact predicate fed to the uniform/hybrid ``lax.cond``
+    (``None`` when no ``cond`` is traced, reported as 0). ``fail_heads`` counts
+    heads failing the ring-global fixed-m bound: ``mk[1] <= 0.5`` for per-head
+    ``mk``, or ``~head_ok`` under ``per_q_block`` where ``mk`` is rank-local.
+    ``fail_entries`` counts failing ``mk[1]`` entries (``(head, Q-block)`` under
+    ``per_q_block``, rank-local there). Read-only: it consumes ``mk``/``pred``
+    and feeds nothing back into the attention.
+    """
+    zero = jnp.zeros((), jnp.int32)
+    if mk is None:
+        stats = [zero] * len(RING_BRANCH_STATS_FIELDS)
+    else:
+        fail = mk[1] <= 0.5
+        fail_entries = jnp.sum(fail, dtype=jnp.int32)
+        if head_ok is not None:
+            fail_heads = jnp.sum(jnp.logical_not(head_ok), dtype=jnp.int32)
+        elif fail.ndim > 1:
+            fail_heads = jnp.sum(jnp.any(fail, axis=-1), dtype=jnp.int32)
+        else:
+            fail_heads = fail_entries
+        stats = [
+            zero if pred is None else jnp.asarray(pred).astype(jnp.int32),
+            fail_heads,
+            jnp.asarray(fail.shape[0], jnp.int32),
+            fail_entries,
+            jnp.asarray(fail.size, jnp.int32),
+        ]
+    return jnp.stack(stats).reshape((1,) * lead + (len(stats),))
+
+
 def _launch_ring_blocks(
     blocks: Blocks,
     q_b: Any,
@@ -1290,8 +1338,13 @@ def _launch_ring_blocks(
     per_q_block: bool = False,
     all_fixed: Any = None,
     interpret: Any = False,
+    return_stats: bool = False,
+    stats_head_ok: Any = None,
 ) -> Any:
-    """Launch pre-padded BHSD ring attention with optional uniform fixed-m branch."""
+    """Launch pre-padded BHSD ring attention with optional uniform fixed-m branch.
+
+    With ``return_stats`` it returns ``(out, ring_branch_stats(...))``.
+    """
 
     def _run(mk_in: Any, *, uniform: bool) -> Any:
         out_b = blocks.apply(
@@ -1314,13 +1367,23 @@ def _launch_ring_blocks(
     if use_fixed_m and uniform_fixed_m:
         assert mk is not None
         pred = all_fixed if all_fixed is not None else jnp.all(mk[1] > 0.5)
-        return jax.lax.cond(
+        out = jax.lax.cond(
             pred,
             lambda mk_in: _run(mk_in, uniform=True),
             lambda mk_in: _run(mk_in, uniform=False),
             mk,
         )
-    return _run(mk, uniform=False)
+        if not return_stats:
+            return out
+        return out, ring_branch_stats(
+            mk, pred, head_ok=stats_head_ok, lead=len(lead_axes)
+        )
+    out = _run(mk, uniform=False)
+    if not return_stats:
+        return out
+    return out, ring_branch_stats(
+        mk if use_fixed_m else None, None, head_ok=stats_head_ok, lead=len(lead_axes)
+    )
 
 
 def ring_attention_sharded(
@@ -1337,8 +1400,12 @@ def ring_attention_sharded(
     per_q_block: bool = False,
     pinned: Mapping[str, Any] | None = None,
     interpret: Any = False,
+    return_stats: bool = False,
 ) -> Any:
-    """Run shard_map body on [1, ..., B, S_shard, H, D] local shards."""
+    """Run shard_map body on [1, ..., B, S_shard, H, D] local shards.
+
+    With ``return_stats`` it returns ``(out, stats)``; see ``ring_branch_stats``.
+    """
     lead = len(axis_names)
     lead_axes = tuple(range(lead))
     q_s = jnp.squeeze(q, axis=lead_axes)
@@ -1365,6 +1432,7 @@ def ring_attention_sharded(
 
     mk = None
     all_fixed: Any = None
+    stats_head_ok: Any = None
     if per_q_block:
         if use_fixed_m:
             # Keep v_s outside the Q/K optimization barrier so V projection
@@ -1398,6 +1466,10 @@ def ring_attention_sharded(
             all_fixed = (
                 jnp.all((qn_head_max_sq_g * mk_h_sq_g) <= (dyn_safe_bound**2)) & v_ok
             )
+            if return_stats:
+                stats_head_ok = (
+                    (qn_head_max_sq_g * mk_h_sq_g) <= (dyn_safe_bound**2)
+                ) & v_ok
     else:
         if use_fixed_m:
             # Prevent XLA from duplicating Q/K producers into the norm reductions.
@@ -1434,4 +1506,6 @@ def ring_attention_sharded(
         per_q_block=per_q_block,
         all_fixed=all_fixed,
         interpret=interpret,
+        return_stats=return_stats,
+        stats_head_ok=stats_head_ok,
     )

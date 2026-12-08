@@ -40,6 +40,7 @@ from vllm_omni.diffusion.forward_context import get_ulysses_mode
 from vllm_torchtpu.envs import env_bool
 from vllm_torchtpu.logger import init_logger
 
+from vllm_omni_torchtpu import ring_branch_stats
 from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
     flash_attention_bshd,
     ring_ulysses_flash_attention_bshd,
@@ -342,6 +343,8 @@ class _RingOptConfig(NamedTuple):
     uniform_fixed_m: bool = False
     use_dynamic_c: bool = False
     per_q_block: bool = False
+    # Diagnostic: ops also return ring_kernel.RING_BRANCH_STATS_FIELDS.
+    branch_stats: bool = False
 
 
 def _ring_opt_config() -> _RingOptConfig:
@@ -349,6 +352,7 @@ def _ring_opt_config() -> _RingOptConfig:
         uniform_fixed_m=env_bool("VLLM_OMNI_RING_UNIFORM", False)(),
         use_dynamic_c=env_bool("VLLM_OMNI_RING_DYNAMIC_C", False)(),
         per_q_block=env_bool("VLLM_OMNI_RING_PER_Q_BLOCK", False)(),
+        branch_stats=ring_branch_stats.enabled(),
     )
 
 
@@ -362,6 +366,8 @@ def _ring_opt_suffix(cfg: _RingOptConfig) -> str:
         parts.append("dc1")
     if cfg.per_q_block:
         parts.append("pqb1")
+    if cfg.branch_stats:
+        parts.append("bs1")
     return "_" + "_".join(parts)
 
 
@@ -393,8 +399,11 @@ def _build_pallas_ring_attention_op(
         "use_dynamic_c": opt_cfg.use_dynamic_c,
         "per_q_block": opt_cfg.per_q_block,
     }
+    if opt_cfg.branch_stats:
+        ring_kwargs["return_stats"] = True
+    stats_spec = PartitionSpec("batch", "ring", "uly", None)
 
-    def _body(q: jax.Array, k: jax.Array, v: jax.Array) -> jax.Array:
+    def _body(q: jax.Array, k: jax.Array, v: jax.Array) -> Any:
         if do_fuse:
             lead = (0, 1, 2)
             q_u = jax.lax.all_to_all(
@@ -424,6 +433,9 @@ def _build_pallas_ring_attention_op(
                 jnp.expand_dims(v_u, axis=lead),
                 **ring_kwargs,
             )
+            stats = None
+            if opt_cfg.branch_stats:
+                out_u, stats = out_u
             out_s = jax.lax.all_to_all(
                 jnp.squeeze(out_u, axis=lead),
                 "uly",
@@ -431,7 +443,8 @@ def _build_pallas_ring_attention_op(
                 concat_axis=2,
                 tiled=True,
             )
-            return jnp.expand_dims(out_s, axis=lead)
+            out_s = jnp.expand_dims(out_s, axis=lead)
+            return (out_s, stats) if opt_cfg.branch_stats else out_s
         return ring_attention_sharded(q, k, v, **ring_kwargs)
 
     def _fn(q: jax.Array, k: jax.Array, v: jax.Array) -> jax.Array:
@@ -440,6 +453,17 @@ def _build_pallas_ring_attention_op(
             mesh=mesh,
             in_specs=(spec, spec, spec),
             out_specs=spec,
+            check_vma=False,
+        )(q, k, v)
+
+    def _fn_stats(
+        q: jax.Array, k: jax.Array, v: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
+        return jax.shard_map(
+            _body,
+            mesh=mesh,
+            in_specs=(spec, spec, spec),
+            out_specs=(spec, stats_spec),
             check_vma=False,
         )(q, k, v)
 
@@ -452,6 +476,22 @@ def _build_pallas_ring_attention_op(
         f"{outer_size}_{ring_size}_{uly_size}_{fm_tag}_{scale_hex}{suffix}"
     )
     # jax_op's stub types partition specs as tuple[tuple[str, ...], ...].
+    if opt_cfg.branch_stats:
+        # pyrefly: ignore[no-matching-overload]
+        op = pallas.jax_op(
+            op_name,
+            _fn_stats,
+            mesh=mesh,
+            input_partition_specs=(spec, spec, spec),
+            output_partition_specs=(spec, stats_spec),
+        )
+        op.register_fake(
+            lambda q, k, v: (
+                q.new_empty(q.shape),
+                q.new_empty((1, 1, 1, ring_branch_stats.NUM_FIELDS), dtype=torch.int32),
+            )
+        )
+        return op
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
         op_name,
@@ -629,6 +669,8 @@ def tpu_ring_flash_attention(
             and key.shape[2] % 2 == 0
         ):
             short_op = _short_2d_ring_attention_op(outer_size, ring_size, float(scale))
+            if ring_branch_stats.enabled():
+                ring_branch_stats.record_uninstrumented()
             return short_op(q, k, v).reshape(*query.shape[:3], value.shape[-1])
         ring_op = _pallas_ring_attention_op(
             outer_size,
@@ -638,8 +680,14 @@ def tpu_ring_flash_attention(
             float(scale),
             env_bool("VLLM_OMNI_RING_FIXED_M", True)(),
         )
-        return ring_op(q, k, v).reshape(*query.shape[:3], value.shape[-1])
+        out = ring_op(q, k, v)
+        if ring_branch_stats.enabled():
+            out, stats = out
+            ring_branch_stats.record(stats)
+        return out.reshape(*query.shape[:3], value.shape[-1])
 
+    if ring_branch_stats.enabled():
+        ring_branch_stats.record_uninstrumented()
     op = _ring_ulysses_attention_op(outer_size, ring_size, uly_size, fuse)
     out = op(q, k, v, float(scale))
     return out.reshape(*query.shape[:3], value.shape[-1])

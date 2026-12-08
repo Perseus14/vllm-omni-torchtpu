@@ -504,8 +504,13 @@ def ring_prep_attention_sharded(
     pinned: Mapping[str, Any] | None = None,
     block_rows: int | None = None,
     interpret: Any = False,
-) -> jax.Array:
-    """Runs fused ``qk_norm_rope_ring_prep`` + ring attention inside ``shard_map``."""
+    return_stats: bool = False,
+) -> Any:
+    """Runs fused ``qk_norm_rope_ring_prep`` + ring attention inside ``shard_map``.
+
+    With ``return_stats`` it returns ``(out, stats)``; see
+    ``ring_kernel.ring_branch_stats``.
+    """
     lead = len(axis_names)
     lead_axes = tuple(range(lead))
     qkv_s = jnp.squeeze(qkv, axis=lead_axes)
@@ -536,6 +541,7 @@ def ring_prep_attention_sharded(
 
     mk = None
     all_fixed: Any = None
+    stats_head_ok: Any = None
     if per_q_block:
         q_sub = blocks.block_q_sub or auto_block_q_sub(blocks.block_q)
         q_b, k_b, v_b, qn_max_sq, kn_max_sq, v_max_sq = qk_norm_rope_ring_prep(
@@ -573,6 +579,10 @@ def ring_prep_attention_sharded(
             all_fixed = (
                 jnp.all((qn_head_max_sq_g * kn_max_sq_g) <= (dyn_safe_bound**2)) & v_ok
             )
+            if return_stats:
+                stats_head_ok = (
+                    (qn_head_max_sq_g * kn_max_sq_g) <= (dyn_safe_bound**2)
+                ) & v_ok
     else:
         q_b, k_b, v_b, qn_max, kn_max = qk_norm_rope_ring_prep(
             qkv_s,
@@ -621,4 +631,6 @@ def ring_prep_attention_sharded(
         per_q_block=per_q_block,
         all_fixed=all_fixed,
         interpret=interpret,
+        return_stats=return_stats,
+        stats_head_ok=stats_head_ok,
     )

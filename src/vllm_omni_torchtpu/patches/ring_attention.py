@@ -22,6 +22,8 @@ import torch
 from vllm_torchtpu.envs import env_bool
 from vllm_torchtpu.logger import init_logger
 
+from vllm_omni_torchtpu import ring_branch_stats
+
 logger = init_logger(__name__)
 
 _DIFFUSION_INIT_DEVICE_WRAPPED = "_tpu_diffusion_init_device_wrapped"
@@ -210,6 +212,7 @@ def _patch_ring_attention() -> None:
         Attention._forward_impl = _tpu_attention_forward_impl
     logger.info("Applied TPU patch: Pallas 2D Ring-Ulysses diffusion attention.")
     _patch_wan_ring_prep()
+    ring_branch_stats.apply_ring_branch_stats_patch()
 
 
 @functools.cache
@@ -259,6 +262,11 @@ def _pallas_ring_prep_attention_op(
         "use_dynamic_c": opt_cfg.use_dynamic_c,
         "per_q_block": opt_cfg.per_q_block,
     }
+    stats_spec = PartitionSpec("batch", "ring", "uly", None)
+    out_specs: Any = sharded_7d_spec
+    if opt_cfg.branch_stats:
+        prep_kwargs["return_stats"] = True
+        out_specs = (sharded_7d_spec, stats_spec)
 
     def _fn(
         qkv: jax.Array,
@@ -266,7 +274,7 @@ def _pallas_ring_prep_attention_op(
         wk: jax.Array,
         cos: jax.Array,
         sin: jax.Array,
-    ) -> jax.Array:
+    ) -> Any:
         return jax.shard_map(
             functools.partial(ring_prep_attention_sharded, **prep_kwargs),
             mesh=mesh,
@@ -277,7 +285,7 @@ def _pallas_ring_prep_attention_op(
                 sharded_6d_spec,
                 sharded_6d_spec,
             ),
-            out_specs=sharded_7d_spec,
+            out_specs=out_specs,
             check_vma=False,
         )(qkv, wq, wk, cos, sin)
 
@@ -289,7 +297,7 @@ def _pallas_ring_prep_attention_op(
         "wk": jax.Array,
         "cos": jax.Array,
         "sin": jax.Array,
-        "return": jax.Array,
+        "return": (tuple[jax.Array, jax.Array] if opt_cfg.branch_stats else jax.Array),
     }
 
     def _hex64(val: float) -> str:
@@ -314,7 +322,11 @@ def _pallas_ring_prep_attention_op(
             sharded_6d_spec,
             sharded_6d_spec,
         ),
-        output_partition_specs=(sharded_7d_spec,),
+        output_partition_specs=(
+            (sharded_7d_spec, stats_spec)
+            if opt_cfg.branch_stats
+            else (sharded_7d_spec,)
+        ),
     )
 
     def _fake(
@@ -323,11 +335,17 @@ def _pallas_ring_prep_attention_op(
         wk: torch.Tensor,
         cos: torch.Tensor,
         sin: torch.Tensor,
-    ) -> torch.Tensor:
+    ) -> Any:
         del wq, wk, cos, sin
         head_dim = 128
         num_heads = (qkv.shape[5] // 3) // head_dim
-        return qkv.new_empty((1, 1, 1, qkv.shape[3], qkv.shape[4], num_heads, head_dim))
+        out = qkv.new_empty((1, 1, 1, qkv.shape[3], qkv.shape[4], num_heads, head_dim))
+        if not opt_cfg.branch_stats:
+            return out
+        stats = qkv.new_empty(
+            (1, 1, 1, ring_branch_stats.NUM_FIELDS), dtype=torch.int32
+        )
+        return out, stats
 
     op.register_fake(_fake)
     return op
@@ -450,6 +468,7 @@ def wan_self_attention_ring_prep(
     use_fixed_m = env_bool("VLLM_OMNI_RING_FIXED_M", True)()
     scale = float(attn_layer.softmax_scale)
 
+    opt_cfg = _ring_opt_config()
     op = _pallas_ring_prep_attention_op(
         outer_size,
         ring_size,
@@ -458,7 +477,7 @@ def wan_self_attention_ring_prep(
         float(attn.norm_q.variance_epsilon),
         float(attn.norm_k.variance_epsilon),
         use_fixed_m,
-        _ring_opt_config(),
+        opt_cfg,
     )
     out = op(
         qkv.unsqueeze(0).unsqueeze(0).unsqueeze(0),
@@ -467,6 +486,9 @@ def wan_self_attention_ring_prep(
         cos_t.unsqueeze(0).unsqueeze(0).unsqueeze(0),
         sin_t.unsqueeze(0).unsqueeze(0).unsqueeze(0),
     )
+    if opt_cfg.branch_stats:
+        out, stats = out
+        ring_branch_stats.record(stats)
     out = out.reshape(batch, seq, attn.num_heads * attn.head_dim).type_as(qkv)
     return attn.dropout(attn.to_out(out))
 
