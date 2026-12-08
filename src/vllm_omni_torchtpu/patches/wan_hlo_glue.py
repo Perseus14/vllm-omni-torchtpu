@@ -120,8 +120,8 @@ def _can_slice_patch_embed_frames(
     )
 
 
-def _compute_sp_patch_slice_params(total_tokens: int) -> tuple[int, int] | None:
-    """Return ``(g_start, g_end)`` for global ``total_tokens`` if evenly sharded."""
+def _compute_sp_patch_slice_params(total_tokens: int) -> tuple[int, ...] | None:
+    """Return ring/ulysses slice bounds for global ``total_tokens``."""
     from vllm_omni.diffusion.distributed.parallel_state import (
         get_ring_parallel_rank,
         get_ring_parallel_world_size,
@@ -129,10 +129,18 @@ def _compute_sp_patch_slice_params(total_tokens: int) -> tuple[int, int] | None:
         get_ulysses_parallel_rank,
         get_ulysses_parallel_world_size,
     )
-    from vllm_omni.diffusion.forward_context import is_forward_context_available
+    from vllm_omni.diffusion.forward_context import (
+        get_forward_context,
+        is_forward_context_available,
+    )
 
     if not is_forward_context_available():
         return None
+    from vllm_omni_torchtpu.wan_lane_pad import (
+        ring_lane_pad_spec,
+        wan_lane_pad_enabled,
+    )
+
     world_size = get_sequence_parallel_world_size()
     ring_size = get_ring_parallel_world_size()
     uly_size = get_ulysses_parallel_world_size()
@@ -141,16 +149,28 @@ def _compute_sp_patch_slice_params(total_tokens: int) -> tuple[int, int] | None:
         or ring_size <= 0
         or uly_size <= 0
         or world_size != ring_size * uly_size
-        or total_tokens % world_size != 0
+        or total_tokens % ring_size != 0
     ):
         return None
 
+    pad_per_ring = 0
+    if wan_lane_pad_enabled():
+        _, pad_per_ring = ring_lane_pad_spec(total_tokens, ring_size, uly_size)
+    if pad_per_ring == 0 and total_tokens % world_size != 0:
+        return None
+
+    ctx = get_forward_context()
+    if pad_per_ring > 0 and ctx.sp_original_seq_len not in (None, total_tokens):
+        return None
+
     ring_real = total_tokens // ring_size
-    uly_len = ring_real // uly_size
-    g_start = (
-        get_ring_parallel_rank() * ring_real + get_ulysses_parallel_rank() * uly_len
-    )
-    return g_start, g_start + uly_len
+    uly_len = (ring_real + pad_per_ring) // uly_size
+    r_off = get_ring_parallel_rank() * ring_real
+    g_start = r_off + get_ulysses_parallel_rank() * uly_len
+    g_end = min(r_off + ring_real, g_start + uly_len)
+    valid_len = max(0, g_end - g_start)
+    pad_after = uly_len - valid_len
+    return ring_size, pad_per_ring, uly_len, g_start, g_end, valid_len, pad_after
 
 
 def _has_sp_split_hook(model: Any) -> bool:
@@ -180,6 +200,10 @@ def _patch_sp_split_hook() -> None:
     def _hlo_glue_shard_with_auto_pad(
         self: Any, x: torch.Tensor, dim: int, shard_group: str | None
     ) -> torch.Tensor:
+        from vllm_omni.diffusion.forward_context import get_forward_context
+
+        from vllm_omni_torchtpu.wan_lane_pad import wan_lane_pad_contiguous_enabled
+
         pending = _PENDING_PATCH_EMBED.get()
         if (
             pending is not None
@@ -188,26 +212,51 @@ def _patch_sp_split_hook() -> None:
             and x.shape == (pending.batch, pending.total_tokens, 1)
         ):
             _PENDING_PATCH_EMBED.set(None)
-            bounds = (
+            params = (
                 _compute_sp_patch_slice_params(pending.total_tokens)
                 if shard_group is None
                 else None
             )
-            if bounds is None:
+            if params is None:
                 full = pending.orig_conv_forward(pending.x).flatten(2).transpose(1, 2)
                 return orig_shard(self, full, dim, shard_group)
 
-            g_start, g_end = bounds
-            tpf = pending.tokens_per_frame
-            f0 = g_start // tpf
-            f1 = (g_end + tpf - 1) // tpf
-            loc0 = g_start - f0 * tpf
-            loc1 = loc0 + (g_end - g_start)
-            sub = pending.x[:, :, f0:f1, :, :].contiguous()
-            tokens = pending.orig_conv_forward(sub).flatten(2).transpose(1, 2)
-            # Clone so LazyTensor/XLA receives a zero-offset standalone buffer
-            # instead of a sliced multi-frame backing tensor.
-            return tokens[:, loc0:loc1, :].clone(memory_format=torch.contiguous_format)
+            (
+                ring_size,
+                pad_per_ring,
+                uly_len,
+                g_start,
+                g_end,
+                valid_len,
+                pad_after,
+            ) = params
+            if pad_per_ring > 0:
+                ctx = get_forward_context()
+                if ctx.sp_original_seq_len is None:
+                    ctx.sp_padding_size = pad_per_ring * ring_size
+                    ctx.sp_original_seq_len = pending.total_tokens
+                    if ring_size > 1:
+                        ctx.sp_ring_shard_padded = True
+
+            if valid_len == 0:
+                sh = pending.x.new_zeros((pending.batch, uly_len, pending.out_channels))
+            else:
+                tpf = pending.tokens_per_frame
+                f0 = g_start // tpf
+                f1 = (g_end + tpf - 1) // tpf
+                loc0 = g_start - f0 * tpf
+                loc1 = loc0 + valid_len
+                sub = pending.x[:, :, f0:f1, :, :].contiguous()
+                tokens = pending.orig_conv_forward(sub).flatten(2).transpose(1, 2)
+                sh = tokens[:, loc0:loc1, :]
+                if pad_after > 0:
+                    pad = sh.new_zeros((pending.batch, pad_after, pending.out_channels))
+                    sh = torch.cat([sh, pad], dim=1)
+                else:
+                    # Clone so LazyTensor/XLA receives a zero-offset standalone
+                    # buffer instead of a sliced multi-frame backing tensor.
+                    sh = sh.clone(memory_format=torch.contiguous_format)
+            return sh.contiguous() if wan_lane_pad_contiguous_enabled() else sh
         return orig_shard(self, x, dim, shard_group)
 
     setattr(_hlo_glue_shard_with_auto_pad, _SP_SHARD_PATCHED, True)

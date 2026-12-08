@@ -58,6 +58,7 @@ import numpy as np
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+from vllm_torchtpu.envs import env_bool
 
 from vllm_omni_torchtpu.kernels.diffusion_attention.block_sizes import (
     autotune_block_sizes,
@@ -908,3 +909,126 @@ def ring_ulysses_flash_attention_bshd(
             jnp.swapaxes(out, 1, 2), uly_axis, split_axis=1, concat_axis=2, tiled=True
         )
     return jnp.swapaxes(out, 1, 2)
+
+
+ATTN_FAST_COMPILER_PARAMS_ENV = "VLLM_OMNI_TPU_ATTN_FAST_COMPILER_PARAMS"
+ATTN_UNIFORM_FIXED_M_ENV = "VLLM_OMNI_TPU_ATTN_UNIFORM_FIXED_M"
+ATTN_DISABLE_BOUNDS_CHECKS_ENV = "VLLM_OMNI_TPU_ATTN_DISABLE_BOUNDS_CHECKS"
+ATTN_SKIP_DEVICE_BARRIER_ENV = "VLLM_OMNI_TPU_ATTN_SKIP_DEVICE_BARRIER"
+ATTN_COST_ESTIMATE_ENV = "VLLM_OMNI_TPU_ATTN_COST_ESTIMATE"
+
+
+def _resolve_compiler_flags(
+    *,
+    uniform_fixed_m: bool | None,
+    disable_bounds_checks: bool | None,
+    skip_device_barrier: bool | None,
+    cost_estimate: bool | None,
+) -> tuple[bool, bool, bool, bool]:
+    fast_compiler = env_bool(ATTN_FAST_COMPILER_PARAMS_ENV, False)
+    use_uniform = (
+        env_bool(ATTN_UNIFORM_FIXED_M_ENV, False)
+        if uniform_fixed_m is None
+        else bool(uniform_fixed_m)
+    )
+    use_disable_bc = (
+        (fast_compiler or env_bool(ATTN_DISABLE_BOUNDS_CHECKS_ENV, False))
+        if disable_bounds_checks is None
+        else bool(disable_bounds_checks)
+    )
+    use_skip_barrier = (
+        (fast_compiler or env_bool(ATTN_SKIP_DEVICE_BARRIER_ENV, False))
+        if skip_device_barrier is None
+        else bool(skip_device_barrier)
+    )
+    use_cost_est = (
+        env_bool(ATTN_COST_ESTIMATE_ENV, False)
+        if cost_estimate is None
+        else bool(cost_estimate)
+    )
+    return use_uniform, use_disable_bc, use_skip_barrier, use_cost_est
+
+
+def _uly_split_plan(
+    s_local: int,
+    kv_seq_len: int | None,
+    uly_size: int,
+    head_dim: int,
+    *,
+    zero_q_pad: bool | None = None,
+    block_q_override: int | None = None,
+) -> tuple[BlockSizes, int, tuple[int, ...]] | None:
+    """Returns ``(bsizes, full_tiles, tail_lens)`` if native Ulysses-split applies.
+
+    Native Ulysses-split consumes ``Q/K/V`` directly in the ``(U * H_u, S_local, D)``
+    layout produced by ``lax.all_to_all(..., split_axis=0, concat_axis=0)`` (zero
+    SparseCore layout transposes) and emits ``(U * H_u, D, S_local)`` directly for
+    the reverse ``all_to_all`` (zero output slicing / stacking).
+    """
+    del zero_q_pad  # autotune_block_sizes in this branch does not take zero_q_pad
+    if (
+        uly_size < 2
+        or s_local <= 0
+        or s_local % 128 != 0
+        or head_dim % NUM_SUBLANES != 0
+    ):
+        return None
+    q_total = uly_size * s_local
+    eff_kv = q_total if kv_seq_len is None else kv_seq_len
+    if eff_kv <= 0 or eff_kv > q_total:
+        return None
+    spec = detect_spec()
+    if eff_kv <= spec.safe_kv_block:
+        return None
+    block_cfg = autotune_block_sizes(
+        q_total,
+        head_dim,
+        2,
+        spec,
+        eff_kv,
+        "fixedm",
+    )
+    if block_q_override is not None:
+        block_cfg["block_q"] = int(block_q_override)
+    bsizes = _local_blocks(q_total, eff_kv, **block_cfg)
+    if eff_kv <= bsizes.block_kv:
+        return None
+    if s_local % bsizes.block_q != 0:
+        return None
+    full_tiles = s_local // bsizes.block_kv
+    if full_tiles < 1:
+        return None
+    s_main = full_tiles * bsizes.block_kv
+    tail_lens: list[int] = []
+    for u in range(uly_size):
+        valid_u = max(0, min(s_local, eff_kv - u * s_local))
+        if valid_u < s_main:
+            return None
+        tail_lens.append(valid_u - s_main)
+    tot_tail = sum(tail_lens)
+    if tot_tail > bsizes.block_kv:
+        return None
+    return bsizes, full_tiles, tuple(tail_lens)
+
+
+def can_use_uly_split_residual(
+    s_local: int,
+    kv_seq_len: int | None,
+    uly_size: int,
+    head_dim: int,
+    *,
+    zero_q_pad: bool | None = None,
+    block_q_override: int | None = None,
+) -> bool:
+    """Whether native Ulysses-split attention applies to this shape."""
+    return (
+        _uly_split_plan(
+            s_local,
+            kv_seq_len,
+            uly_size,
+            head_dim,
+            zero_q_pad=zero_q_pad,
+            block_q_override=block_q_override,
+        )
+        is not None
+    )

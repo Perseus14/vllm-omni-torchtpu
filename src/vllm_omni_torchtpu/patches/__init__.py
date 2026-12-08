@@ -139,6 +139,11 @@ def apply_omni_model_specific_patches() -> None:
     patch_wan_ffn_megakernel()
     patch_wan_cross_attn_kv_cache()
     _patch_wan_norm_adaln()
+    from vllm_omni_torchtpu.ring_ulysses_bhsd import patch_wan_ring_ulysses_bhsd
+    from vllm_omni_torchtpu.wan_lane_pad import patch_wan_lane_pad
+
+    patch_wan_ring_ulysses_bhsd()
+    patch_wan_lane_pad()
     patch_wan_hlo_glue()
     apply_wan_vae_whole_patches()
 
