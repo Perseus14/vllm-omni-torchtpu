@@ -46,12 +46,13 @@ _GATHER_PATCHED = "_tpu_wan_lane_pad_gather_patched"
 
 
 def wan_lane_pad_enabled() -> bool:
-    return env_bool(WAN_LANE_PAD_ENV, False)
+    return bool(env_bool(WAN_LANE_PAD_ENV, False)())
 
 
 def wan_lane_pad_contiguous_enabled() -> bool:
-    return env_bool(WAN_LANE_PAD_CONTIGUOUS_ENV, False) or env_bool(
-        "VLLM_OMNI_TPU_WAN_HLO_GLUE", False
+    return bool(
+        env_bool(WAN_LANE_PAD_CONTIGUOUS_ENV, False)()
+        or env_bool("VLLM_OMNI_TPU_WAN_HLO_GLUE", False)()
     )
 
 

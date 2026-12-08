@@ -101,23 +101,23 @@ def _check_ring_rank_layout(sp_group: Any, ring_size: int, uly_size: int) -> Non
 
 
 def ring_ulysses_bhsd_enabled() -> bool:
-    return env_bool(RING_ULYSSES_BHSD_ENV, False)
+    return bool(env_bool(RING_ULYSSES_BHSD_ENV, False)())
 
 
 def ring_output_slice_a2a_enabled() -> bool:
-    return env_bool(RING_OUTPUT_SLICE_A2A_ENV, False)
+    return bool(env_bool(RING_OUTPUT_SLICE_A2A_ENV, False)())
 
 
 def ring_ulysses_native_split_enabled() -> bool:
-    return env_bool(RING_ULYSSES_NATIVE_SPLIT_ENV, False)
+    return bool(env_bool(RING_ULYSSES_NATIVE_SPLIT_ENV, False)())
 
 
 def ring_fixed_m_enabled() -> bool:
-    return env_bool(RING_FIXED_M_ENV, False)
+    return bool(env_bool(RING_FIXED_M_ENV, False)())
 
 
 def ring_ulysses_fuse_final_norm_enabled() -> bool:
-    return env_bool(RING_ULYSSES_FUSE_FINAL_NORM_ENV, False)
+    return bool(env_bool(RING_ULYSSES_FUSE_FINAL_NORM_ENV, False)())
 
 
 def _ring_ulysses_attention_body(

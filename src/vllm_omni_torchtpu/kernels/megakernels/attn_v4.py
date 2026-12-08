@@ -75,7 +75,7 @@ RING_V_MAX_BOUND = 256.0
 
 
 def _env_flag(name: str, default: bool = False) -> bool:
-    return env_bool(name, default)
+    return bool(env_bool(name, default)())
 
 
 def _make_persistent_step_fn(run_one_q_tile_fn: Any) -> Any:

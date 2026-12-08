@@ -925,24 +925,24 @@ def _resolve_compiler_flags(
     skip_device_barrier: bool | None,
     cost_estimate: bool | None,
 ) -> tuple[bool, bool, bool, bool]:
-    fast_compiler = env_bool(ATTN_FAST_COMPILER_PARAMS_ENV, False)
+    fast_compiler = bool(env_bool(ATTN_FAST_COMPILER_PARAMS_ENV, False)())
     use_uniform = (
-        env_bool(ATTN_UNIFORM_FIXED_M_ENV, False)
+        bool(env_bool(ATTN_UNIFORM_FIXED_M_ENV, False)())
         if uniform_fixed_m is None
         else bool(uniform_fixed_m)
     )
     use_disable_bc = (
-        (fast_compiler or env_bool(ATTN_DISABLE_BOUNDS_CHECKS_ENV, False))
+        (fast_compiler or bool(env_bool(ATTN_DISABLE_BOUNDS_CHECKS_ENV, False)()))
         if disable_bounds_checks is None
         else bool(disable_bounds_checks)
     )
     use_skip_barrier = (
-        (fast_compiler or env_bool(ATTN_SKIP_DEVICE_BARRIER_ENV, False))
+        (fast_compiler or bool(env_bool(ATTN_SKIP_DEVICE_BARRIER_ENV, False)()))
         if skip_device_barrier is None
         else bool(skip_device_barrier)
     )
     use_cost_est = (
-        env_bool(ATTN_COST_ESTIMATE_ENV, False)
+        bool(env_bool(ATTN_COST_ESTIMATE_ENV, False)())
         if cost_estimate is None
         else bool(cost_estimate)
     )
