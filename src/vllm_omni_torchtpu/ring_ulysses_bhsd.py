@@ -289,39 +289,14 @@ def _ring_ulysses_attention_body(
         kh = _seq_gather(kh)
         vh = _seq_gather(vh)
 
-    eff_slice_a2a = (
-        ring_output_slice_a2a_enabled() and s_local % 128 == 0
-        if output_slice_a2a is None
-        else bool(output_slice_a2a)
-    )
-    use_slice_a2a = uly_size > 1 and eff_slice_a2a
-
     out_ring = ring_flash_attention_bhsd(
         qh[None],
         kh[None],
         vh[None],
         ring_axis=ring_axis,
-        uly_axis=uly_axis,
         scale=scale,
-        kv_seq_len=kv_seq_len,
-        use_fixed_m=use_fixed_m,
-        qk_prescaled=qk_prescaled,
-        v_ok=precomputed_v_ok,
-        precomputed_stats=(
-            precomputed_stats[None] if precomputed_stats is not None else None
-        ),
-        output_uly_split=uly_size if use_slice_a2a else 1,
         residual_fn=residual_fn,
     )
-
-    if use_slice_a2a:
-        # out_ring has shape (U, 1, H / U, S_local, D) with S_local minor and
-        # D=128 2nd-minor; exchanging along major axis 0 keeps T(8,128) intact
-        # and avoids HA109 dim[0]=H/U sublane padding and SC transposes.
-        out_u = lax.all_to_all(
-            out_ring[:, 0], uly_axis, split_axis=0, concat_axis=0, tiled=True
-        )
-        return out_u.transpose(2, 0, 1, 3).reshape(s_local, inner)
 
     out_seq = out_ring[0]
     if uly_size > 1:
@@ -614,6 +589,22 @@ def ring_ulysses_layout(
     if world_size % block != 0:
         return None
     _check_ring_rank_layout(sp_group, ring_size, uly_size)
+
+    from vllm_omni_torchtpu.kernels.megakernels import attn_v4 as _attn_v4
+
+    if (
+        _attn_v4.attn_v4_enabled()
+        and _attn_v4.attn_v4_rev_d2d_enabled()
+        and uly_size == 2
+        and ring_size == 2
+    ):
+        s_local = hidden_states.shape[1]
+        kv_seq_len = _ring_padded_kv_seq_len(
+            s_local, ring_size=ring_size, uly_size=uly_size
+        )
+        if not can_use_uly_split_residual(s_local, kv_seq_len, uly_size, attn.head_dim):
+            return None
+
     return world_size // block, ring_size, uly_size
 
 
