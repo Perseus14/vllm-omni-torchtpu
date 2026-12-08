@@ -308,9 +308,9 @@ def test_recorder_attributes_and_reads_once(monkeypatch, tmp_path) -> None:
     reads: list[int] = []
     orig_read = ring_branch_stats._read
 
-    def _counting_read(tensors):
-        reads.append(len(tensors))
-        return orig_read(tensors)
+    def _counting_read(tensors, acc=None):
+        reads.append(len(tensors) + (0 if acc is None else int(acc.shape[0])))
+        return orig_read(tensors, acc=acc)
 
     monkeypatch.setattr(ring_branch_stats, "_read", _counting_read)
 
@@ -330,6 +330,7 @@ def test_recorder_attributes_and_reads_once(monkeypatch, tmp_path) -> None:
             ring_branch_stats.record(
                 torch.tensor(row, dtype=torch.int32).reshape(1, 1, 1, 5)
             )
+        ring_branch_stats.end_forward()
         assert reads == []  # nothing is read inside the denoising loop
     text = ring_branch_stats.end_request()
     assert reads == [9]

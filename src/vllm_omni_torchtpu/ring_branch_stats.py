@@ -69,6 +69,7 @@ class _State:
         self.step: int | None = None
         self.forward_idx = -1
         self.forwards: list[dict[str, Any]] = []
+        self.acc: torch.Tensor | None = None
         self.calls_outside_request = 0
         self.uninstrumented = 0
 
@@ -88,6 +89,7 @@ def begin_request() -> None:
     _state.step = None
     _state.forward_idx = -1
     _state.forwards = []
+    _state.acc = None
     _state.calls_outside_request = 0
     _state.uninstrumented = 0
 
@@ -109,17 +111,43 @@ def begin_forward(
             "expert": expert,
             "cfg": cfg_branch,
             "num_blocks": num_blocks,
+            "n": 0,
             "stats": [],
         }
     )
 
 
 def record(stats: torch.Tensor) -> None:
-    """Keeps one call's device stats tensor; does not read it."""
+    """Keeps one call's device stats tensor until end_forward compacts it."""
     if not _state.active or not _state.forwards:
         _state.calls_outside_request += 1
         return
-    _state.forwards[-1]["stats"].append(stats)
+    fwd = _state.forwards[-1]
+    fwd["stats"].append(stats)
+    fwd["n"] += 1
+
+
+def end_forward() -> None:
+    """Compacts this forward's stats into one small device tensor (no host sync).
+
+    Holding 1600 separate jax_op output tensors across 40 steps exhausts TPU
+    HBM; compacting once per forward keeps a single <=32 KiB device buffer live.
+    """
+    if not _state.active or not _state.forwards:
+        return
+    fwd = _state.forwards[-1]
+    tensors: list[torch.Tensor] = fwd["stats"]
+    if not tensors:
+        return
+    fwd["stats"] = []
+    step_buf = torch.cat([t.reshape(1, NUM_FIELDS) for t in tensors], dim=0)
+    _state.acc = (
+        step_buf if _state.acc is None else torch.cat([_state.acc, step_buf], dim=0)
+    )
+    if _state.acc.device.type == "tpu":
+        from vllm_torchtpu.utils import synchronize_tensors
+
+        synchronize_tensors(_state.acc, wait=False)
 
 
 def record_uninstrumented() -> None:
@@ -127,17 +155,22 @@ def record_uninstrumented() -> None:
     _state.uninstrumented += 1
 
 
-def _read(tensors: list[torch.Tensor]) -> list[list[int]]:
+def _read(
+    tensors: list[torch.Tensor], acc: torch.Tensor | None = None
+) -> list[list[int]]:
     """Reads all stats tensors back with one host transfer."""
-    if not tensors:
-        return []
-    chunks = [
-        torch.cat(
-            [t.reshape(1, NUM_FIELDS) for t in tensors[i : i + _READ_CHUNK]], dim=0
+    parts: list[torch.Tensor] = []
+    if acc is not None:
+        parts.append(acc)
+    for i in range(0, len(tensors), _READ_CHUNK):
+        parts.append(
+            torch.cat(
+                [t.reshape(1, NUM_FIELDS) for t in tensors[i : i + _READ_CHUNK]], dim=0
+            )
         )
-        for i in range(0, len(tensors), _READ_CHUNK)
-    ]
-    merged = chunks[0] if len(chunks) == 1 else torch.cat(chunks, dim=0)
+    if not parts:
+        return []
+    merged = parts[0] if len(parts) == 1 else torch.cat(parts, dim=0)
     return merged.to("cpu").to(torch.int64).tolist()
 
 
@@ -193,7 +226,7 @@ def summarize(
     attribution = "ok"
     pos = 0
     for fwd in forwards:
-        n = len(fwd["stats"])
+        n = fwd.get("n", len(fwd["stats"]))
         chunk = rows[pos : pos + n]
         pos += n
         if fwd["step"] is None or (
@@ -250,11 +283,13 @@ def end_request() -> str | None:
         return None
     _state.active = False
     forwards = _state.forwards
+    acc = _state.acc
     _state.forwards = []
+    _state.acc = None
     mode = _mode()
     line: dict[str, Any] = {"v": 1, "req_seq": _state.req_seq, **_ranks(), "mode": mode}
     try:
-        rows = _read([t for fwd in forwards for t in fwd["stats"]])
+        rows = _read([t for fwd in forwards for t in fwd["stats"]], acc=acc)
         line.update(summarize(forwards, rows, per_q_block=bool(mode["per_q_block"])))
     except Exception as exc:  # diagnostics must never fail a request
         line["error"] = repr(exc)
@@ -310,7 +345,10 @@ def apply_ring_branch_stats_patch() -> bool:
             getattr(getattr(self, "transformer", None), "cfg_branch", None),
             len(blocks) if blocks is not None else None,
         )
-        return orig_predict_noise(self, current_model=current_model, **kwargs)
+        try:
+            return orig_predict_noise(self, current_model=current_model, **kwargs)
+        finally:
+            end_forward()
 
     setattr(_diffuse, _PATCHED, True)
     Wan22Pipeline.diffuse = _diffuse
