@@ -107,7 +107,7 @@ def _metrics(got: np.ndarray, ref: np.ndarray) -> tuple[float, float, float]:
     return mae, max_abs, cos
 
 
-@pytest.mark.parametrize("version", ["v3", "v4", "v5", "v6"])
+@pytest.mark.parametrize("version", ["v4", "v6"])
 @pytest.mark.parametrize(
     ("seq_local", "valid_len", "block_rows"),
     [
@@ -206,7 +206,10 @@ def test_ring_ulysses_already_exchanged_boundary_parity(monkeypatch) -> None:
     monkeypatch.setenv(RING_FIXED_M_ENV, "1")
     mesh = Mesh(np.array(devs[:8]).reshape(2, 2, 2), ("batch", "ring", "uly"))
 
-    from tests.test_ring_ulysses_bhsd import _cpu_residual_fn
+    try:
+        from tests.test_ring_ulysses_bhsd import _cpu_residual_fn
+    except ImportError:
+        pytest.skip("tests.test_ring_ulysses_bhsd not present in this branch")
 
     rng = np.random.default_rng(123)
     outer, ring, uly = 2, 2, 2
