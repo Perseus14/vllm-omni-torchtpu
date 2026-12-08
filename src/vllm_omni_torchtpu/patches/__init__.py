@@ -136,6 +136,13 @@ def apply_omni_model_specific_patches() -> None:
     apply_wan_vae_conv_pad_patch()
     apply_wan_host_schedule_patch()
     apply_wan_vae_tile_merge_patches()
+    from vllm_omni_torchtpu.kernels.megakernels.oproj_xattn import (
+        patch_wan_mk_oproj_xattn,
+    )
+    from vllm_omni_torchtpu.kernels.megakernels.qkv_rope_d2d import patch_wan_mk_qkv
+
+    patch_wan_mk_oproj_xattn()
+    patch_wan_mk_qkv()
     patch_wan_ffn_megakernel()
     patch_wan_cross_attn_kv_cache()
     _patch_wan_norm_adaln()

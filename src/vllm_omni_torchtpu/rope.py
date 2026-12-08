@@ -32,14 +32,21 @@ native formula term for term. On a v7x Wan2.2-A14B block at 480p (32760
 tokens) this cuts ~7 ms per transformer layer (80.8 -> 73.9 ms).
 """
 
+import contextlib
 import functools
+import math
 from functools import cache as run_once
+from typing import Any
 
 import jax
 import torch
 from torch_tpu._internal import pallas
+from vllm_torchtpu.envs import env_bool
 
 from vllm_omni_torchtpu.kernels.diffusion_attention.qk_norm_rope import qk_norm_rope
+
+WAN_PRESCALE_QK_ENV = "VLLM_OMNI_TPU_WAN_PRESCALE_QK"
+_VALID_LOCAL_LEN_CACHE: dict[tuple[str, int, int], torch.Tensor] = {}
 
 
 @functools.cache
@@ -226,3 +233,103 @@ def wan_self_attention_fused(
     out = attn.attn(query, key, value, attn_metadata)
     out = out.flatten(2, 3).type_as(query)
     return attn.dropout(attn.to_out(out))
+
+
+def _wan_prescale_qk_enabled() -> bool:
+    return bool(env_bool(WAN_PRESCALE_QK_ENV, False)())
+
+
+def _resolve_valid_local_len(attn: Any, seq_local: int) -> int:
+    """Return this rank's valid local token count ``in [0, seq_local]``."""
+    attn_layer = getattr(attn, "attn", None)
+    ring_runner = getattr(attn_layer, "ring_runner", None)
+    sp_group = getattr(ring_runner, "_sp_group", None)
+    if sp_group is None:
+        return seq_local
+    ring_size = int(getattr(sp_group, "ring_world_size", 1) or 1)
+    uly_size = int(getattr(sp_group, "ulysses_world_size", 1) or 1)
+    if ring_size <= 0 or uly_size <= 0:
+        return seq_local
+    try:
+        from vllm_omni.diffusion.forward_context import (
+            get_forward_context,
+            is_forward_context_available,
+        )
+    except ImportError:
+        return seq_local
+    if not is_forward_context_available():
+        return seq_local
+    ctx = get_forward_context()
+    orig_seq = getattr(ctx, "sp_original_seq_len", None)
+    pad_size = getattr(ctx, "sp_padding_size", 0) or 0
+    if (
+        not bool(getattr(ctx, "sp_ring_shard_padded", False))
+        or pad_size <= 0
+        or orig_seq is None
+        or orig_seq % ring_size != 0
+    ):
+        return seq_local
+    shard_real = int(orig_seq) // ring_size
+    if not (0 < shard_real < seq_local * uly_size):
+        return seq_local
+    uly_rank = getattr(sp_group, "ulysses_rank", None)
+    if uly_rank is None:
+        from vllm_omni.diffusion.distributed.parallel_state import (
+            get_ulysses_parallel_rank,
+        )
+
+        uly_rank = get_ulysses_parallel_rank()
+    valid = shard_real - int(uly_rank) * seq_local
+    return max(0, min(seq_local, valid))
+
+
+def _get_valid_local_len_tensor(
+    attn: Any, seq_local: int, device: torch.device
+) -> torch.Tensor:
+    """Return a cached, materialized ``int32[1]`` tensor for ``valid_local_len``."""
+    valid_len = _resolve_valid_local_len(attn, seq_local)
+    dev_key = f"{device.type}:{device.index if device.index is not None else 0}"
+    cache_key = (dev_key, seq_local, valid_len)
+    cached = _VALID_LOCAL_LEN_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+    t = torch.tensor([valid_len], dtype=torch.int32, device=device)
+    if device.type == "tpu":
+        with contextlib.suppress(Exception):
+            import torch_tpu
+
+            torch_tpu.tpu.synchronize_tensors([t], wait=True)
+    _VALID_LOCAL_LEN_CACHE[cache_key] = t
+    return t
+
+
+def _resolve_softmax_scale(attn: Any) -> float:
+    attn_layer = getattr(attn, "attn", None)
+    attn_impl = getattr(attn_layer, "attention", None)
+    scale = getattr(attn_impl, "softmax_scale", None)
+    if scale is None:
+        scale = getattr(attn_layer, "softmax_scale", None)
+    if scale is None:
+        scale = 1.0 / math.sqrt(attn.head_dim)
+    return float(scale)
+
+
+def _set_qk_prescaled_flag(attn: Any, prescale: bool) -> None:
+    """Propagate ``_tpu_qk_prescaled`` to ``attn1``'s layer, impl, and ring runner."""
+    attn_layer = getattr(attn, "attn", None)
+    for target in (
+        attn_layer,
+        getattr(attn_layer, "attention", None),
+        getattr(attn_layer, "ring_runner", None),
+    ):
+        if target is not None and hasattr(target, "__dict__"):
+            target._tpu_qk_prescaled = prescale
+
+
+def _table_3d(t: torch.Tensor, seq: int, head_dim: int) -> torch.Tensor:
+    """Return ``(1 or B, seq, head_dim)`` repeated-pair RoPE table."""
+    if t.ndim == 2 and t.shape[-1] == head_dim:
+        return t.reshape(-1, seq, head_dim)
+    if t.ndim == 3 and t.shape[-1] == head_dim:
+        return t
+    return _repeat_pairs(t.reshape(t.shape[0], seq, -1))
