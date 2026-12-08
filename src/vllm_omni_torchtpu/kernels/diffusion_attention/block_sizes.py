@@ -75,9 +75,26 @@ import dataclasses
 import functools
 import logging
 import math
+import os
 from typing import Any
 
 _logger = logging.getLogger(__name__)
+
+ATTN_BLOCK_Q_ENV = "VLLM_OMNI_TPU_ATTN_BLOCK_Q"
+ATTN_ZERO_Q_PAD_ENV = "VLLM_OMNI_TPU_ATTN_ZERO_Q_PAD"
+
+
+def _env_flag(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _parse_block_q_override(raw: str | None) -> int | None:
+    if raw is None or not raw.strip():
+        return None
+    val = int(raw.strip())
+    if val <= 0:
+        raise ValueError(f"{ATTN_BLOCK_Q_ENV} must be positive, got {val}")
+    return val
 
 
 # Structural constants as multiples of the MXU edge, so they scale with the
@@ -97,6 +114,7 @@ _FIXED_M_KERNEL_MODES = frozenset({"fixedm"})
 # (40 heads x 128); 0.6 caps block_q at 4096 for head_dim 128 (0.3 on v6e
 # gives the same 38.4 MiB score-tile cap at 128 MiB reported VMEM).
 _FIXED_M_VMEM_FRACTION: dict[int, float] = {6: 0.3, 7: 0.6}
+_FIXED_M_ZERO_PAD_VMEM_FRACTION: dict[int, float] = {6: 0.4, 7: 0.75}
 
 # Generations whose block sizes were measured on hardware (no "uncalibrated"
 # warning).
@@ -336,6 +354,8 @@ def _search_block_q(
     bytes_per_element: int,
     spec: TpuSpec,
     kv_seq_len: int | None = None,
+    *,
+    step: int | None = None,
 ) -> int:
     """Cost-model search for block_q over the VMEM-feasible range.
 
@@ -361,10 +381,9 @@ def _search_block_q(
     vmem_max = _vmem_max_block_q(
         seq_len, block_kv_compute, block_kv, head_dim, bytes_per_element, spec
     )
+    q_step = spec.mxu_dim if step is None else step
     candidates = [
-        bq
-        for bq in range(spec.mxu_dim, vmem_max + 1, spec.mxu_dim)
-        if math.ceil(seq_len / bq) >= 2
+        bq for bq in range(q_step, vmem_max + 1, q_step) if math.ceil(seq_len / bq) >= 2
     ]
     if not candidates:  # seq <= mxu_dim: single full-extent block.
         candidates = [seq_len]
@@ -388,6 +407,9 @@ def autotune_block_sizes(
     spec: TpuSpec | None = None,
     kv_seq_len: int | None = None,
     kernel_mode: str = "online",
+    *,
+    zero_q_pad: bool | None = None,
+    block_q_override: int | None = None,
 ) -> dict[str, int]:
     """Derives custom-splash block sizes for a sequence length.
 
@@ -413,22 +435,63 @@ def autotune_block_sizes(
         spec = detect_spec()
     kv_seq = kv_seq_len if kv_seq_len is not None else seq_len
 
+    use_zero_q_pad = (
+        _env_flag(ATTN_ZERO_Q_PAD_ENV) if zero_q_pad is None else bool(zero_q_pad)
+    )
+    bq_override = (
+        _parse_block_q_override(os.environ.get(ATTN_BLOCK_Q_ENV))
+        if block_q_override is None
+        else block_q_override
+    )
+
+    block_kv = min(spec.safe_kv_block, kv_seq)
+    block_kv_compute = block_kv
+
+    if kernel_mode in _FIXED_M_KERNEL_MODES and bq_override is not None:
+        if bq_override % spec.num_lanes != 0 and bq_override < seq_len:
+            raise ValueError(
+                f"{ATTN_BLOCK_Q_ENV}={bq_override} must be divisible by "
+                f"num_lanes={spec.num_lanes}"
+            )
+        clamped_bq = min(bq_override, seq_len)
+        hard_limit = spec.vmem_bytes - _VMEM_RESERVE_BYTES
+        if (
+            vmem_footprint_bytes(clamped_bq, block_kv_compute, head_dim, block_kv)
+            <= hard_limit
+        ):
+            return {
+                "block_q": clamped_bq,
+                "block_kv": block_kv,
+                "block_kv_compute": block_kv_compute,
+            }
+        _logger.warning(
+            "%s=%d exceeds VMEM (%d MiB limit); falling back to autotuner.",
+            ATTN_BLOCK_Q_ENV,
+            bq_override,
+            hard_limit // 2**20,
+        )
+
     # Fixed-m tightens the block_q VMEM budget to the double-buffer ceiling
     # (~VMEM/2; see _FIXED_M_VMEM_FRACTION), keeping it out of the DMA cliff.
     # min() only lowers the caller's fraction; no entry for the gen is a no-op.
     if kernel_mode in _FIXED_M_KERNEL_MODES:
-        fixed_m_fraction = _FIXED_M_VMEM_FRACTION.get(spec.generation)
+        fraction_map = (
+            _FIXED_M_ZERO_PAD_VMEM_FRACTION
+            if use_zero_q_pad
+            else _FIXED_M_VMEM_FRACTION
+        )
+        fixed_m_fraction = fraction_map.get(spec.generation)
         if fixed_m_fraction is not None:
             spec = dataclasses.replace(
                 spec,
                 usable_vmem_fraction=min(spec.usable_vmem_fraction, fixed_m_fraction),
             )
 
-    # K/V block and MXU compute tile: the whole cliff-safe block, clamped to
-    # the K/V extent (not the query extent — they differ under 2D CP). A
-    # shorter K/V is one full-extent block, which is legal at any length.
-    block_kv = min(spec.safe_kv_block, kv_seq)
-    block_kv_compute = block_kv
+    step = (
+        spec.num_lanes
+        if (kernel_mode in _FIXED_M_KERNEL_MODES and use_zero_q_pad)
+        else spec.mxu_dim
+    )
 
     # block_q: cost-model search over the VMEM-feasible range.
     block_q = _search_block_q(
@@ -439,6 +502,7 @@ def autotune_block_sizes(
         bytes_per_element,
         spec,
         kv_seq_len=kv_seq,
+        step=step,
     )
 
     return {

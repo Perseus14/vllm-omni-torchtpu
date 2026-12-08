@@ -965,7 +965,6 @@ def _uly_split_plan(
     SparseCore layout transposes) and emits ``(U * H_u, D, S_local)`` directly for
     the reverse ``all_to_all`` (zero output slicing / stacking).
     """
-    del zero_q_pad  # autotune_block_sizes in this branch does not take zero_q_pad
     if (
         uly_size < 2
         or s_local <= 0
@@ -987,9 +986,9 @@ def _uly_split_plan(
         spec,
         eff_kv,
         "fixedm",
+        zero_q_pad=zero_q_pad,
+        block_q_override=block_q_override,
     )
-    if block_q_override is not None:
-        block_cfg["block_q"] = int(block_q_override)
     bsizes = _local_blocks(q_total, eff_kv, **block_cfg)
     if eff_kv <= bsizes.block_kv:
         return None
