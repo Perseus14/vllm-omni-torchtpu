@@ -2370,6 +2370,13 @@ def patch_wan_mk_oproj_xattn() -> None:
                 _can_rope = _rp.can_fuse_qk_norm_rope(
                     self.attn1, hidden_states, rotary_emb
                 )
+                _al = getattr(self.attn1, "attn", None)
+                _rr = getattr(_al, "ring_runner", None)
+                _sp = getattr(_rr, "_sp_group", None)
+                _gs = getattr(_al, "_get_active_parallel_strategy", None)
+                _st = _gs() if callable(_gs) else None
+                _rw = getattr(_sp, "ring_world_size", None)
+                _uw = getattr(_sp, "ulysses_world_size", None)
                 diag = (
                     f" [diag: o1_wb={'ok' if _o1 is not None else 'None'}"
                     f" to_out={type(self.attn1.to_out).__name__}"
@@ -2377,7 +2384,13 @@ def patch_wan_mk_oproj_xattn() -> None:
                     f" layout={_lay}"
                     f" can_ru={_can_ru}"
                     f" can_rope={_can_rope}"
-                    f" plan={'ok' if _plan is not None else 'None'}]"
+                    f" plan={'ok' if _plan is not None else 'None'}"
+                    f" use_ring={getattr(_al, 'use_ring', None)}"
+                    f" rr={'ok' if _rr is not None else 'None'}"
+                    f" sp={'ok' if _sp is not None else 'None'}"
+                    f" pref={getattr(_rr, 'attn_backend_pref', None)}"
+                    f" strat={getattr(_st, 'name', _st)}"
+                    f" r_u={_rw}/{_uw}]"
                 )
             logger.info(
                 "Track D first block: shape=%s used_reva2a=%s "
