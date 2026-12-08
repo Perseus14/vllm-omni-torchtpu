@@ -339,6 +339,7 @@ def test_v4_branch1_fixed_parity_variants(cfg_kwargs):
         fast_barrier=True,
         db_q_out=True,
         rev_d2d_safe_barrier=True,
+        persistent_branch0=True,
     )
     ip = pltpu.InterpretParams(detect_races=False)
 
@@ -430,9 +431,10 @@ def test_v4_branch0_race_free_and_per_tile_mk_vs_f64():
     assert float(diff_f64.max()) < 2e-2
 
 
-def test_v4_rev_d2d_two_consecutive_calls_race_free():
+def test_v4_rev_d2d_two_consecutive_calls_race_free(monkeypatch):
     # Verifies standalone REV_D2D=1 (+ 2-phase uly barrier) and REV_D2D_T=1
     # over two consecutive kernel calls with race detector ON.
+    monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_V4_PERSISTENT_BRANCH0", "1")
     q, k, v = _make_qkv(heads=2, seed=29)
     ip = pltpu.InterpretParams(detect_races=True)
 
@@ -558,7 +560,20 @@ def test_precomputed_stats_and_ring_attention_dispatch(monkeypatch):
     assert attn_v4_enabled() is False
     monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_V4", "1")
     monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_V4_REV_D2D", "1")
+    monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_V4_PERSISTENT_BRANCH0", "1")
     assert attn_v4_enabled() is True
+
+    import torch
+
+    mesh = Mesh(
+        np.array(jax.devices()).reshape(OUTER, RING, ULY),
+        ("batch", "ring", "uly"),
+    )
+    monkeypatch.setattr(
+        torch.tpu.pallas,
+        "get_pallas_mesh",
+        lambda *args, **kwargs: mesh,
+    )
 
     # Ensure op_name includes _v4 and _qx so jax_op cache keys never collide.
     _ring_ulysses_attention_op.cache_clear()
