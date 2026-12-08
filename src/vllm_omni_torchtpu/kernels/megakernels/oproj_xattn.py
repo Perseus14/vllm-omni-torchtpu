@@ -2370,6 +2370,11 @@ def patch_wan_mk_oproj_xattn() -> None:
                 _can_rope = _rp.can_fuse_qk_norm_rope(
                     self.attn1, hidden_states, rotary_emb
                 )
+                from vllm_omni.diffusion.forward_context import (
+                    get_ulysses_mode,
+                    is_forward_context_available,
+                )
+
                 _al = getattr(self.attn1, "attn", None)
                 _rr = getattr(_al, "ring_runner", None)
                 _sp = getattr(_rr, "_sp_group", None)
@@ -2377,20 +2382,36 @@ def patch_wan_mk_oproj_xattn() -> None:
                 _st = _gs() if callable(_gs) else None
                 _rw = getattr(_sp, "ring_world_size", None)
                 _uw = getattr(_sp, "ulysses_world_size", None)
+                _kv_d = (
+                    _ru._ring_padded_kv_seq_len(
+                        hidden_states.shape[1], ring_size=int(_rw), uly_size=int(_uw)
+                    )
+                    if (_rw and _uw)
+                    else None
+                )
+                _split_ok = (
+                    _ak.can_use_uly_split_residual(
+                        hidden_states.shape[1], _kv_d, int(_uw), self.attn1.head_dim
+                    )
+                    if _uw
+                    else None
+                )
+                _ws = (
+                    torch.distributed.get_world_size()
+                    if torch.distributed.is_initialized()
+                    else None
+                )
                 diag = (
                     f" [diag: o1_wb={'ok' if _o1 is not None else 'None'}"
-                    f" to_out={type(self.attn1.to_out).__name__}"
-                    f" drop={getattr(self.attn1.dropout, 'p', None)}"
                     f" layout={_lay}"
                     f" can_ru={_can_ru}"
-                    f" can_rope={_can_rope}"
-                    f" plan={'ok' if _plan is not None else 'None'}"
-                    f" use_ring={getattr(_al, 'use_ring', None)}"
-                    f" rr={'ok' if _rr is not None else 'None'}"
-                    f" sp={'ok' if _sp is not None else 'None'}"
-                    f" pref={getattr(_rr, 'attn_backend_pref', None)}"
-                    f" strat={getattr(_st, 'name', _st)}"
-                    f" r_u={_rw}/{_uw}]"
+                    f" fc={is_forward_context_available()}"
+                    f" umode={get_ulysses_mode(default='strict')}"
+                    f" sc={getattr(_st, '_scatter_idx', None)}"
+                    f" ga={getattr(_st, '_gather_idx', None)}"
+                    f" sy={getattr(_st, '_use_sync', None)}"
+                    f" pm={getattr(_st, '_ulysses_a2a_permute', None)}"
+                    f" ws={_ws} kv_d={_kv_d} split_ok={_split_ok}]"
                 )
             logger.info(
                 "Track D first block: shape=%s used_reva2a=%s "
