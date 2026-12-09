@@ -381,6 +381,7 @@ ATTN_V4_REV_D2D_T_ENV = "VLLM_OMNI_TPU_ATTN_V4_REV_D2D_T"
 ATTN_V4_REV_D2D_SAFE_BARRIER_ENV = "VLLM_OMNI_TPU_ATTN_V4_REV_D2D_SAFE_BARRIER"
 ATTN_V4_DB_Q_OUT_ENV = "VLLM_OMNI_TPU_ATTN_V4_DB_Q_OUT"
 ATTN_V4_BLOCK_KV_ENV = "VLLM_OMNI_TPU_ATTN_V4_BLOCK_KV"
+ATTN_V4_MASK_SCORES_ENV = "VLLM_OMNI_TPU_ATTN_V4_MASK_SCORES"
 
 # 8 x 2304 = 18432 = 9 x 2048: WAN 2.2 720p (s_local=18944) keeps the exact same
 # main/tail split with one fewer KV block per Ulysses shard, which removes one
@@ -416,6 +417,7 @@ class _V4KernelConfig:
     fast_barrier: bool
     db_q_out: bool
     rev_d2d_safe_barrier: bool
+    mask_scores: bool = False
 
 
 def _env_int(name: str, default: int) -> int:
@@ -492,6 +494,7 @@ def _resolve_v4_config(
     fast_barrier: bool | None = None,
     db_q_out: bool | None = None,
     rev_d2d_safe_barrier: bool | None = None,
+    mask_scores: bool | None = None,
 ) -> _V4KernelConfig:
     bkv = bsizes.block_kv
     req_fixed = (
@@ -555,6 +558,11 @@ def _resolve_v4_config(
             _env_flag(ATTN_V4_REV_D2D_SAFE_BARRIER_ENV, True)
             if rev_d2d_safe_barrier is None
             else bool(rev_d2d_safe_barrier)
+        ),
+        mask_scores=(
+            _env_flag(ATTN_V4_MASK_SCORES_ENV, False)
+            if mask_scores is None
+            else bool(mask_scores)
         ),
     )
 
@@ -719,7 +727,15 @@ def _mask_kv_tail(
     qk: jax.Array,
     v_chunk: jax.Array,
     valid_len: int,
+    *,
+    mask_scores: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
+    if mask_scores:
+        # SGLang #2452: 0/-inf additive tail mask avoids v_masked select & qk
+        # DEFAULT_MASK_VALUE select; exp2(-inf) = 0 zeroes out padded V rows.
+        qk_mask = lax.broadcasted_iota(jnp.int32, qk.shape, 0) < valid_len
+        qk_masked = qk + jnp.where(qk_mask, jnp.float32(0.0), jnp.float32(-jnp.inf))
+        return qk_masked, v_chunk
     v_mask = lax.broadcasted_iota(jnp.int32, v_chunk.shape, 0) < valid_len
     v_masked = jnp.where(v_mask, v_chunk, jnp.asarray(0, dtype=v_chunk.dtype))
     qk_mask = lax.broadcasted_iota(jnp.int32, qk.shape, 0) < valid_len
@@ -738,6 +754,7 @@ def _fixed_inner_step(
     score_scale: float,
     valid_len: int | None,
     bkv_compute_in: int,
+    mask_scores: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Single fixed-m update over one ``(bkv_c, sq)`` tile."""
     qk = lax.dot_general(
@@ -746,7 +763,7 @@ def _fixed_inner_step(
     if score_scale != 1.0:
         qk = qk * score_scale
     if valid_len is not None:
-        qk, v_chunk = _mask_kv_tail(qk, v_chunk, valid_len)
+        qk, v_chunk = _mask_kv_tail(qk, v_chunk, valid_len, mask_scores=mask_scores)
 
     sv_dims = (((0,), (0,)), ((), ()))
     rows = qk.shape[0]
@@ -782,6 +799,7 @@ def _online_inner_step(
     score_scale: float,
     valid_len: int | None,
     bkv_compute_in: int,
+    mask_scores: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Single online-softmax update over one ``(bkv_c, sq)`` tile."""
     qk = lax.dot_general(
@@ -790,7 +808,7 @@ def _online_inner_step(
     if score_scale != 1.0:
         qk = qk * score_scale
     if valid_len is not None:
-        qk, v_chunk = _mask_kv_tail(qk, v_chunk, valid_len)
+        qk, v_chunk = _mask_kv_tail(qk, v_chunk, valid_len, mask_scores=mask_scores)
 
     sv_dims = (((0,), (0,)), ((), ()))
     rows = qk.shape[0]
@@ -1201,6 +1219,7 @@ def _compute_tail_block(
                         score_scale=score_scale,
                         valid_len=valid_len,
                         bkv_compute_in=0,
+                        mask_scores=cfg.mask_scores,
                     )
                 else:
                     assert m_acc is not None
@@ -1214,6 +1233,7 @@ def _compute_tail_block(
                         score_scale=score_scale,
                         valid_len=valid_len,
                         bkv_compute_in=0,
+                        mask_scores=cfg.mask_scores,
                     )
 
             _write_sc(o_sc, si, o_acc, use_2d)

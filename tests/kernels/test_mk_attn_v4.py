@@ -31,8 +31,10 @@ from jax.sharding import PartitionSpec as P
 from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import BlockSizes
 from vllm_omni_torchtpu.kernels.megakernels.attn_v4 import (
     ATTN_V4_BLOCK_KV_ENV,
+    ATTN_V4_MASK_SCORES_ENV,
     _maybe_override_block_kv,
     _plan_inline_tail,
+    _resolve_v4_config,
     _V4KernelConfig,
     attn_v4_enabled,
     compute_per_tile_mk_uly_split,
@@ -1057,3 +1059,119 @@ def test_v4_branch0_non_persistent_fallback(monkeypatch):
     diff_pt = np.abs(np.asarray(ref, np.float32) - np.asarray(cand_pt, np.float32))
     assert float(diff_pt.mean()) < 1e-4
     assert float(diff_pt.max()) < 2e-2
+
+
+def _rel_l2(a: np.ndarray, b: np.ndarray) -> float:
+    denom = float(np.linalg.norm(b.ravel()))
+    return float(np.linalg.norm((a - b).ravel())) / max(denom, 1e-12)
+
+
+def test_v4_p14_mask_scores_config(monkeypatch):
+    bs = BlockSizes(4736, 2304)
+    monkeypatch.delenv(ATTN_V4_MASK_SCORES_ENV, raising=False)
+    cfg_default = _resolve_v4_config(bs)
+    assert cfg_default.mask_scores is False
+
+    monkeypatch.setenv(ATTN_V4_MASK_SCORES_ENV, "1")
+    cfg_on = _resolve_v4_config(bs)
+    assert cfg_on.mask_scores is True
+
+
+def test_v4_p14_mask_scores_parity(monkeypatch: pytest.MonkeyPatch):
+    kv_seq_len = S_LOCAL * ULY - 85
+    q, k, v = _make_qkv(heads=2, seed=53)
+    ref_base = np.asarray(
+        _run_3d(
+            lambda qi, ki, vi: ring_flash_attention_uly_split_v4(
+                qi[0, 0],
+                ki[0, 0],
+                vi[0, 0],
+                uly_size=ULY,
+                ring_axis="ring",
+                uly_axis="uly",
+                kv_seq_len=kv_seq_len,
+                zero_q_pad=True,
+                block_q_override=512,
+                rev_d2d=False,
+                interpret=pltpu.InterpretParams(detect_races=False),
+            )[None, None],
+            q,
+            k,
+            v,
+        ),
+        np.float32,
+    )
+
+    monkeypatch.setenv(ATTN_V4_MASK_SCORES_ENV, "1")
+    ip = pltpu.InterpretParams(detect_races=False)
+    cand = np.asarray(
+        _run_3d(
+            lambda qi, ki, vi: ring_flash_attention_uly_split_v4(
+                qi[0, 0],
+                ki[0, 0],
+                vi[0, 0],
+                uly_size=ULY,
+                ring_axis="ring",
+                uly_axis="uly",
+                kv_seq_len=kv_seq_len,
+                zero_q_pad=True,
+                block_q_override=512,
+                rev_d2d=False,
+                interpret=ip,
+            )[None, None],
+            q,
+            k,
+            v,
+        ),
+        np.float32,
+    )
+    assert _rel_l2(cand, ref_base) < 1e-4
+
+    # Also verify non-8-aligned tail with MASK_SCORES=1 in hybrid online path.
+    qo, ko, vo = _make_qkv(heads=2, outlier_heads=(1,), seed=59)
+    ref_onl = np.asarray(
+        _run_3d(
+            lambda qi, ki, vi: ring_flash_attention_uly_split_v4(
+                qi[0, 0],
+                ki[0, 0],
+                vi[0, 0],
+                uly_size=ULY,
+                ring_axis="ring",
+                uly_axis="uly",
+                kv_seq_len=kv_seq_len,
+                zero_q_pad=True,
+                block_q_override=512,
+                persistent_branch0=True,
+                rev_d2d=False,
+                interpret=ip,
+                v4_config=_resolve_v4_config(BlockSizes(512, 2048), mask_scores=False),
+            )[None, None],
+            qo,
+            ko,
+            vo,
+        ),
+        np.float32,
+    )
+    cand_onl = np.asarray(
+        _run_3d(
+            lambda qi, ki, vi: ring_flash_attention_uly_split_v4(
+                qi[0, 0],
+                ki[0, 0],
+                vi[0, 0],
+                uly_size=ULY,
+                ring_axis="ring",
+                uly_axis="uly",
+                kv_seq_len=kv_seq_len,
+                zero_q_pad=True,
+                block_q_override=512,
+                persistent_branch0=True,
+                rev_d2d=False,
+                interpret=ip,
+            )[None, None],
+            qo,
+            ko,
+            vo,
+        ),
+        np.float32,
+    )
+    assert _rel_l2(cand_onl, ref_onl) < 1e-4
