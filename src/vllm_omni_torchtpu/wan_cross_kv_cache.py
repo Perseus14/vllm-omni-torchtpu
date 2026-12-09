@@ -11,29 +11,32 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Opt-in exact cross-attention text K/V precompute cache for Wan2.2 T2V.
+"""Opt-in exact cross-attention text K/V precompute cache for Wan2.2 T2V and I2V.
 
 Ported from upstream PR #54 by Jitendra Jalwaniya.
 
-Across all denoising steps of a Wan2.2 T2V request, ``encoder_hidden_states``
-(prompt / negative prompt embeddings) is constant, yet every step recomputes
-``condition_embedder.text_embedder`` and per-block ``attn2.to_k`` /
-``attn2.norm_k`` / ``attn2.to_v``.
+Across all denoising steps of a Wan2.2 T2V or I2V-A14B request,
+``encoder_hidden_states`` (prompt / negative prompt embeddings) is constant,
+yet every step recomputes ``condition_embedder.text_embedder`` and per-block
+``attn2.to_k`` / ``attn2.norm_k`` / ``attn2.to_v``.
 
 When ``VLLM_OMNI_TPU_WAN_CACHE_CROSS_ATTN_KV=1`` (default off):
-- On the first step of an expert for a given ``encoder_hidden_states`` tensor,
-  ``text_embedder`` and all blocks' ``attn2`` ``(k, v)`` tensors are computed
-  once, flushed non-blockingly on TPU, and cached on the transformer instance.
+- On the first step of an expert for a given ``encoder_hidden_states`` tensor
+  (with ``encoder_hidden_states_image is None``), ``text_embedder`` and all
+  blocks' ``attn2`` ``(k, v)`` tensors are computed once, flushed
+  non-blockingly on TPU, and cached on the transformer instance.
 - Subsequent steps reuse the exact cached ``(k, v)`` tensors while keeping
   every block graph identical across steps.
-- Switching from ``transformer`` to ``transformer_2`` clears the first expert's
-  cache, and exiting ``Wan22Pipeline.diffuse`` or reloading weights clears all
-  cached tensors.
+- Switching between ``transformer`` and ``transformer_2`` clears the inactive
+  expert's cache, and exiting ``diffuse`` on ``Wan22Pipeline`` /
+  ``Wan22I2VPipeline`` (and sibling/subclass Wan pipelines) or reloading
+  weights clears all cached tensors.
 """
 
 from __future__ import annotations
 
 import functools
+import importlib
 import threading
 import weakref
 from collections import OrderedDict
@@ -99,9 +102,11 @@ def _extract_transformer_inputs(
     args: tuple[Any, ...], kwargs: dict[str, Any]
 ) -> tuple[torch.Tensor | None, Any]:
     raw_enc = kwargs.get("encoder_hidden_states", args[2] if len(args) >= 3 else None)
-    raw_img = kwargs.get(
-        "encoder_hidden_states_image", args[3] if len(args) >= 4 else None
-    )
+    raw_img = kwargs.get("encoder_hidden_states_image")
+    if raw_img is None:
+        raw_img = kwargs.get("encoder_hidden_states_img")
+    if raw_img is None and len(args) >= 4:
+        raw_img = args[3]
     return raw_enc if isinstance(raw_enc, torch.Tensor) else None, raw_img
 
 
@@ -177,12 +182,114 @@ def _get_or_compute_entry(
     return entry
 
 
+def _clear_pipeline_cross_kv_caches(pipeline: Any) -> None:
+    clear_wan_cross_kv_cache(getattr(pipeline, "transformer", None))
+    clear_wan_cross_kv_cache(getattr(pipeline, "transformer_2", None))
+
+
+def _collect_wan_pipeline_classes() -> list[type[Any]]:
+    from vllm_omni.diffusion.models.wan2_2 import pipeline_wan2_2
+
+    classes: list[type[Any]] = [pipeline_wan2_2.Wan22Pipeline]
+    for attr in ("WanT2VDMD2Pipeline", "WanPipeline"):
+        cls = getattr(pipeline_wan2_2, attr, None)
+        if isinstance(cls, type):
+            classes.append(cls)
+
+    optional_modules = (
+        (
+            "vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2_i2v",
+            ("Wan22I2VPipeline", "WanI2VDMD2Pipeline", "WanImageToVideoPipeline"),
+        ),
+        (
+            "vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2_vace",
+            ("Wan22VACEPipeline",),
+        ),
+    )
+    for mod_name, attrs in optional_modules:
+        try:
+            mod = importlib.import_module(mod_name)
+        except ModuleNotFoundError as exc:
+            if exc.name == mod_name or (
+                exc.name is not None and mod_name.startswith(f"{exc.name}.")
+            ):
+                continue
+            raise
+        for attr in attrs:
+            cls = getattr(mod, attr, None)
+            if isinstance(cls, type):
+                classes.append(cls)
+
+    try:
+        wan2_2_pkg = importlib.import_module("vllm_omni.diffusion.models.wan2_2")
+    except ModuleNotFoundError:
+        wan2_2_pkg = None
+    if wan2_2_pkg is not None:
+        for attr in (
+            "Wan22Pipeline",
+            "Wan22I2VPipeline",
+            "WanPipeline",
+            "WanImageToVideoPipeline",
+            "WanT2VDMD2Pipeline",
+            "WanI2VDMD2Pipeline",
+            "Wan22VACEPipeline",
+        ):
+            cls = getattr(wan2_2_pkg, attr, None)
+            if isinstance(cls, type):
+                classes.append(cls)
+
+    deduped: list[type[Any]] = []
+    seen: set[int] = set()
+    for cls in classes:
+        if id(cls) not in seen:
+            seen.add(id(cls))
+            deduped.append(cls)
+    # Patch base classes before subclasses so inherited methods are not re-wrapped.
+    deduped.sort(key=lambda cls: len(cls.__mro__))
+    return deduped
+
+
+def _patch_wan_pipeline_class(pipeline_cls: type[Any]) -> None:
+    predict_noise = getattr(pipeline_cls, "predict_noise", None)
+    if predict_noise is not None and not getattr(predict_noise, _PATCHED, False):
+        orig_predict_noise = predict_noise
+
+        @functools.wraps(orig_predict_noise)
+        def _clearing_predict_noise(
+            self: Any, current_model: Any = None, **kwargs: Any
+        ) -> Any:
+            t1 = getattr(self, "transformer", None)
+            t2 = getattr(self, "transformer_2", None)
+            if t1 is not None and t2 is not None and t1 is not t2:
+                if current_model is t2:
+                    clear_wan_cross_kv_cache(t1)
+                elif current_model is t1 or current_model is None:
+                    clear_wan_cross_kv_cache(t2)
+            return orig_predict_noise(self, current_model=current_model, **kwargs)
+
+        setattr(_clearing_predict_noise, _PATCHED, True)
+        pipeline_cls.predict_noise = _clearing_predict_noise
+
+    diffuse = getattr(pipeline_cls, "diffuse", None)
+    if diffuse is not None and not getattr(diffuse, _PATCHED, False):
+        orig_diffuse = diffuse
+
+        @functools.wraps(orig_diffuse)
+        def _clearing_diffuse(self: Any, *args: Any, **kwargs: Any) -> Any:
+            try:
+                return orig_diffuse(self, *args, **kwargs)
+            finally:
+                _clear_pipeline_cross_kv_caches(self)
+
+        setattr(_clearing_diffuse, _PATCHED, True)
+        pipeline_cls.diffuse = _clearing_diffuse
+
+
 def patch_wan_cross_attn_kv_cache() -> None:
     """Install the opt-in exact cross-attention text KV cache for Wan2.2."""
     if not wan_cross_kv_cache_enabled():
         return
 
-    from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import Wan22Pipeline
     from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import (
         WanCrossAttention,
         WanTimeTextImageEmbedding,
@@ -306,37 +413,12 @@ def patch_wan_cross_attn_kv_cache() -> None:
         setattr(_clearing_load_weights, _PATCHED, True)
         WanTransformer3DModel.load_weights = _clearing_load_weights  # type: ignore[method-assign]
 
-    if not getattr(Wan22Pipeline.predict_noise, _PATCHED, False):
-        orig_predict_noise = Wan22Pipeline.predict_noise
-
-        @functools.wraps(orig_predict_noise)
-        def _clearing_predict_noise(
-            self: Any, current_model: Any = None, **kwargs: Any
-        ) -> Any:
-            t1 = getattr(self, "transformer", None)
-            t2 = getattr(self, "transformer_2", None)
-            if t1 is not None and current_model is t2 and t1 is not t2:
-                clear_wan_cross_kv_cache(t1)
-            return orig_predict_noise(self, current_model=current_model, **kwargs)
-
-        setattr(_clearing_predict_noise, _PATCHED, True)
-        Wan22Pipeline.predict_noise = _clearing_predict_noise  # type: ignore[method-assign]
-
-    if not getattr(Wan22Pipeline.diffuse, _PATCHED, False):
-        orig_diffuse = Wan22Pipeline.diffuse
-
-        @functools.wraps(orig_diffuse)
-        def _clearing_diffuse(self: Any, *args: Any, **kwargs: Any) -> Any:
-            try:
-                return orig_diffuse(self, *args, **kwargs)
-            finally:
-                clear_wan_cross_kv_cache(getattr(self, "transformer", None))
-                clear_wan_cross_kv_cache(getattr(self, "transformer_2", None))
-
-        setattr(_clearing_diffuse, _PATCHED, True)
-        Wan22Pipeline.diffuse = _clearing_diffuse  # type: ignore[method-assign]
+    pipeline_classes = _collect_wan_pipeline_classes()
+    for pipeline_cls in pipeline_classes:
+        _patch_wan_pipeline_class(pipeline_cls)
 
     logger.info(
-        "Applied TPU patch: %s (cross-attn text KV cache).",
+        "Applied TPU patch: %s (cross-attn text KV cache; pipelines=%s).",
         WAN_CACHE_CROSS_ATTN_KV_ENV,
+        [cls.__name__ for cls in pipeline_classes],
     )
