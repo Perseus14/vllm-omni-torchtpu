@@ -2104,10 +2104,13 @@ def patch_wan_mk_oproj_xattn() -> None:
         use_mk_qkv = False
         try:
             from vllm_omni_torchtpu.kernels.megakernels.qkv_rope_d2d import (
+                _maybe_pack_qkv_kn,
                 _mk_qkv_tiling,
-                _resolve_to_qkv_kn,
+                _resolve_qkv_weight_and_kn,
                 can_use_mk_qkv,
                 wan_mk_qkv_enabled,
+                wan_qkv_kn_enabled,
+                wan_qkv_kn_replace_enabled,
                 wan_self_attention_mk_qkv,
             )
 
@@ -2216,11 +2219,24 @@ def patch_wan_mk_oproj_xattn() -> None:
                         block_rows, m_sub, k_chunk, n_sub, weight_layout = (
                             _mk_qkv_tiling()
                         )
-                        qkv_weights_kn = bool(
-                            _resolve_to_qkv_kn(
-                                self.attn1.to_qkv, hidden_states.shape[2]
-                            )
+                        qkv_resolved = _resolve_qkv_weight_and_kn(
+                            self.attn1.to_qkv, hidden_states.shape[2]
                         )
+                        if qkv_resolved is None:
+                            raise ValueError(
+                                "wan_mk_qkv_attn_reva2a: incompatible to_qkv weight"
+                            )
+                        w_qkv, qkv_weights_kn = qkv_resolved
+                        if (
+                            not qkv_weights_kn
+                            and wan_qkv_kn_enabled()
+                            and weight_layout != "nk"
+                        ):
+                            w_qkv, qkv_weights_kn = _maybe_pack_qkv_kn(
+                                self.attn1.to_qkv,
+                                w_qkv,
+                                replace=wan_qkv_kn_replace_enabled(),
+                            )
                         fused_cd_op = _mk_qkv_attn_reva2a_op(
                             outer,
                             ring_size,
@@ -2242,7 +2258,7 @@ def patch_wan_mk_oproj_xattn() -> None:
                             hidden_states.reshape(1, 1, 1, 1, s_local, 5120),
                             scale_msa.reshape(1, 1, 1, 1, 1, 5120),
                             shift_msa.reshape(1, 1, 1, 1, 1, 5120),
-                            self.attn1.to_qkv.weight,
+                            w_qkv,
                             self.attn1.to_qkv.bias,
                             self.attn1.norm_q.weight,
                             self.attn1.norm_k.weight,

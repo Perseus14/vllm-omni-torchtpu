@@ -214,8 +214,11 @@ def wan_self_attention_fused(
     cos, sin = rotary_emb  # (1 or batch, seq, 1, head_dim / 2)
 
     def table(t: torch.Tensor) -> torch.Tensor:
-        t = _repeat_pairs(t.reshape(t.shape[0], seq, -1))
-        return t.expand(batch, seq, attn.head_dim).reshape(batch * seq, -1)
+        return (
+            _table_3d(t, seq, attn.head_dim)
+            .expand(batch, seq, attn.head_dim)
+            .reshape(batch * seq, -1)
+        )
 
     query, key = _qk_norm_rope_op()(
         qkv.reshape(batch * seq, width),

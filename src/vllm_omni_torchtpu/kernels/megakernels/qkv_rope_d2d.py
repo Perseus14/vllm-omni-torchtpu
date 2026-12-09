@@ -1326,7 +1326,10 @@ WAN_MK_QKV_K_CHUNK_ENV = "VLLM_OMNI_TPU_WAN_MK_QKV_K_CHUNK"
 WAN_MK_QKV_N_SUB_ENV = "VLLM_OMNI_TPU_WAN_MK_QKV_N_SUB"
 WAN_MK_QKV_M_SUB_ENV = "VLLM_OMNI_TPU_WAN_MK_QKV_M_SUB"
 WAN_MK_QKV_WEIGHT_LAYOUT_ENV = "VLLM_OMNI_TPU_WAN_MK_QKV_WEIGHT_LAYOUT"
+WAN_QKV_KN_ENV = "VLLM_OMNI_TPU_WAN_QKV_KN"
+WAN_QKV_KN_REPLACE_ENV = "VLLM_OMNI_TPU_WAN_QKV_KN_REPLACE_WEIGHTS"
 _PATCHED_ATTR = "_tpu_wan_mk_qkv_patched"
+_QKV_KN_LINEAR_WRAPPED = "_tpu_wan_qkv_kn_wrapped"
 _LOGGED_MK_QKV_ACTIVE = False
 _LOGGED_MK_QKV_BYPASS_REASONS: set[str] = set()
 
@@ -1383,6 +1386,16 @@ def wan_mk_qkv_v6_enabled() -> bool:
     return _env_flag(WAN_MK_QKV_V6_ENV, False)
 
 
+def wan_qkv_kn_enabled() -> bool:
+    """Whether opt-in ``(K, N)`` pre-packing for ``attn1.to_qkv`` is enabled."""
+    return _env_flag(WAN_QKV_KN_ENV, False)
+
+
+def wan_qkv_kn_replace_enabled() -> bool:
+    """Whether ``WAN_QKV_KN`` frees the original ``(N, K)`` HBM weight after packing."""
+    return _env_flag(WAN_QKV_KN_REPLACE_ENV, True)
+
+
 def _mk_qkv_tiling() -> tuple[int, int, int, int, str]:
     block_rows = _env_int(WAN_MK_QKV_BLOCK_ROWS_ENV, DEFAULT_BLOCK_ROWS)
     m_sub = _env_int(WAN_MK_QKV_M_SUB_ENV, DEFAULT_M_SUB)
@@ -1394,12 +1407,56 @@ def _mk_qkv_tiling() -> tuple[int, int, int, int, str]:
     return block_rows, m_sub, k_chunk, n_sub, weight_layout
 
 
-def _resolve_to_qkv_kn(to_qkv: Any, dim: int) -> bool | None:
-    """Return True for (K, N), False for (N, K), or None if incompatible."""
+def _is_qkv_kn_eligible(linear: Any) -> bool:
+    """Return True if ``to_qkv`` can be safely packed to ``(K, N)``."""
+    from vllm_torchtpu.layers.adapter.linear_common import (
+        KEEP_VLLM_LAYOUT_ATTR,
+        WEIGHT_FLIPPED_ATTR,
+    )
+
+    if getattr(linear, KEEP_VLLM_LAYOUT_ATTR, False):
+        return False
+    if getattr(linear, WEIGHT_FLIPPED_ATTR, False):
+        return False
+    if getattr(linear, "tp_size", 1) != 1:
+        return False
+    qm = getattr(linear, "quant_method", None)
+    return qm is None or "Unquantized" in qm.__class__.__name__
+
+
+def _maybe_pack_qkv_kn(linear: Any, w_cur: Any, *, replace: bool) -> tuple[Any, bool]:
+    """Lazily pack ``linear.weight`` to ``(K, N)`` when eligible."""
+    from vllm_omni_torchtpu.kernels.megakernels import wan_kn_tile_pack
+
+    if not _is_qkv_kn_eligible(linear):
+        return w_cur, False
+    wan_kn_tile_pack.wrap_kn_2d_linear(
+        linear,
+        env_name=WAN_QKV_KN_ENV,
+        wrap_flag=_QKV_KN_LINEAR_WRAPPED,
+        orig_attr="_tpu_orig_qkv_kn_forward",
+    )
+    w_kn = wan_kn_tile_pack.packed_kn_2d(linear, replace=replace)
+    return w_kn, True
+
+
+def _resolve_qkv_weight_and_kn(to_qkv: Any, dim: int) -> tuple[Any, bool] | None:
+    """Return ``(weight, weights_kn)`` for ``to_qkv`` or None if incompatible."""
+    from vllm_omni_torchtpu.kernels.megakernels import wan_kn_tile_pack
+
+    cached_kn = wan_kn_tile_pack.get_cached_kn_2d(to_qkv)
+    if cached_kn is not None and tuple(cached_kn.shape) == (dim, 3 * dim):
+        return cached_kn, True
     w = getattr(to_qkv, "weight", None)
     if w is None or tuple(w.shape) not in ((3 * dim, dim), (dim, 3 * dim)):
         return None
-    return tuple(w.shape) == (dim, 3 * dim)
+    return w, tuple(w.shape) == (dim, 3 * dim)
+
+
+def _resolve_to_qkv_kn(to_qkv: Any, dim: int) -> bool | None:
+    """Return True for (K, N), False for (N, K), or None if incompatible."""
+    resolved = _resolve_qkv_weight_and_kn(to_qkv, dim)
+    return None if resolved is None else resolved[1]
 
 
 def can_use_mk_qkv(
@@ -1531,7 +1588,16 @@ def wan_self_attention_mk_qkv(
     q_scale = (rope._resolve_softmax_scale(attn) * LOG2_E) if prescale else 1.0
     rope._set_qk_prescaled_flag(attn, prescale)
     block_rows, m_sub, k_chunk, n_sub, weight_layout = _mk_qkv_tiling()
-    weights_kn = bool(_resolve_to_qkv_kn(attn.to_qkv, dim))
+    resolved = _resolve_qkv_weight_and_kn(attn.to_qkv, dim)
+    if resolved is None:
+        raise ValueError("wan_self_attention_mk_qkv: incompatible to_qkv weight")
+    w_qkv, weights_kn = resolved
+    if not weights_kn and wan_qkv_kn_enabled() and weight_layout != "nk":
+        w_qkv, weights_kn = _maybe_pack_qkv_kn(
+            attn.to_qkv,
+            w_qkv,
+            replace=wan_qkv_kn_replace_enabled(),
+        )
     use_v6 = wan_mk_qkv_v6_enabled()
     use_v5 = wan_mk_qkv_v5_enabled()
     use_v4 = wan_mk_qkv_v4_enabled()
@@ -1576,7 +1642,7 @@ def wan_self_attention_mk_qkv(
         hidden_states.reshape(1, 1, 1, batch, seq_local, dim),
         scale_msa.reshape(1, 1, 1, batch, 1, dim),
         shift_msa.reshape(1, 1, 1, batch, 1, dim),
-        attn.to_qkv.weight,
+        w_qkv,
         attn.to_qkv.bias,
         attn.norm_q.weight,
         attn.norm_k.weight,
