@@ -833,3 +833,275 @@ def test_ring4_interpret_per_q_block_mixed_uniform_and_v_ok() -> None:
             assert rel_l2 < 1e-2, (
                 f"case={case_name}, pinned={pinned}: rel_l2={rel_l2:.6f}"
             )
+
+
+def test_inline_tail_blocks_skip_barrier_and_lse_eps(monkeypatch) -> None:
+    for env_name in (
+        "VLLM_OMNI_RING_INLINE_TAIL",
+        "VLLM_OMNI_RING_INLINE_TAIL_BKV",
+        "VLLM_OMNI_RING_SKIP_BARRIER",
+        "VLLM_OMNI_TPU_ATTN_LSE_EPS",
+    ):
+        monkeypatch.delenv(env_name, raising=False)
+
+    assert ring_kernel._inline_tail_enabled() is False
+    assert ring_kernel._skip_barrier_enabled() is False
+    assert ring_kernel._lse_eps() == 1e-20
+    default_b = ring_kernel.Blocks.for_shard(18900, 4, use_fixed_m=True)
+    assert (
+        default_b.block_q,
+        default_b.block_kv,
+        default_b.block_kv_compute,
+        default_b.block_q_sub,
+    ) == (19200, 3328, 3328, 3200)
+
+    monkeypatch.setenv("VLLM_OMNI_RING_INLINE_TAIL", "1")
+    monkeypatch.setenv("VLLM_OMNI_RING_SKIP_BARRIER", "1")
+    monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_LSE_EPS", "1e-37")
+    assert ring_kernel._inline_tail_enabled() is True
+    assert ring_kernel._skip_barrier_enabled() is True
+    assert ring_kernel._lse_eps() == 1e-37
+
+    for use_fixed_m in (True, False):
+        b = ring_kernel.Blocks.for_shard(18900, 4, use_fixed_m=use_fixed_m)
+        assert b == ring_kernel.Blocks(18944, 2304, 2304, 2304, 4736)
+        assert b.kv_pad_len(18900) == 18944
+        assert (
+            ring_kernel.estimate_vmem_bytes(
+                b.block_q,
+                b.block_q_sub or 128,
+                b.block_kv,
+                b.block_kv_compute,
+                single_buffered_q=True,
+            )
+            <= ring_kernel._V7X_VMEM_CAP_BYTES
+        )
+
+    monkeypatch.setenv("VLLM_OMNI_RING_INLINE_TAIL_BKV", "3072")
+    b3072 = ring_kernel.Blocks.for_shard(18900, 4, use_fixed_m=True)
+    assert b3072 == ring_kernel.Blocks(18944, 3072, 1536, 1536, 4736)
+    assert b3072.kv_pad_len(18900) == 18944
+    assert (
+        ring_kernel.estimate_vmem_bytes(
+            b3072.block_q,
+            b3072.block_q_sub or 128,
+            b3072.block_kv,
+            b3072.block_kv_compute,
+            single_buffered_q=True,
+        )
+        <= ring_kernel._V7X_VMEM_CAP_BYTES
+    )
+
+    pinned_256 = ring_kernel.Blocks.for_shard(
+        600, 4, pinned={"block_q": 256, "block_kv": 256, "block_q_sub": 256}
+    )
+    assert pinned_256.kv_pad_len(600) == 640
+    assert pinned_256.kv_pad_len(500) == 512
+    assert pinned_256.kv_pad_len(512) == 512
+
+
+def test_lse_eps_sub_1e20_interpret(monkeypatch) -> None:
+    import jax
+    import jax.numpy as jnp
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    cpu_dev = jax.devices("cpu")[0]
+    mesh = Mesh(np.array([cpu_dev]).reshape(1, 1, 1), ("batch", "ring", "uly"))
+    spec = PartitionSpec("batch", "ring", "uly")
+
+    q = jnp.ones((1, 128, 1, 128), dtype=jnp.bfloat16) * 0.0
+    k = jnp.ones((1, 128, 1, 128), dtype=jnp.bfloat16) * 0.0
+    v = jnp.ones((1, 128, 1, 128), dtype=jnp.bfloat16)
+    # m_eff = 100.0 - 0.0 = 100.0 => l = 128 * 2^-100 (~1e-28, between 1e-37 and 1e-20).
+    mk = jnp.array([[100.0], [1.0]], dtype=jnp.float32)
+
+    def _run_with_eps(eps: str | None) -> np.ndarray:
+        if eps is None:
+            monkeypatch.delenv("VLLM_OMNI_TPU_ATTN_LSE_EPS", raising=False)
+        else:
+            monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_LSE_EPS", eps)
+        pltpu.reset_tpu_interpret_mode_state()
+        fn = jax.jit(
+            jax.shard_map(
+                lambda q_s, k_s, v_s: ring_kernel.ring_attention_forward(
+                    jnp.swapaxes(q_s[0, 0, 0], 1, 2),
+                    jnp.swapaxes(k_s[0, 0, 0], 1, 2),
+                    jnp.swapaxes(v_s[0, 0, 0], 1, 2),
+                    block_q=128,
+                    block_kv=128,
+                    block_kv_compute=128,
+                    block_kv_compute_in=128,
+                    q_sub_block=128,
+                    q_seq_len=128,
+                    kv_seq_len=128,
+                    ring_axis="ring",
+                    ring_size=1,
+                    axis_names=("batch", "ring", "uly"),
+                    use_fixed_m=True,
+                    uniform_fixed_m=True,
+                    mk=mk,
+                    fixed_m_recenter=0.0,
+                    interpret=pltpu.InterpretParams(detect_races=False),
+                )[None, None, None],
+                mesh=mesh,
+                in_specs=(spec, spec, spec),
+                out_specs=spec,
+                check_vma=False,
+            )
+        )
+        sh = NamedSharding(mesh, spec)
+        out = fn(
+            jax.device_put(q[None, None, None], sh),
+            jax.device_put(k[None, None, None], sh),
+            jax.device_put(v[None, None, None], sh),
+        )
+        return np.asarray(out, dtype=np.float32)
+
+    default_out = _run_with_eps(None)
+    assert float(np.max(np.abs(default_out))) < 1e-6
+    exact_out = _run_with_eps("1e-37")
+    np.testing.assert_allclose(exact_out, 1.0, rtol=1e-2, atol=1e-2)
+
+
+def test_ring4_interpret_inline_tail_parity(monkeypatch) -> None:
+    import jax
+
+    cpu_devices = jax.devices("cpu")
+    if len(cpu_devices) < 4:
+        xla_flags = " ".join(
+            tok
+            for tok in os.environ.get("XLA_FLAGS", "").split()
+            if not tok.startswith("--xla_force_host_platform_device_count=")
+        )
+        env = {
+            **os.environ,
+            "JAX_PLATFORMS": "cpu",
+            "XLA_FLAGS": (
+                f"{xla_flags} --xla_force_host_platform_device_count=8".strip()
+            ),
+        }
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "--noconftest",
+                (
+                    f"{os.path.abspath(__file__)}"
+                    "::test_ring4_interpret_inline_tail_parity"
+                ),
+                "-q",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+        return
+
+    import jax.numpy as jnp
+    from jax._src.pallas.mosaic.interpret import interpret_pallas_call as ipc
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.sharding import Mesh, NamedSharding, PartitionSpec
+
+    rng = np.random.default_rng(31)
+    ring_size = 4
+    shard_len = 600
+    batch = 1
+    seq_len = ring_size * shard_len
+    head_dim = 128
+    scale = head_dim**-0.5
+
+    axis_names = ("batch", "ring", "uly")
+    mesh = Mesh(
+        np.asarray(cpu_devices[:ring_size]).reshape(1, ring_size, 1), axis_names
+    )
+    spec = PartitionSpec(*axis_names)
+    sharding = NamedSharding(mesh, spec)
+
+    def _put(x: object, heads: int) -> object:
+        reshaped = jnp.swapaxes(
+            jnp.asarray(x, jnp.bfloat16).reshape(
+                batch, ring_size, shard_len, heads, head_dim
+            ),
+            0,
+            1,
+        )
+        return jax.device_put(reshaped[None, :, None, :, :, :, :], sharding)
+
+    # block_kv=256 with shard_len=600 yields 2 full blocks (512) + 128-row inline
+    # tail (88 valid rows + 40 masked rows) and multi-chunk Q (3 x 128 = 384).
+    pinned = {
+        "block_q": 384,
+        "block_kv": 256,
+        "block_kv_compute": 256,
+        "block_q_sub": 128,
+    }
+    k_np = rng.standard_normal((batch, seq_len, 2, head_dim), dtype=np.float32)
+    v_np = rng.standard_normal((batch, seq_len, 2, head_dim), dtype=np.float32)
+    k_in, v_in = _put(k_np, 2), _put(v_np, 2)
+
+    for mode, q_mult, uniform in [
+        ("uniform", 1.0, True),
+        ("hybrid", 8.0, False),
+    ]:
+        q_np = rng.standard_normal((batch, seq_len, 4, head_dim), dtype=np.float32)
+        if q_mult != 1.0:
+            q_np[:, :, 3, :] *= q_mult
+        q_in = _put(q_np, 4)
+
+        monkeypatch.setenv("VLLM_OMNI_RING_INLINE_TAIL", "0")
+        monkeypatch.setenv("VLLM_OMNI_RING_SKIP_BARRIER", "0")
+        monkeypatch.delenv("VLLM_OMNI_TPU_ATTN_LSE_EPS", raising=False)
+        pltpu.reset_tpu_interpret_mode_state()
+        base_fn = jax.jit(
+            jax.shard_map(
+                functools.partial(
+                    ring_kernel.ring_attention_sharded,
+                    ring_axis="ring",
+                    axis_names=axis_names,
+                    scale=scale,
+                    use_fixed_m=True,
+                    uniform_fixed_m=uniform,
+                    pinned=pinned,
+                    interpret=pltpu.InterpretParams(detect_races=False),
+                ),
+                mesh=mesh,
+                in_specs=(spec, spec, spec),
+                out_specs=spec,
+                check_vma=False,
+            )
+        )
+        base_out = np.asarray(base_fn(q_in, k_in, v_in), dtype=np.float32)
+
+        monkeypatch.setenv("VLLM_OMNI_RING_INLINE_TAIL", "1")
+        monkeypatch.setenv("VLLM_OMNI_RING_SKIP_BARRIER", "1")
+        monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_LSE_EPS", "1e-37")
+        pltpu.reset_tpu_interpret_mode_state()
+        tail_fn = jax.jit(
+            jax.shard_map(
+                functools.partial(
+                    ring_kernel.ring_attention_sharded,
+                    ring_axis="ring",
+                    axis_names=axis_names,
+                    scale=scale,
+                    use_fixed_m=True,
+                    uniform_fixed_m=uniform,
+                    pinned=pinned,
+                    interpret=pltpu.InterpretParams(detect_races=True),
+                ),
+                mesh=mesh,
+                in_specs=(spec, spec, spec),
+                out_specs=spec,
+                check_vma=False,
+            )
+        )
+        tail_out = np.asarray(tail_fn(q_in, k_in, v_in), dtype=np.float32)
+        assert not (ipc.races is not None and ipc.races.races_found), (
+            f"Interpret detected DMA/semaphore race ({mode})"
+        )
+        assert np.all(np.isfinite(tail_out))
+        rel_l2 = float(np.linalg.norm(tail_out - base_out) / np.linalg.norm(base_out))
+        assert rel_l2 < 1e-4, f"{mode}: rel_l2={rel_l2:.3e} >= 1e-4"

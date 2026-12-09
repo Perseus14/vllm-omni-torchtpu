@@ -524,7 +524,7 @@ def ring_prep_attention_sharded(
         use_fixed_m=use_fixed_m,
     )
     s_pad_q = blocks.block_q * ((shard_len + blocks.block_q - 1) // blocks.block_q)
-    s_pad_kv = blocks.block_kv * ((shard_len + blocks.block_kv - 1) // blocks.block_kv)
+    s_pad_kv = blocks.kv_pad_len(shard_len)
 
     cos_2 = jnp.repeat(cos_s, 2, axis=-1)
     sin_2 = jnp.repeat(sin_s, 2, axis=-1)

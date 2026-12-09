@@ -18,7 +18,9 @@
 """TPU Pallas diffusion ring attention with ICI DMA hops and hybrid fixed-m."""
 
 import functools
+import inspect
 import math
+import os
 from collections.abc import Mapping
 from typing import Any, NamedTuple
 
@@ -28,12 +30,14 @@ import numpy as np
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+from vllm_torchtpu.envs import env_bool
 
 LOG2_E = 1.44269504
 FIXED_M_RECENTER = 88.0
 FIXED_M_SAFE_BOUND = 213.0
 FIXED_M_RING_SAFE_BOUND = FIXED_M_SAFE_BOUND / 2.0
 DEFAULT_MAX_V_BOUND = 256.0
+DEFAULT_LSE_EPS = 1e-20
 
 DEFAULT_MASK_VALUE = -0.7 * float(np.finfo(np.float32).max)
 NUM_SUBLANES = 8
@@ -46,9 +50,77 @@ _LANE = 128
 
 _DEFAULT_BLOCK_Q = 512
 _DEFAULT_BLOCK_KV = 2048
+_INLINE_TAIL_DEFAULT_BKV = 2304
+_INLINE_TAIL_ONLINE_BKV_COMPUTE_IN = 256
 _UNTUNED_VMEM_BUDGET = 56 * 2**20
 _V7X_VMEM_CAP_BYTES = int(63.94 * 2**20)
 _HYBRID_RAGGED_SCORE_LIMIT = 8_700_000
+_HAS_SKIP_BARRIER = (
+    "skip_device_barrier" in inspect.signature(pltpu.CompilerParams).parameters
+)
+
+
+def _inline_tail_enabled() -> bool:
+    return bool(env_bool("VLLM_OMNI_RING_INLINE_TAIL", False)())
+
+
+def _skip_barrier_enabled() -> bool:
+    return bool(env_bool("VLLM_OMNI_RING_SKIP_BARRIER", False)())
+
+
+def _lse_eps() -> float:
+    raw = os.environ.get("VLLM_OMNI_TPU_ATTN_LSE_EPS", "").strip()
+    return float(raw) if raw else DEFAULT_LSE_EPS
+
+
+def _inline_tail_bkv() -> int:
+    raw = os.environ.get("VLLM_OMNI_RING_INLINE_TAIL_BKV", "").strip()
+    if not raw:
+        return _INLINE_TAIL_DEFAULT_BKV
+    bkv = int(raw)
+    if bkv <= 0 or bkv % _LANE != 0:
+        raise ValueError(
+            f"VLLM_OMNI_RING_INLINE_TAIL_BKV must be a positive multiple of "
+            f"{_LANE}, got {bkv}"
+        )
+    return bkv
+
+
+def _inline_tail_bkv_compute(
+    block_q: int, block_q_sub: int, block_kv: int, head_dim: int
+) -> int:
+    if (
+        estimate_vmem_bytes(
+            block_q,
+            block_q_sub,
+            block_kv,
+            block_kv,
+            single_buffered_q=True,
+            head_dim=head_dim,
+        )
+        <= _V7X_VMEM_CAP_BYTES
+    ):
+        return block_kv
+    for c in range(block_kv - _LANE, _LANE - 1, -_LANE):
+        if block_kv % c == 0 and (
+            estimate_vmem_bytes(
+                block_q,
+                block_q_sub,
+                block_kv,
+                c,
+                single_buffered_q=True,
+                head_dim=head_dim,
+            )
+            <= _V7X_VMEM_CAP_BYTES
+        ):
+            return c
+    return _LANE
+
+
+def _inline_tail_online_bkv_compute_in() -> int:
+    raw = os.environ.get("VLLM_OMNI_RING_INLINE_TAIL_ONLINE_BKV_COMPUTE", "").strip()
+    return int(raw) if raw else _INLINE_TAIL_ONLINE_BKV_COMPUTE_IN
+
 
 # Tuned (block_q, block_kv, block_kv_compute, block_q_sub) tiles on TPU v7x
 # keyed by (ring_size, shard_len).
@@ -308,13 +380,18 @@ def select_untuned_blocks(
     return (r0_full, bkv, bkv, qs)
 
 
-def _pad_seq(tensor: Any, multiple: int, axis: int) -> Any:
-    pad = -tensor.shape[axis] % multiple
-    if not pad:
+def _pad_to_len(tensor: Any, target_len: int, axis: int) -> Any:
+    pad = target_len - tensor.shape[axis]
+    if pad <= 0:
         return tensor
     widths = [(0, 0)] * tensor.ndim
     widths[axis] = (0, pad)
     return jnp.pad(tensor, widths)
+
+
+def _pad_seq(tensor: Any, multiple: int, axis: int) -> Any:
+    target_len = -(-tensor.shape[axis] // multiple) * multiple
+    return _pad_to_len(tensor, target_len, axis)
 
 
 def max_row_norm_per_head(x: Any, *, seq_axis: int = 2) -> Any:
@@ -482,13 +559,26 @@ class Blocks(NamedTuple):
     ) -> "Blocks":
         pinned = {k: v for k, v in (pinned or {}).items() if v is not None}
         key = (ring_size, shard_len)
+        inline_tail_4_18900 = (
+            _inline_tail_enabled()
+            and key == (4, 18900)
+            and not pinned.keys()
+            & {"block_q", "block_kv", "block_kv_compute", "block_q_sub"}
+        )
         tuned = (
             (_TUNED_ONLINE_BLOCKS.get(key) or _TUNED_BLOCKS.get(key))
             if use_fixed_m is False
             else _TUNED_BLOCKS.get(key)
         )
         block_q_sub: int | None
-        if tuned is not None:
+        if inline_tail_4_18900:
+            block_q = 18944
+            block_q_sub = 4736
+            block_kv = _inline_tail_bkv()
+            tuned_bkvc = _inline_tail_bkv_compute(
+                block_q, block_q_sub, block_kv, head_dim
+            )
+        elif tuned is not None:
             block_q, block_kv, tuned_bkvc, block_q_sub = tuned
         elif not pinned.keys() & {
             "block_q",
@@ -529,6 +619,17 @@ class Blocks(NamedTuple):
             block_q_sub=resolved_q_sub,
         )
 
+    def kv_pad_len(self, shard_len: int, *, inline_tail: bool | None = None) -> int:
+        """Return padded KV sequence length required for ``shard_len``."""
+        use_inline = _inline_tail_enabled() if inline_tail is None else inline_tail
+        if not use_inline:
+            return self.block_kv * ((shard_len + self.block_kv - 1) // self.block_kv)
+        remain = shard_len % self.block_kv
+        if remain == 0:
+            return shard_len
+        tail_pad = min(self.block_kv, -(-remain // _LANE) * _LANE)
+        return (shard_len // self.block_kv) * self.block_kv + tail_pad
+
     def apply(
         self,
         q: Any,
@@ -550,8 +651,9 @@ class Blocks(NamedTuple):
         shard_len = q.shape[2] if seq_len is None else seq_len
         if seq_len is None:
             q = _pad_seq(q, self.block_q, axis=2)
-            k = _pad_seq(k, self.block_kv, axis=2)
-            v = _pad_seq(v, self.block_kv, axis=2)
+            kv_pad_target = self.kv_pad_len(shard_len)
+            k = _pad_to_len(k, kv_pad_target, axis=2)
+            v = _pad_to_len(v, kv_pad_target, axis=2)
         q_sub = self.block_q_sub or auto_block_q_sub(self.block_q)
         if self.block_q % q_sub:
             raise ValueError(
@@ -605,6 +707,8 @@ def _ring_attention_kernel(
     bkv_compute_in: int,
     head_dim_v: int,
     kv_seq_len: int,
+    tail_pad: int = 0,
+    inline_tail: bool = False,
     q_heads_per_kv_head: int,
     num_kv_heads: int,
     use_fixed_m: bool,
@@ -664,17 +768,31 @@ def _ring_attention_kernel(
 
     upstream = _neighbor(axis_names, ring_axis, -1)
     downstream = _neighbor(axis_names, ring_axis, +1)
+    has_short_tail_dma = (kv_seq_len % bkv != 0) and (0 < tail_pad < bkv)
 
-    def _local_load(dst_slot: Any, kv_head: Any, block: Any) -> tuple[Any, Any]:
-        src = (pl.ds(kv_head, 1), pl.ds(block * bkv, bkv))
-        dst = pl.ds(dst_slot, 1)
+    def _local_load(
+        dst_slot: Any, kv_head: Any, block: Any, length: int = bkv
+    ) -> tuple[Any, Any]:
+        src = (pl.ds(kv_head, 1), pl.ds(block * bkv, length))
+        dst: Any = (
+            pl.ds(dst_slot, 1)
+            if length == bkv
+            else (pl.ds(dst_slot, 1), pl.ds(0, length))
+        )
         return (
             pltpu.make_async_copy(k_hbm.at[src], k_buf.at[dst], local_sem.at[0]),
             pltpu.make_async_copy(v_hbm.at[src], v_buf.at[dst], local_sem.at[1]),
         )
 
-    def _remote_push(src_slot: Any, dst_slot: Any) -> tuple[Any, Any]:
-        src, dst = pl.ds(src_slot, 1), pl.ds(dst_slot, 1)
+    def _remote_push(
+        src_slot: Any, dst_slot: Any, length: int = bkv
+    ) -> tuple[Any, Any]:
+        if length == bkv:
+            src: Any = pl.ds(src_slot, 1)
+            dst: Any = pl.ds(dst_slot, 1)
+        else:
+            src = (pl.ds(src_slot, 1), pl.ds(0, length))
+            dst = (pl.ds(dst_slot, 1), pl.ds(0, length))
         return (
             pltpu.make_async_remote_copy(
                 k_buf.at[src],
@@ -692,6 +810,22 @@ def _ring_attention_kernel(
             ),
         )
 
+    def _with_tail_len(is_tail: Any, fn: Any) -> None:
+        if not has_short_tail_dma:
+            fn(bkv)
+            return
+        if grid_width == 1:
+            fn(tail_pad)
+            return
+
+        @pl.when(jnp.logical_not(is_tail))
+        def _full_dma() -> None:
+            fn(bkv)
+
+        @pl.when(is_tail)
+        def _tail_dma() -> None:
+            fn(tail_pad)
+
     @pl.when(is_first_step)
     def _barrier() -> None:
         sem = pltpu.get_barrier_semaphore()
@@ -701,27 +835,37 @@ def _ring_attention_kernel(
 
     @pl.when(is_first_step)
     def _prime() -> None:
-        for dma in _local_load(0, hk, 0):
+        first_len = tail_pad if (has_short_tail_dma and grid_width == 1) else bkv
+        for dma in _local_load(0, hk, 0, first_len):
             dma.start()
-        for dma in _local_load(0, hk, 0):
+        for dma in _local_load(0, hk, 0, first_len):
             dma.wait()
 
     @pl.when(jnp.logical_not(is_first_step))
     def _await_current() -> None:
         @pl.when(r == 0)
         def _await_local() -> None:
-            for dma in _local_load(slot, hk, j):
-                dma.wait()
+            def _wait(ln: int) -> None:
+                for dma in _local_load(slot, hk, j, ln):
+                    dma.wait()
+
+            _with_tail_len(j == grid_width - 1, _wait)
 
         @pl.when(r > 0)
         def _await_remote() -> None:
-            for dma in _remote_push(nslot, slot):
-                dma.wait_recv()
+            def _wait(ln: int) -> None:
+                for dma in _remote_push(nslot, slot, ln):
+                    dma.wait_recv()
+
+            _with_tail_len(j == grid_width - 1, _wait)
 
     @pl.when(r > 0)
     def _retire_send() -> None:
-        for dma in _remote_push(nslot, slot):
-            dma.wait_send()
+        def _wait(ln: int) -> None:
+            for dma in _remote_push(nslot, slot, ln):
+                dma.wait_send()
+
+        _with_tail_len(j == grid_width - 1, _wait)
 
     # Release nslot in hop t's prologue so Mosaic cannot hoist it early.
     @pl.when((r < ring_size - 1) & (ring_size > 1))
@@ -733,8 +877,12 @@ def _ring_attention_kernel(
         @pl.when(r < ring_size - 1)
         def _push() -> None:
             pl.semaphore_wait(credit_sem, 1)
-            for dma in _remote_push(slot, nslot):
-                dma.start()
+
+            def _start(ln: int) -> None:
+                for dma in _remote_push(slot, nslot, ln):
+                    dma.start()
+
+            _with_tail_len(j == grid_width - 1, _start)
 
         @pl.when(r == ring_size - 1)
         def _reload_own() -> None:
@@ -746,8 +894,13 @@ def _ring_attention_kernel(
             next_hk = next_b * num_kv_heads + lax.div(next_h, q_heads_per_kv_head)
             load_hk = jnp.where(at_q_end, next_hk, hk)
             load_j = jnp.where(at_q_end, 0, j + 1)
-            for dma in _local_load(nslot, load_hk, load_j):
-                dma.start()
+            next_is_tail: Any = True if grid_width == 1 else (j == grid_width - 2)
+
+            def _start(ln: int) -> None:
+                for dma in _local_load(nslot, load_hk, load_j, ln):
+                    dma.start()
+
+            _with_tail_len(next_is_tail, _start)
 
     n_q = q_ref.shape[0] // q_sub
     two_body_last = (not fixed_only) and (n_q > 1 or grid_width == 1)
@@ -888,17 +1041,33 @@ def _ring_attention_kernel(
         assert l_acc is not None and o_acc is not None
         return l_acc, o_acc
 
-    def _step(offset: Any, length: int, fixed: bool) -> None:
+    def _step(
+        offset: Any, length: int, fixed: bool, valid_len: int | None = None
+    ) -> None:
         sl = pl.ds(offset, length)
         k_blk = k_buf[slot, sl, :]
         v_chunk = v_buf[slot, sl, :]
+        if valid_len is not None:
+            v_mask = lax.broadcasted_iota(jnp.int32, v_chunk.shape, 0) < valid_len
+            v_chunk = jnp.where(v_mask, v_chunk, jnp.asarray(0, dtype=v_chunk.dtype))
+
+        def _mask_qk(qk_val: Any) -> Any:
+            if valid_len is None:
+                return qk_val
+            qk_mask = lax.broadcasted_iota(jnp.int32, qk_val.shape, 0) < valid_len
+            return jnp.where(qk_mask, qk_val, mask_value)
 
         if per_q_block and fixed_only:
 
             def _one_q_chunk_pqb_fixed(c: Any, qs: Any) -> None:
                 qsl = pl.ds(qs, q_sub)
-                qk = lax.dot_general(
-                    k_blk, q_ref[qsl, :], NT_DIM_NUMBERS, preferred_element_type=float32
+                qk = _mask_qk(
+                    lax.dot_general(
+                        k_blk,
+                        q_ref[qsl, :],
+                        NT_DIM_NUMBERS,
+                        preferred_element_type=float32,
+                    )
                 )
                 l_curr, o_curr = _fixed_inner_deferred(
                     qk, v_chunk, mk_ref[0, h, i * n_q + c]
@@ -922,11 +1091,13 @@ def _ring_attention_kernel(
                 # VMEM at Wan2.2 720p).
                 @pl.when(is_fixed_c)
                 def _do_fixed() -> None:
-                    qk = lax.dot_general(
-                        k_blk,
-                        q_ref[qsl, :],
-                        NT_DIM_NUMBERS,
-                        preferred_element_type=float32,
+                    qk = _mask_qk(
+                        lax.dot_general(
+                            k_blk,
+                            q_ref[qsl, :],
+                            NT_DIM_NUMBERS,
+                            preferred_element_type=float32,
+                        )
                     )
                     l_prev, o_prev = _fixed_inner(
                         qk,
@@ -941,11 +1112,13 @@ def _ring_attention_kernel(
                 @pl.when(jnp.logical_not(is_fixed_c))
                 def _do_online() -> None:
                     assert m_scratch_ref is not None
-                    qk = lax.dot_general(
-                        k_blk,
-                        q_ref[qsl, :],
-                        NT_DIM_NUMBERS,
-                        preferred_element_type=float32,
+                    qk = _mask_qk(
+                        lax.dot_general(
+                            k_blk,
+                            q_ref[qsl, :],
+                            NT_DIM_NUMBERS,
+                            preferred_element_type=float32,
+                        )
                     )
                     m_prev, l_prev, o_prev = _online_inner(
                         qk,
@@ -963,8 +1136,10 @@ def _ring_attention_kernel(
 
         def _one_q_chunk(qs: Any) -> None:
             qsl = pl.ds(qs, q_sub)
-            qk = lax.dot_general(
-                k_blk, q_ref[qsl, :], NT_DIM_NUMBERS, preferred_element_type=float32
+            qk = _mask_qk(
+                lax.dot_general(
+                    k_blk, q_ref[qsl, :], NT_DIM_NUMBERS, preferred_element_type=float32
+                )
             )
             if fixed:
                 if fixed_only:
@@ -1019,6 +1194,23 @@ def _ring_attention_kernel(
                 lax.fori_loop(0, bkv // bkv_compute, body, None)
             return
         remain = kv_seq_len % bkv
+        if inline_tail or has_short_tail_dma:
+            remain_pad = min(tail_pad, -(-remain // _LANE) * _LANE)
+            n_full = remain // bkv_compute
+            last_valid = remain % bkv_compute
+            if fixed_only and n_full == 1:
+                _step(0, bkv_compute, fixed)
+            elif n_full > 0:
+                lax.fori_loop(0, n_full, body, None)
+            if last_valid > 0:
+                last_pad = remain_pad - n_full * bkv_compute
+                _step(
+                    n_full * bkv_compute,
+                    last_pad,
+                    fixed,
+                    valid_len=(last_valid if last_valid < last_pad else None),
+                )
+            return
         iter_num = (remain + bkv_compute - 1) // bkv_compute
         if remain % bkv_compute == 0:
             if fixed_only and iter_num == 1:
@@ -1082,12 +1274,17 @@ def _ring_attention_kernel(
             def _last_body() -> None:
                 _run_tail(False)
 
+    lse_eps = _lse_eps()
+
     @pl.when(is_last_hop)
     def _write_out() -> None:
         def _write_out_chunk(qs: Any) -> None:
             qsl = pl.ds(qs, q_sub)
             l_val = l_scratch_ref[:, qsl]
-            l_inv = jnp.tile(1.0 / l_val, (head_dim_v_repeats, 1))
+            l_safe = jnp.maximum(l_val, lse_eps)
+            l_inv = jnp.tile(
+                jnp.where(l_val > 0.0, 1.0 / l_safe, 0.0), (head_dim_v_repeats, 1)
+            )
             o_ref[:, qsl] = (o_scratch_ref[:, qsl] * l_inv).astype(o_ref.dtype)
 
         _for_each_q_chunk(_write_out_chunk)
@@ -1144,6 +1341,28 @@ def ring_attention_forward(
         )
     grid_width = (kv_seq_len + bkv - 1) // bkv
     grid_height = (q_seq_len + bq - 1) // bq
+    inline_tail = _inline_tail_enabled()
+    remain_valid = kv_seq_len % bkv
+    s_main = (kv_seq_len // bkv) * bkv
+    tail_pad = kv_pad - s_main if remain_valid > 0 else 0
+    if remain_valid > 0 and tail_pad < remain_valid:
+        raise ValueError(
+            f"k/v padded seq len ({kv_pad}) is smaller than kv_seq_len ({kv_seq_len})"
+        )
+    if remain_valid > 0 and tail_pad < bkv and tail_pad % NUM_SUBLANES != 0:
+        raise ValueError(
+            f"inline tail_pad ({tail_pad}) must be a multiple of {NUM_SUBLANES}"
+        )
+    eff_bkv_compute_in = block_kv_compute_in
+    if (
+        not fixed_only
+        and inline_tail
+        and eff_bkv_compute_in == block_kv_compute
+        and q_sub * block_kv_compute > _HYBRID_RAGGED_SCORE_LIMIT
+    ):
+        online_in = _inline_tail_online_bkv_compute_in()
+        if 0 < online_in < block_kv_compute:
+            eff_bkv_compute_in = online_in
     if not use_fixed_m:
         mk = jnp.zeros((2, 1), jnp.float32)
     elif mk is None:
@@ -1218,6 +1437,17 @@ def ring_attention_forward(
             bytes_accessed=int(bytes_accessed),
         )
 
+    compiler_kwargs: dict[str, Any] = {
+        "dimension_semantics": ("arbitrary",) * 5,
+        "flags": {"XLA_TPU_FORCE_LP_LLO_SCHEDULER": True},
+        "disable_bounds_checks": True,
+        "vmem_limit_bytes": vmem_limit_bytes,
+        "collective_id": _COLLECTIVE_ID,
+        "has_side_effects": False,
+    }
+    if _HAS_SKIP_BARRIER and _skip_barrier_enabled():
+        compiler_kwargs["skip_device_barrier"] = True
+
     out = pl.pallas_call(
         functools.partial(
             _ring_attention_kernel,
@@ -1226,9 +1456,11 @@ def ring_attention_forward(
             ring_size=ring_size,
             bkv=bkv,
             bkv_compute=block_kv_compute,
-            bkv_compute_in=block_kv_compute_in,
+            bkv_compute_in=eff_bkv_compute_in,
             head_dim_v=head_dim_v,
             kv_seq_len=kv_seq_len,
+            tail_pad=tail_pad,
+            inline_tail=inline_tail,
             q_heads_per_kv_head=q_heads_per_kv_head,
             num_kv_heads=num_kv_heads,
             use_fixed_m=use_fixed_m,
@@ -1246,14 +1478,7 @@ def ring_attention_forward(
             grid=grid,
             scratch_shapes=scratch_shapes,
         ),
-        compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("arbitrary",) * 5,
-            flags={"XLA_TPU_FORCE_LP_LLO_SCHEDULER": True},
-            disable_bounds_checks=True,
-            vmem_limit_bytes=vmem_limit_bytes,
-            collective_id=_COLLECTIVE_ID,
-            has_side_effects=False,
-        ),
+        compiler_params=pltpu.CompilerParams(**compiler_kwargs),
         out_shape=out_shape,
         interpret=interpret,
         name=(
@@ -1365,14 +1590,15 @@ def ring_attention_sharded(
 
     mk = None
     all_fixed: Any = None
+    s_pad_kv = blocks.kv_pad_len(shard_len)
     if per_q_block:
         if use_fixed_m:
             # Keep v_s outside the Q/K optimization barrier so V projection
             # does not serialize Q/K norm reductions.
             q_s, k_s = jax.lax.optimization_barrier((q_s, k_s))
         q_b = _pad_seq(jnp.swapaxes(q_s, 1, 2), blocks.block_q, axis=2)
-        k_b = _pad_seq(jnp.swapaxes(k_s, 1, 2), blocks.block_kv, axis=2)
-        v_b = _pad_seq(jnp.swapaxes(v_s, 1, 2), blocks.block_kv, axis=2)
+        k_b = _pad_to_len(jnp.swapaxes(k_s, 1, 2), s_pad_kv, axis=2)
+        v_b = _pad_to_len(jnp.swapaxes(v_s, 1, 2), s_pad_kv, axis=2)
         if use_fixed_m:
             assert dyn_safe_bound is not None
             q_sub = blocks.block_q_sub or auto_block_q_sub(blocks.block_q)
@@ -1414,8 +1640,8 @@ def ring_attention_sharded(
             else:
                 mk = ring_fixed_m_operands(qn_max, mk_h)
         q_b = _pad_seq(jnp.swapaxes(q_s, 1, 2), blocks.block_q, axis=2)
-        k_b = _pad_seq(jnp.swapaxes(k_s, 1, 2), blocks.block_kv, axis=2)
-        v_b = _pad_seq(jnp.swapaxes(v_s, 1, 2), blocks.block_kv, axis=2)
+        k_b = _pad_to_len(jnp.swapaxes(k_s, 1, 2), s_pad_kv, axis=2)
+        v_b = _pad_to_len(jnp.swapaxes(v_s, 1, 2), s_pad_kv, axis=2)
 
     return _launch_ring_blocks(
         blocks,
