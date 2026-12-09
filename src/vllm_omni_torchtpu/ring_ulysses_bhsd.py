@@ -243,7 +243,6 @@ def _ring_ulysses_attention_body(
             uly_split_residual_fn is None and lax.axis_size(ring_axis) == 2
         )
         if can_mk_persistent and _attn_v4.attn_v4_enabled() and uly_size == 2:
-            use_rev_d2d = _attn_v4.attn_v4_rev_d2d_enabled()
             out_ring = _attn_v4.ring_flash_attention_uly_split_v4(
                 q_u[None],
                 k_u[None],
@@ -260,16 +259,8 @@ def _ring_ulysses_attention_body(
                 ),
                 precomputed_stats_already_uly_exchanged=qkv_already_uly_exchanged,
                 fuse_final_norm=fuse_final_norm,
-                rev_d2d=use_rev_d2d,
+                rev_d2d=False,
             )[0]
-            if use_rev_d2d:
-                if _attn_v4.attn_v4_rev_d2d_t_enabled():
-                    return out_ring.transpose(1, 0, 2).reshape(s_local, inner)
-                return (
-                    out_ring.reshape(uly_size, heads // uly_size, head_dim, s_local)
-                    .transpose(3, 0, 1, 2)
-                    .reshape(s_local, inner)
-                )
             out_u = lax.all_to_all(
                 out_ring.reshape(uly_size, heads // uly_size, head_dim, s_local),
                 uly_axis,
