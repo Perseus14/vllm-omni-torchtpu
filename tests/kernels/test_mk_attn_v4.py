@@ -33,9 +33,7 @@ from vllm_omni_torchtpu.kernels.megakernels.attn_v4 import (
     ATTN_V4_BLOCK_KV_ENV,
     _maybe_override_block_kv,
     _plan_inline_tail,
-    _V4KernelConfig,
     attn_v4_enabled,
-    compute_per_tile_mk_uly_split,
     ring_fixed_m_operands_from_stats,
     ring_flash_attention_uly_split_v4,
 )
@@ -98,53 +96,6 @@ def _make_qkv(
         else:
             q = q.at[:, :, :, h : h + 1, :, : D // 2].set(25.0)
     return q, k, v
-
-
-def _f64_reference(
-    q: np.ndarray,
-    k: np.ndarray,
-    v: np.ndarray,
-    *,
-    heads: int,
-    kv_seq_len: int,
-    scale: float,
-) -> np.ndarray:
-    """Exact float64 self-attention across ``(RING * ULY * S_LOCAL)`` tokens."""
-    b, r, u, h, s, d = q.shape
-    assert b == OUTER and r == RING and u == ULY and h == heads
-    h_u = heads // ULY
-    out = np.zeros((b, r, u, heads, d, s), dtype=np.float32)
-    for bi in range(b):
-        for ui in range(u):
-            valid_chunks_k = []
-            valid_chunks_v = []
-            for ri in range(r):
-                ks = (
-                    k[bi, ri, ui]
-                    .reshape(u, h_u, s, d)
-                    .transpose(1, 0, 2, 3)
-                    .reshape(h_u, u * s, d)
-                )
-                vs = (
-                    v[bi, ri, ui]
-                    .reshape(u, h_u, s, d)
-                    .transpose(1, 0, 2, 3)
-                    .reshape(h_u, u * s, d)
-                )
-                valid_chunks_k.append(ks[:, :kv_seq_len, :])
-                valid_chunks_v.append(vs[:, :kv_seq_len, :])
-            kg = np.concatenate(valid_chunks_k, axis=1).astype(np.float64)
-            vg = np.concatenate(valid_chunks_v, axis=1).astype(np.float64)
-            for ri in range(r):
-                for qu in range(u):
-                    qq = q[bi, ri, ui, qu * h_u : (qu + 1) * h_u].astype(np.float64)
-                    sc = np.einsum("hqd,hkd->hqk", qq, kg) * scale
-                    sc = sc - sc.max(axis=-1, keepdims=True)
-                    w = np.exp(sc)
-                    w = w / np.maximum(w.sum(axis=-1, keepdims=True), 1e-30)
-                    res = np.einsum("hqk,hkd->hqd", w, vg).astype(np.float32)
-                    out[bi, ri, ui, qu * h_u : (qu + 1) * h_u] = res.transpose(0, 2, 1)
-    return out
 
 
 def _run_3d(fn, *args):
@@ -259,262 +210,10 @@ def test_block_kv_override(monkeypatch):
     )
 
 
-def test_per_tile_mk_partial_spike_isolation():
-    q, k, v = _make_qkv(heads=2, outlier_heads=(1,), partial_tile_only=True, seed=3)
-
-    def _compute(qi, ki, vi):
-        # qi has (1, 1, 1, H, S, D); pass (1, H, S, D)
-        mk_tiles, all_fixed = compute_per_tile_mk_uly_split(
-            qi[0, 0],
-            ki[0, 0],
-            vi[0, 0],
-            bq=512,
-            uly_size=ULY,
-            score_scale=1.0 / math.sqrt(D) * math.log2(math.e),
-            ring_axis="ring",
-            kv_seq_len=KV_SEQ_LEN,
-        )
-        # Also test q_sq_max_tiles precomputed override matches identically.
-        q32 = qi[0, 0].astype(jnp.float32)
-        pos = (
-            jnp.arange(ULY, dtype=jnp.int32)[:, None] * S_LOCAL
-            + jnp.arange(S_LOCAL, dtype=jnp.int32)[None, :]
-        )
-        vmask = jnp.broadcast_to(
-            (pos < KV_SEQ_LEN)[:, None, :], (ULY, 1, S_LOCAL)
-        ).reshape(1, 2, S_LOCAL)
-        q_sq = jnp.where(vmask, (q32**2).sum(axis=-1), 0.0)
-        q_sq_tiles = q_sq.reshape(1, 2, S_LOCAL // 512, 512).max(axis=-1)
-        mk_pre, all_pre = compute_per_tile_mk_uly_split(
-            qi[0, 0],
-            ki[0, 0],
-            vi[0, 0],
-            bq=512,
-            uly_size=ULY,
-            score_scale=1.0 / math.sqrt(D) * math.log2(math.e),
-            ring_axis="ring",
-            kv_seq_len=KV_SEQ_LEN,
-            q_sq_max_tiles=q_sq_tiles,
-        )
-        return jnp.concatenate(
-            [
-                mk_tiles[None, None, None],
-                mk_pre[None, None, None],
-                jnp.broadcast_to(
-                    all_fixed.astype(jnp.float32), (1, 1, 1, 1, 2, S_LOCAL // 512)
-                ),
-                jnp.broadcast_to(
-                    all_pre.astype(jnp.float32), (1, 1, 1, 1, 2, S_LOCAL // 512)
-                ),
-            ],
-            axis=3,
-        )
-
-    out = _run_3d(_compute, q, k, v)
-    mk_tiles = np.asarray(out[0, 0, 0, 0:2])
-    mk_pre = np.asarray(out[0, 0, 0, 2:4])
-    np.testing.assert_allclose(mk_tiles, mk_pre, atol=0.0, rtol=0.0)
-    assert out[0, 0, 0, 4, 0, 0] == 0.0  # global all_fixed must be False
-    # Head 0: all 5 Q-tiles fixed; Head 1: tile 0 online, tiles 1..4 fixed.
-    assert np.all(mk_tiles[1, 0, :] == 1.0)
-    assert mk_tiles[1, 1, 0] == 0.0
-    assert np.all(mk_tiles[1, 1, 1:] == 1.0)
-
-
-@pytest.mark.parametrize(
-    "cfg_kwargs",
-    [
-        {"sub_q": 0, "fixed_bkv_compute": 512, "roll_inner": True},
-        {"sub_q": 256, "fixed_bkv_compute": 256, "roll_inner": True},
-        {
-            "sub_q": 256,
-            "fixed_bkv_compute": 512,
-            "bkv_compute_in": 256,
-            "roll_inner": False,
-        },
-        {"sub_q": 0, "fixed_bkv_compute": 512, "split_uk": False, "inline_tail": False},
-    ],
-)
-def test_v4_branch1_fixed_parity_variants(cfg_kwargs, monkeypatch):
-    monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_V4_PERSISTENT_BRANCH0", "1")
-    q, k, v = _make_qkv(heads=2, seed=11)
-    ref = _baseline_3d(q, k, v)
-    cfg = _V4KernelConfig(
-        inline_tail=cfg_kwargs.get("inline_tail", True),
-        split_uk=cfg_kwargs.get("split_uk", True),
-        hoist_q=True,
-        roll_inner=cfg_kwargs.get("roll_inner", True),
-        fixed_bkv_compute=cfg_kwargs["fixed_bkv_compute"],
-        online_bkv_compute=256,
-        sub_q=cfg_kwargs["sub_q"],
-        bkv_compute_in=cfg_kwargs.get("bkv_compute_in", 0),
-        remote_chunks=1,
-        fast_barrier=True,
-        db_q_out=True,
-        rev_d2d_safe_barrier=True,
-    )
-    ip = pltpu.InterpretParams(detect_races=False)
-
-    def _cand(qi, ki, vi):
-        return ring_flash_attention_uly_split_v4(
-            qi[0, 0],
-            ki[0, 0],
-            vi[0, 0],
-            uly_size=ULY,
-            ring_axis="ring",
-            uly_axis="uly",
-            kv_seq_len=KV_SEQ_LEN,
-            zero_q_pad=True,
-            block_q_override=512,
-            interpret=ip,
-            v4_config=cfg,
-        )[None, None]
-
-    cand = _run_3d(_cand, q, k, v)
-    diff = np.abs(np.asarray(ref, np.float32) - np.asarray(cand, np.float32))
-    assert float(diff.mean()) < 1e-4
-    assert float(diff.max()) < 1e-2
-
-
-def test_v4_branch0_race_free_and_per_tile_mk_vs_f64():
-    # Checks hybrid persistent kernel with Mosaic race detection + float64 oracle.
-    q, k, v = _make_qkv(heads=2, outlier_heads=(1,), partial_tile_only=True, seed=19)
-    ref = _baseline_3d(q, k, v)
-    ip = pltpu.InterpretParams(detect_races=True)
-
-    # First check per-head hybrid path (no per_tile_mk) with race detector ON.
-    def _cand_head(qi, ki, vi):
-        return ring_flash_attention_uly_split_v4(
-            qi[0, 0],
-            ki[0, 0],
-            vi[0, 0],
-            uly_size=ULY,
-            ring_axis="ring",
-            uly_axis="uly",
-            kv_seq_len=KV_SEQ_LEN,
-            zero_q_pad=True,
-            block_q_override=512,
-            persistent_branch0=True,
-            interpret=ip,
-        )[None, None]
-
-    cand_head = _run_3d(_cand_head, q, k, v)
-    diff_h = np.abs(np.asarray(ref, np.float32) - np.asarray(cand_head, np.float32))
-    assert float(diff_h.max()) < 2e-2
-
-    # Next check per-(h, qi) per_tile_mk hybrid dispatch vs float64 exact oracle.
-    def _cand_tile(qi, ki, vi):
-        mk_tiles, _ = compute_per_tile_mk_uly_split(
-            qi[0, 0],
-            ki[0, 0],
-            vi[0, 0],
-            bq=512,
-            uly_size=ULY,
-            score_scale=1.0 / math.sqrt(D) * math.log2(math.e),
-            ring_axis="ring",
-            kv_seq_len=KV_SEQ_LEN,
-        )
-        return ring_flash_attention_uly_split_v4(
-            qi[0, 0],
-            ki[0, 0],
-            vi[0, 0],
-            uly_size=ULY,
-            ring_axis="ring",
-            uly_axis="uly",
-            kv_seq_len=KV_SEQ_LEN,
-            zero_q_pad=True,
-            block_q_override=512,
-            per_tile_mk=mk_tiles,
-            persistent_branch0=True,
-            interpret=pltpu.InterpretParams(detect_races=False),
-        )[None, None]
-
-    cand_tile = _run_3d(_cand_tile, q, k, v)
-    f64 = _f64_reference(
-        np.asarray(q),
-        np.asarray(k),
-        np.asarray(v),
-        heads=2,
-        kv_seq_len=KV_SEQ_LEN,
-        scale=1.0 / math.sqrt(D),
-    )
-    diff_f64 = np.abs(f64 - np.asarray(cand_tile, np.float32))
-    assert float(diff_f64.mean()) < 5e-4
-    assert float(diff_f64.max()) < 2e-2
-
-
-def test_v4_rev_d2d_two_consecutive_calls_race_free(monkeypatch):
-    # Verifies standalone REV_D2D=1 (+ 2-phase uly barrier) and REV_D2D_T=1
-    # over two consecutive kernel calls with race detector ON.
-    monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_V4_PERSISTENT_BRANCH0", "1")
-    q, k, v = _make_qkv(heads=2, seed=29)
-    ip = pltpu.InterpretParams(detect_races=True)
-
-    def _ref_a2a(qi, ki, vi):
-        out_ring = ring_flash_attention_uly_split_v4(
-            qi[0, 0],
-            ki[0, 0],
-            vi[0, 0],
-            uly_size=ULY,
-            ring_axis="ring",
-            uly_axis="uly",
-            kv_seq_len=KV_SEQ_LEN,
-            zero_q_pad=True,
-            block_q_override=512,
-            rev_d2d=False,
-            interpret=ip,
-        )[0]
-        out_u = lax.all_to_all(
-            out_ring.reshape(ULY, 1, D, S_LOCAL),
-            "uly",
-            split_axis=0,
-            concat_axis=0,
-            tiled=True,
-        )
-        return out_u.reshape(1, 1, 1, 2, D, S_LOCAL)
-
-    def _two_calls(qi, ki, vi):
-        out1 = ring_flash_attention_uly_split_v4(
-            qi[0, 0],
-            ki[0, 0],
-            vi[0, 0],
-            uly_size=ULY,
-            ring_axis="ring",
-            uly_axis="uly",
-            kv_seq_len=KV_SEQ_LEN,
-            zero_q_pad=True,
-            block_q_override=512,
-            rev_d2d=True,
-            interpret=ip,
-        )
-        out2 = ring_flash_attention_uly_split_v4(
-            qi[0, 0],
-            ki[0, 0],
-            vi[0, 0],
-            uly_size=ULY,
-            ring_axis="ring",
-            uly_axis="uly",
-            kv_seq_len=KV_SEQ_LEN,
-            zero_q_pad=True,
-            block_q_override=512,
-            rev_d2d=True,
-            interpret=ip,
-        )
-        return (out1 + out2)[None, None] * 0.5
-
-    ref = _run_3d(_ref_a2a, q, k, v)
-    cand = _run_3d(_two_calls, q, k, v)
-    diff = np.abs(np.asarray(ref, np.float32) - np.asarray(cand, np.float32))
-    assert float(diff.mean()) < 2e-4
-    assert float(diff.max()) < 1e-2
-
-
 def test_precomputed_stats_and_ring_attention_dispatch(monkeypatch):
     # Track C+D interop: precomputed_stats_already_uly_exchanged + dispatch.
     for env_name in (
         "VLLM_OMNI_TPU_ATTN_V4",
-        "VLLM_OMNI_TPU_ATTN_V4_REV_D2D",
-        "VLLM_OMNI_TPU_ATTN_V4_PERSISTENT_BRANCH0",
         "VLLM_OMNI_TPU_ATTN_V4_BLOCK_KV",
         "VLLM_OMNI_TPU_ATTN_LSE_EPS",
         "VLLM_OMNI_TPU_ATTN_ZERO_Q_PAD",
@@ -584,8 +283,6 @@ def test_precomputed_stats_and_ring_attention_dispatch(monkeypatch):
     # Verify default-OFF and Track D hook in ring_ulysses_bhsd + ring_attention.
     assert attn_v4_enabled() is False
     monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_V4", "1")
-    monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_V4_REV_D2D", "1")
-    monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_V4_PERSISTENT_BRANCH0", "1")
     assert attn_v4_enabled() is True
 
     import torch
@@ -840,11 +537,9 @@ def test_v4_routing_without_rev_d2d_and_packed_stats_envs(monkeypatch):
     monkeypatch.delenv("VLLM_OMNI_TPU_RING_PACKED_STATS_AR")
 
     # 2. ring_ulysses_layout + _ring_ulysses_attention_body + oproj_xattn route
-    # to attn_v4 with ATTN_V4=1 and ATTN_V4_REV_D2D=0.
+    # to attn_v4 with ATTN_V4=1.
     monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_V4", "1")
-    monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_V4_REV_D2D", "0")
     monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_ZERO_Q_PAD", "1")
-    monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_V4_PERSISTENT_BRANCH0", "1")
     monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_V4_BLOCK_KV", "2048")
     monkeypatch.setenv("VLLM_OMNI_TPU_RING_FIXED_M", "1")
 
@@ -988,56 +683,15 @@ def test_v4_routing_without_rev_d2d_and_packed_stats_envs(monkeypatch):
 
 
 def test_v4_branch0_non_persistent_fallback(monkeypatch):
-    # Verify PERSISTENT_BRANCH0=0 (and unset) executes the non-persistent 2-pass
-    # hybrid fallback without raising NotImplementedError.
+    # Verify branch_0 executes the non-persistent 2-pass hybrid fallback
+    # without raising NotImplementedError.
     monkeypatch.delenv("VLLM_OMNI_TPU_ATTN_LSE_EPS", raising=False)
     q, k, v = _make_qkv(heads=2, outlier_heads=(1,), partial_tile_only=True, seed=23)
     ref = _baseline_3d(q, k, v)
     ip_fast = pltpu.InterpretParams(detect_races=False)
 
-    for val in (None, "0"):
-        if val is None:
-            monkeypatch.delenv(
-                "VLLM_OMNI_TPU_ATTN_V4_PERSISTENT_BRANCH0", raising=False
-            )
-        else:
-            monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_V4_PERSISTENT_BRANCH0", val)
-
-        cand = _run_3d(
-            lambda qi, ki, vi: ring_flash_attention_uly_split_v4(
-                qi[0, 0],
-                ki[0, 0],
-                vi[0, 0],
-                uly_size=ULY,
-                ring_axis="ring",
-                uly_axis="uly",
-                kv_seq_len=KV_SEQ_LEN,
-                zero_q_pad=True,
-                block_q_override=512,
-                rev_d2d=False,
-                interpret=ip_fast,
-            )[None, None],
-            q,
-            k,
-            v,
-        )
-        diff = np.abs(np.asarray(ref, np.float32) - np.asarray(cand, np.float32))
-        assert float(diff.mean()) < 1e-4
-        assert float(diff.max()) < 2e-2
-
-    # Also verify 3D per_tile_mk reduction inside _direct_hybrid_lse_scan.
-    def _cand_per_tile(qi, ki, vi):
-        mk_tiles, _ = compute_per_tile_mk_uly_split(
-            qi[0, 0],
-            ki[0, 0],
-            vi[0, 0],
-            bq=512,
-            uly_size=ULY,
-            score_scale=1.0 / math.sqrt(D) * math.log2(math.e),
-            ring_axis="ring",
-            kv_seq_len=KV_SEQ_LEN,
-        )
-        return ring_flash_attention_uly_split_v4(
+    cand = _run_3d(
+        lambda qi, ki, vi: ring_flash_attention_uly_split_v4(
             qi[0, 0],
             ki[0, 0],
             vi[0, 0],
@@ -1047,13 +701,13 @@ def test_v4_branch0_non_persistent_fallback(monkeypatch):
             kv_seq_len=KV_SEQ_LEN,
             zero_q_pad=True,
             block_q_override=512,
-            per_tile_mk=mk_tiles,
-            persistent_branch0=False,
             rev_d2d=False,
             interpret=ip_fast,
-        )[None, None]
-
-    cand_pt = _run_3d(_cand_per_tile, q, k, v)
-    diff_pt = np.abs(np.asarray(ref, np.float32) - np.asarray(cand_pt, np.float32))
-    assert float(diff_pt.mean()) < 1e-4
-    assert float(diff_pt.max()) < 2e-2
+        )[None, None],
+        q,
+        k,
+        v,
+    )
+    diff = np.abs(np.asarray(ref, np.float32) - np.asarray(cand, np.float32))
+    assert float(diff.mean()) < 1e-4
+    assert float(diff.max()) < 2e-2
