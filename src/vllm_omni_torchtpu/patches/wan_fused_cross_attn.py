@@ -13,13 +13,12 @@
 # limitations under the License.
 """Opt-in fused Wan cross-attention with inline Q RMSNorm for TPU."""
 
-from __future__ import annotations
-
 import functools
 import math
 from functools import cache as run_once
 from typing import Any
 
+import jax
 import torch
 from vllm_torchtpu.envs import env_bool
 from vllm_torchtpu.logger import init_logger
@@ -42,7 +41,9 @@ def _cross_attn_op() -> Any:
     import jax.numpy as jnp
     from torch_tpu._internal import pallas
 
-    def _fn(q: Any, k: Any, v: Any, g: Any, inv: Any) -> Any:
+    def _fn(
+        q: jax.Array, k: jax.Array, v: jax.Array, g: jax.Array, inv: jax.Array
+    ) -> jax.Array:
         q_len, pad = q.shape[1], (-q.shape[1]) % _ca.NUM_LANES
         if pad:
             q = jnp.pad(q, ((0, 0), (0, pad), (0, 0)))
