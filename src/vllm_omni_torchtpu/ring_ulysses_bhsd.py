@@ -242,12 +242,8 @@ def _ring_ulysses_attention_body(
         can_mk_persistent = (
             uly_split_residual_fn is None and lax.axis_size(ring_axis) == 2
         )
-        if (
-            can_mk_persistent
-            and _attn_v4.attn_v4_enabled()
-            and _attn_v4.attn_v4_rev_d2d_enabled()
-            and uly_size == 2
-        ):
+        if can_mk_persistent and _attn_v4.attn_v4_enabled() and uly_size == 2:
+            use_rev_d2d = _attn_v4.attn_v4_rev_d2d_enabled()
             out_ring = _attn_v4.ring_flash_attention_uly_split_v4(
                 q_u[None],
                 k_u[None],
@@ -264,19 +260,28 @@ def _ring_ulysses_attention_body(
                 ),
                 precomputed_stats_already_uly_exchanged=qkv_already_uly_exchanged,
                 fuse_final_norm=fuse_final_norm,
-                rev_d2d=True,
+                rev_d2d=use_rev_d2d,
             )[0]
-            if _attn_v4.attn_v4_rev_d2d_t_enabled():
-                return out_ring.transpose(1, 0, 2).reshape(s_local, inner)
-            return (
-                out_ring.reshape(uly_size, heads // uly_size, head_dim, s_local)
-                .transpose(3, 0, 1, 2)
-                .reshape(s_local, inner)
+            if use_rev_d2d:
+                if _attn_v4.attn_v4_rev_d2d_t_enabled():
+                    return out_ring.transpose(1, 0, 2).reshape(s_local, inner)
+                return (
+                    out_ring.reshape(uly_size, heads // uly_size, head_dim, s_local)
+                    .transpose(3, 0, 1, 2)
+                    .reshape(s_local, inner)
+                )
+            out_u = lax.all_to_all(
+                out_ring.reshape(uly_size, heads // uly_size, head_dim, s_local),
+                uly_axis,
+                split_axis=0,
+                concat_axis=0,
+                tiled=True,
             )
+            return out_u.transpose(3, 0, 1, 2).reshape(s_local, inner)
 
         raise NotImplementedError(
             "Non-v4 native uly_split_bhsd is not ported in this branch; enable "
-            "VLLM_OMNI_TPU_ATTN_V4=1 and VLLM_OMNI_TPU_ATTN_V4_REV_D2D=1."
+            "VLLM_OMNI_TPU_ATTN_V4=1."
         )
 
     if uly_size > 1:
@@ -592,12 +597,7 @@ def ring_ulysses_layout(
 
     from vllm_omni_torchtpu.kernels.megakernels import attn_v4 as _attn_v4
 
-    if (
-        _attn_v4.attn_v4_enabled()
-        and _attn_v4.attn_v4_rev_d2d_enabled()
-        and uly_size == 2
-        and ring_size == 2
-    ):
+    if _attn_v4.attn_v4_enabled() and uly_size == 2 and ring_size == 2:
         s_local = hidden_states.shape[1]
         kv_seq_len = _ring_padded_kv_seq_len(
             s_local, ring_size=ring_size, uly_size=uly_size
