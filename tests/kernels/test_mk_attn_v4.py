@@ -31,11 +31,16 @@ from jax.sharding import PartitionSpec as P
 from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import BlockSizes
 from vllm_omni_torchtpu.kernels.megakernels.attn_v4 import (
     ATTN_V4_BLOCK_KV_ENV,
+    ATTN_V4_SELECTIVE_B0_BKV_COMPUTE_ENV,
+    ATTN_V4_SELECTIVE_B0_ENV,
     _maybe_override_block_kv,
     _plan_inline_tail,
+    _resolve_online_bkv_compute,
+    _selective_b0_schedule,
     attn_v4_enabled,
     ring_fixed_m_operands_from_stats,
     ring_flash_attention_uly_split_v4,
+    selective_b0_enabled,
 )
 from vllm_omni_torchtpu.ring_ulysses_bhsd import (
     _ring_ulysses_attention_body,
@@ -711,3 +716,240 @@ def test_v4_branch0_non_persistent_fallback(monkeypatch):
     diff = np.abs(np.asarray(ref, np.float32) - np.asarray(cand, np.float32))
     assert float(diff.mean()) < 1e-4
     assert float(diff.max()) < 2e-2
+
+
+def _rel_l2(ref: jax.Array, cand: jax.Array) -> float:
+    ref32 = np.asarray(ref, np.float32)
+    cand32 = np.asarray(cand, np.float32)
+    denom = float(np.linalg.norm(ref32))
+    assert denom > 0.0
+    return float(np.linalg.norm(ref32 - cand32) / denom)
+
+
+def test_v4_selective_b0_flag_and_schedule(monkeypatch):
+    monkeypatch.delenv(ATTN_V4_SELECTIVE_B0_ENV, raising=False)
+    monkeypatch.delenv(ATTN_V4_SELECTIVE_B0_BKV_COMPUTE_ENV, raising=False)
+    assert selective_b0_enabled() is False
+
+    monkeypatch.setenv(ATTN_V4_SELECTIVE_B0_ENV, "1")
+    assert selective_b0_enabled() is True
+    monkeypatch.setenv(ATTN_V4_SELECTIVE_B0_ENV, "0")
+    assert selective_b0_enabled() is False
+
+    assert _resolve_online_bkv_compute(2304) == 256
+    assert _resolve_online_bkv_compute(2048) == 256
+    assert _resolve_online_bkv_compute(128) == 128
+    monkeypatch.setenv(ATTN_V4_SELECTIVE_B0_BKV_COMPUTE_ENV, "512")
+    assert _resolve_online_bkv_compute(2048) == 512
+    assert _resolve_online_bkv_compute(2304) == 384
+
+    # Verify active/failing schedule and remote chunk_wait_idx across all 3 chunks.
+    mk_2d = jnp.array(
+        [
+            [10.0] * 12,
+            [0.0, 1.0, 1.0, 1.0, 1.0, 1.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+        ],
+        dtype=jnp.float32,
+    )
+    n_act, act_steps, c_wait, n_fail, fail_steps = _selective_b0_schedule(
+        mk_2d,
+        total_q_tiles=12,
+        tiles_per_kvh=2,
+        tiles_per_q_head_pair=1,
+        q_tiles=1,
+        num_kv_heads=6,
+        q_heads_per_kv_head=1,
+        head_chunks=((0, 1), (1, 4), (4, 6)),
+    )
+    assert int(n_act[0]) == 10
+    assert int(n_fail[0]) == 2
+    np.testing.assert_array_equal(
+        np.asarray(act_steps[:10]), np.array([2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+    )
+    # Chunk 0 (kvh=0, steps 0..1) has no active steps -> -1; chunk 1 -> 0; chunk 2 -> 6.
+    np.testing.assert_array_equal(np.asarray(c_wait), np.array([-1, 0, 6]))
+    np.testing.assert_array_equal(np.asarray(fail_steps[:2]), np.array([0, 1]))
+
+
+@pytest.mark.parametrize(
+    ("heads", "outlier_heads"),
+    [
+        (6, (1,)),
+        (6, (0, 1, 2, 3, 4)),
+        (6, (0, 1, 2, 3, 4, 5)),
+    ],
+    ids=["1_head_fails", "5_of_6_heads_fail", "all_6_heads_fail"],
+)
+def test_v4_selective_b0_parity(monkeypatch, heads, outlier_heads):
+    monkeypatch.delenv("VLLM_OMNI_TPU_ATTN_LSE_EPS", raising=False)
+    q, k, v = _make_qkv(
+        heads=heads,
+        outlier_heads=outlier_heads,
+        partial_tile_only=True,
+        seed=31 + len(outlier_heads),
+    )
+    ref = _baseline_3d(q, k, v)
+    ip_fast = pltpu.InterpretParams(detect_races=False)
+
+    monkeypatch.delenv(ATTN_V4_SELECTIVE_B0_ENV, raising=False)
+    base_b0 = _run_3d(
+        lambda qi, ki, vi: ring_flash_attention_uly_split_v4(
+            qi[0, 0],
+            ki[0, 0],
+            vi[0, 0],
+            uly_size=ULY,
+            ring_axis="ring",
+            uly_axis="uly",
+            kv_seq_len=KV_SEQ_LEN,
+            zero_q_pad=True,
+            block_q_override=S_LOCAL,
+            rev_d2d=False,
+            interpret=ip_fast,
+        )[None, None],
+        q,
+        k,
+        v,
+    )
+
+    monkeypatch.setenv(ATTN_V4_SELECTIVE_B0_ENV, "1")
+    cand = _run_3d(
+        lambda qi, ki, vi: ring_flash_attention_uly_split_v4(
+            qi[0, 0],
+            ki[0, 0],
+            vi[0, 0],
+            uly_size=ULY,
+            ring_axis="ring",
+            uly_axis="uly",
+            kv_seq_len=KV_SEQ_LEN,
+            zero_q_pad=True,
+            block_q_override=S_LOCAL,
+            rev_d2d=False,
+            interpret=ip_fast,
+        )[None, None],
+        q,
+        k,
+        v,
+    )
+    assert _rel_l2(ref, cand) < 5e-3
+    assert _rel_l2(base_b0, cand) < 3e-3
+    diff = np.abs(np.asarray(ref, np.float32) - np.asarray(cand, np.float32))
+    assert float(diff.mean()) < 1e-5
+    assert float(diff.max()) < 2e-2
+    # Also check per-head rel_l2 across both passing and failing heads.
+    for h in range(heads):
+        assert _rel_l2(ref[:, :, :, h], cand[:, :, :, h]) < 5e-3
+        assert _rel_l2(base_b0[:, :, :, h], cand[:, :, :, h]) < 3e-3
+
+
+def test_v4_selective_b0_asymmetric_ring_and_races(monkeypatch):
+    # Verify ring-asymmetric outlier triggers symmetric K1/K2 masking with zero races.
+    monkeypatch.delenv("VLLM_OMNI_TPU_ATTN_LSE_EPS", raising=False)
+    q, k, v = _make_qkv(heads=2, outlier_heads=(), seed=77)
+    # Only ring rank 0 fails on head 0; only ring rank 1 fails on head 1.
+    k = k.at[:, :, :, :, :16, D // 2 :].set(2.0)
+    q = q.at[:, 0:1, :, 0:1, :512, : D // 2].set(25.0)
+    q = q.at[:, 1:2, :, 1:2, :512, : D // 2].set(25.0)
+    ref = _baseline_3d(q, k, v)
+
+    # Confirm default OFF routes to _direct_hybrid_lse_scan, not selective_b0.
+    monkeypatch.delenv(ATTN_V4_SELECTIVE_B0_ENV, raising=False)
+    called = {"selective": 0}
+    orig_sel = (
+        "vllm_omni_torchtpu.kernels.megakernels.attn_v4."
+        "selective_persistent_ring_flash_attention_uly_split_v4"
+    )
+
+    def _fail_if_called(*args, **kwargs):
+        called["selective"] += 1
+        raise AssertionError("selective_b0 should not run when flag is OFF")
+
+    with monkeypatch.context() as m:
+        m.setattr(orig_sel, _fail_if_called)
+        ip_fast = pltpu.InterpretParams(detect_races=False)
+        out_off = _run_3d(
+            lambda qi, ki, vi: ring_flash_attention_uly_split_v4(
+                qi[0, 0],
+                ki[0, 0],
+                vi[0, 0],
+                uly_size=ULY,
+                ring_axis="ring",
+                uly_axis="uly",
+                kv_seq_len=KV_SEQ_LEN,
+                zero_q_pad=True,
+                block_q_override=S_LOCAL,
+                rev_d2d=False,
+                interpret=ip_fast,
+            )[None, None],
+            q,
+            k,
+            v,
+        )
+        assert called["selective"] == 0
+        assert _rel_l2(ref, out_off) < 5e-3
+
+    # Confirm branch_1 (all_fixed_global=True) is bit-identical with ON vs OFF.
+    q_ok, k_ok, v_ok = _make_qkv(heads=2, outlier_heads=(), seed=79)
+    ip_fast = pltpu.InterpretParams(detect_races=False)
+    monkeypatch.delenv(ATTN_V4_SELECTIVE_B0_ENV, raising=False)
+    out_b1_off = _run_3d(
+        lambda qi, ki, vi: ring_flash_attention_uly_split_v4(
+            qi[0, 0],
+            ki[0, 0],
+            vi[0, 0],
+            uly_size=ULY,
+            ring_axis="ring",
+            uly_axis="uly",
+            kv_seq_len=KV_SEQ_LEN,
+            zero_q_pad=True,
+            block_q_override=S_LOCAL,
+            rev_d2d=False,
+            interpret=ip_fast,
+        )[None, None],
+        q_ok,
+        k_ok,
+        v_ok,
+    )
+    monkeypatch.setenv(ATTN_V4_SELECTIVE_B0_ENV, "1")
+    out_b1_on = _run_3d(
+        lambda qi, ki, vi: ring_flash_attention_uly_split_v4(
+            qi[0, 0],
+            ki[0, 0],
+            vi[0, 0],
+            uly_size=ULY,
+            ring_axis="ring",
+            uly_axis="uly",
+            kv_seq_len=KV_SEQ_LEN,
+            zero_q_pad=True,
+            block_q_override=S_LOCAL,
+            rev_d2d=False,
+            interpret=ip_fast,
+        )[None, None],
+        q_ok,
+        k_ok,
+        v_ok,
+    )
+    np.testing.assert_array_equal(
+        np.asarray(out_b1_off, np.float32), np.asarray(out_b1_on, np.float32)
+    )
+
+    ip_races = pltpu.InterpretParams(detect_races=True)
+    out_on = _run_3d(
+        lambda qi, ki, vi: ring_flash_attention_uly_split_v4(
+            qi[0, 0],
+            ki[0, 0],
+            vi[0, 0],
+            uly_size=ULY,
+            ring_axis="ring",
+            uly_axis="uly",
+            kv_seq_len=KV_SEQ_LEN,
+            zero_q_pad=True,
+            block_q_override=S_LOCAL,
+            rev_d2d=False,
+            interpret=ip_races,
+        )[None, None],
+        q,
+        k,
+        v,
+    )
+    assert _rel_l2(ref, out_on) < 5e-3
+    assert _rel_l2(out_off, out_on) < 3e-3

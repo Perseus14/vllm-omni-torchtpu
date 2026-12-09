@@ -333,17 +333,38 @@ NUM_LANES = 128
 
 ATTN_V4_ENV = "VLLM_OMNI_TPU_ATTN_V4"
 ATTN_V4_BLOCK_KV_ENV = "VLLM_OMNI_TPU_ATTN_V4_BLOCK_KV"
+ATTN_V4_SELECTIVE_B0_ENV = "VLLM_OMNI_TPU_ATTN_V4_SELECTIVE_B0"
+ATTN_V4_SELECTIVE_B0_BKV_COMPUTE_ENV = "VLLM_OMNI_TPU_ATTN_V4_SELECTIVE_B0_BKV_COMPUTE"
 
 # 8 x 2304 = 18432 = 9 x 2048: WAN 2.2 720p (s_local=18944) keeps the exact same
 # main/tail split with one fewer KV block per Ulysses shard, which removes one
 # MXU pipeline fill/drain per block (Stage 3b v7x: -0.23 ms/call, p=0.006).
 DEFAULT_V4_BLOCK_KV = 2304
+DEFAULT_SELECTIVE_B0_BKV_COMPUTE = 256
 # VMEM guard: bkv=3072 at bq=4736 exhausts 64 MiB VMEM on register-spill slots.
 _MAX_V4_SCORE_TILE = 4736 * 2304
 
 
 def attn_v4_enabled() -> bool:
     return _env_flag(ATTN_V4_ENV, False)
+
+
+def selective_b0_enabled() -> bool:
+    return _env_flag(ATTN_V4_SELECTIVE_B0_ENV, False)
+
+
+def _resolve_online_bkv_compute(bkv: int) -> int:
+    req = _env_int(
+        ATTN_V4_SELECTIVE_B0_BKV_COMPUTE_ENV, DEFAULT_SELECTIVE_B0_BKV_COMPUTE
+    )
+    if req <= 0 or req >= bkv:
+        return bkv
+    if bkv % req == 0:
+        return req
+    for cand in range(req, 0, -1):
+        if bkv % cand == 0 and (cand % NUM_LANES == 0 or cand % NUM_SUBLANES == 0):
+            return cand
+    return bkv
 
 
 def _env_int(name: str, default: int) -> int:
@@ -1208,6 +1229,1413 @@ def persistent_ring_flash_attention_uly_split_v4(
     return outs[0][None]
 
 
+def _online_inner_step_refs(
+    q_sub: jax.Array,
+    k_chunk: jax.Array,
+    v_chunk: jax.Array,
+    o_sc: Any,
+    m_sc: Any,
+    l_sc: Any,
+    *,
+    score_scale: float,
+    valid_len: int | None,
+) -> None:
+    """Single online-softmax update over one KV sub-block, updating VMEM refs."""
+    if valid_len is not None:
+        v_mask = lax.broadcasted_iota(jnp.int32, v_chunk.shape, 0) < valid_len
+        v_chunk = jnp.where(v_mask, v_chunk, jnp.asarray(0, dtype=v_chunk.dtype))
+    qk = lax.dot_general(
+        k_chunk, q_sub, NT_DIM_NUMBERS, preferred_element_type=jnp.float32
+    )
+    if score_scale != 1.0:
+        qk = qk * score_scale
+    if valid_len is not None:
+        qk_mask = lax.broadcasted_iota(jnp.int32, qk.shape, 0) < valid_len
+        qk = jnp.where(qk_mask, qk, DEFAULT_MASK_VALUE)
+
+    sv_dims = (((0,), (0,)), ((), ()))
+    m_prev = m_sc[...]
+    l_prev = l_sc[...]
+    m_curr = qk.max(axis=0)[None, :]
+    m_next = jnp.maximum(m_prev, m_curr)
+    s_curr = _exp2(qk - m_next[0:1])
+    s_cast = s_curr.astype(q_sub.dtype)
+    l_curr = s_curr.sum(axis=0, keepdims=True)
+    alpha = jnp.exp2(m_prev - m_next)
+    o_curr = lax.dot_general(
+        v_chunk, s_cast, sv_dims, preferred_element_type=jnp.float32
+    )
+    o_sc[...] = alpha[0:1, ...] * o_sc[...] + o_curr
+    m_sc[...] = m_next
+    l_sc[...] = l_curr + alpha * l_prev
+
+
+def _compute_tail_block_online(
+    q_buf: Any,
+    kt_buf: Any,
+    vt_buf: Any,
+    o_sc: Any,
+    m_sc: Any,
+    l_sc: Any,
+    *,
+    tot_tail: int,
+    bkv_compute: int,
+    score_scale: float,
+) -> None:
+    """Computes the ragged Ulysses-tail K/V block using online softmax."""
+    q_sub = q_buf[...]
+    full_t = tot_tail // bkv_compute
+    rem_t = tot_tail % bkv_compute
+    for t_idx in range(full_t):
+        sk = pl.ds(t_idx * bkv_compute, bkv_compute)
+        _online_inner_step_refs(
+            q_sub,
+            kt_buf[sk, :],
+            vt_buf[sk, :],
+            o_sc,
+            m_sc,
+            l_sc,
+            score_scale=score_scale,
+            valid_len=None,
+        )
+    if rem_t > 0:
+        start = full_t * bkv_compute
+        aligned_rem = ((rem_t + NUM_SUBLANES - 1) // NUM_SUBLANES) * NUM_SUBLANES
+        sk = pl.ds(start, aligned_rem)
+        valid_len = None if rem_t == aligned_rem else rem_t
+        _online_inner_step_refs(
+            q_sub,
+            kt_buf[sk, :],
+            vt_buf[sk, :],
+            o_sc,
+            m_sc,
+            l_sc,
+            score_scale=score_scale,
+            valid_len=valid_len,
+        )
+
+
+def _build_head_chunks(num_kv_heads: int) -> tuple[tuple[int, int], ...]:
+    if num_kv_heads >= 5:
+        return ((0, 1), (1, 4), (4, num_kv_heads))
+    if num_kv_heads >= 2:
+        return ((0, 1), (1, num_kv_heads))
+    return ((0, num_kv_heads),)
+
+
+def _decode_step_indices(
+    step: Any,
+    *,
+    tiles_per_kvh: int,
+    tiles_per_q_head_pair: int,
+    q_tiles: int,
+    num_kv_heads: int,
+    q_heads_per_kv_head: int,
+) -> tuple[Any, Any, Any]:
+    kvh = lax.div(step, tiles_per_kvh)
+    rem = lax.rem(step, tiles_per_kvh)
+    uq = lax.div(rem, tiles_per_q_head_pair)
+    rem2 = lax.rem(rem, tiles_per_q_head_pair)
+    hq_local = lax.div(rem2, q_tiles)
+    qi = lax.rem(rem2, q_tiles)
+    h_q = (uq * num_kv_heads + kvh) * q_heads_per_kv_head + hq_local
+    return h_q, qi, kvh
+
+
+def _compute_hop_slots(
+    uly_size: int, full_tiles: int, use_inline_tail: bool
+) -> tuple[int, int, int, int, int]:
+    total_kv_blocks = uly_size * full_tiles
+    hop0_start = 0
+    if use_inline_tail:
+        tail0_slot = total_kv_blocks & 1
+        hop1_start = tail0_slot ^ 1
+        tail1_slot = (hop1_start + total_kv_blocks) & 1
+    else:
+        tail0_slot = 0
+        hop1_start = 0
+        tail1_slot = 0
+    return total_kv_blocks, hop0_start, tail0_slot, hop1_start, tail1_slot
+
+
+def _make_local_dma_helpers(
+    *,
+    q_hbm: Any,
+    q_vmem: Any,
+    k_vmem: Any,
+    v_vmem: Any,
+    out_vmem: Any,
+    sem_q: Any,
+    sem_k: Any,
+    sem_v: Any,
+    bq: int,
+    bkv: int,
+    num_kv_heads: int,
+    s_main: int,
+    tail_lens: tuple[int, ...],
+    tail_copy_lens: tuple[int, ...],
+) -> dict[str, Any]:
+    def start_q(h_q: Any, qi: Any, slot: Any) -> Any:
+        q_off = pl.multiple_of(qi * bq, bq)
+        cp = pltpu.make_async_copy(
+            q_hbm.at[h_q, pl.ds(q_off, bq), :],
+            q_vmem.at[slot],
+            sem_q.at[slot],
+        )
+        cp.start()
+        return cp
+
+    def wait_q(h_q: Any, qi: Any, slot: Any) -> None:
+        q_off = pl.multiple_of(qi * bq, bq)
+        pltpu.make_async_copy(
+            q_hbm.at[h_q, pl.ds(q_off, bq), :],
+            q_vmem.at[slot],
+            sem_q.at[slot],
+        ).wait()
+
+    def start_kv(
+        src_k: Any, src_v: Any, kvh: Any, uk: Any, j: Any, slot: Any
+    ) -> tuple[Any, Any]:
+        kv_idx = uk * num_kv_heads + kvh
+        j_off = pl.multiple_of(j * bkv, bkv)
+        s_ds = pl.ds(j_off, bkv)
+        ck = pltpu.make_async_copy(
+            src_k.at[kv_idx, s_ds, :], k_vmem.at[slot], sem_k.at[slot]
+        )
+        cv = pltpu.make_async_copy(
+            src_v.at[kv_idx, s_ds, :], v_vmem.at[slot], sem_v.at[slot]
+        )
+        ck.start()
+        cv.start()
+        return ck, cv
+
+    def wait_kv(src_k: Any, src_v: Any, kvh: Any, uk: Any, j: Any, slot: Any) -> None:
+        kv_idx = uk * num_kv_heads + kvh
+        j_off = pl.multiple_of(j * bkv, bkv)
+        s_ds = pl.ds(j_off, bkv)
+        pltpu.make_async_copy(
+            src_k.at[kv_idx, s_ds, :], k_vmem.at[slot], sem_k.at[slot]
+        ).wait()
+        pltpu.make_async_copy(
+            src_v.at[kv_idx, s_ds, :], v_vmem.at[slot], sem_v.at[slot]
+        ).wait()
+
+    def start_inline_tail(src_k: Any, src_v: Any, kvh: Any, slot: Any) -> None:
+        off = 0
+        for uk, (tl, cl) in enumerate(zip(tail_lens, tail_copy_lens)):
+            if tl <= 0:
+                continue
+            kv_idx = uk * num_kv_heads + kvh
+            src_ds = pl.ds(s_main, cl)
+            dst_ds = pl.ds(off, cl)
+            pltpu.make_async_copy(
+                src_k.at[kv_idx, src_ds, :],
+                k_vmem.at[slot, dst_ds, :],
+                sem_k.at[slot],
+            ).start()
+            pltpu.make_async_copy(
+                src_v.at[kv_idx, src_ds, :],
+                v_vmem.at[slot, dst_ds, :],
+                sem_v.at[slot],
+            ).start()
+            off += cl
+
+    def wait_inline_tail(src_k: Any, src_v: Any, kvh: Any, slot: Any) -> None:
+        off = 0
+        for uk, (tl, cl) in enumerate(zip(tail_lens, tail_copy_lens)):
+            if tl <= 0:
+                continue
+            kv_idx = uk * num_kv_heads + kvh
+            src_ds = pl.ds(s_main, cl)
+            dst_ds = pl.ds(off, cl)
+            pltpu.make_async_copy(
+                src_k.at[kv_idx, src_ds, :],
+                k_vmem.at[slot, dst_ds, :],
+                sem_k.at[slot],
+            ).wait()
+            pltpu.make_async_copy(
+                src_v.at[kv_idx, src_ds, :],
+                v_vmem.at[slot, dst_ds, :],
+                sem_v.at[slot],
+            ).wait()
+            off += cl
+
+    def normalize_out(o_sc: Any, l_sc: Any, slot: Any, eff_out_dtype: Any) -> None:
+        lse_eps = _lse_eps()
+        l_tot = l_sc[...]
+        l_safe = jnp.maximum(l_tot, lse_eps)
+        inv_l = 1.0 / l_safe
+        out_vmem.at[slot][...] = jnp.where(
+            l_tot[0:1, :] > 0.0, o_sc[...] * inv_l[0:1, :], 0.0
+        ).astype(eff_out_dtype)
+
+    return {
+        "start_q": start_q,
+        "wait_q": wait_q,
+        "start_kv": start_kv,
+        "wait_kv": wait_kv,
+        "start_inline_tail": start_inline_tail,
+        "wait_inline_tail": wait_inline_tail,
+        "normalize_out": normalize_out,
+    }
+
+
+def _selective_b0_schedule(
+    mk_2d: jax.Array,
+    *,
+    total_q_tiles: int,
+    tiles_per_kvh: int,
+    tiles_per_q_head_pair: int,
+    q_tiles: int,
+    num_kv_heads: int,
+    q_heads_per_kv_head: int,
+    head_chunks: tuple[tuple[int, int], ...],
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Builds SMEM active/failing step lists and per-chunk remote wait indices."""
+    steps_arr = jnp.arange(total_q_tiles, dtype=jnp.int32)
+    h_q_of_step, _, kvh_of_step = _decode_step_indices(
+        steps_arr,
+        tiles_per_kvh=tiles_per_kvh,
+        tiles_per_q_head_pair=tiles_per_q_head_pair,
+        q_tiles=q_tiles,
+        num_kv_heads=num_kv_heads,
+        q_heads_per_kv_head=q_heads_per_kv_head,
+    )
+    step_is_fixed = mk_2d[1, h_q_of_step] > 0.5
+    num_active = jnp.sum(step_is_fixed.astype(jnp.int32)).reshape((1,))
+    active_steps = jnp.nonzero(step_is_fixed, size=total_q_tiles, fill_value=0)[
+        0
+    ].astype(jnp.int32)
+
+    active_kvh = kvh_of_step[active_steps]
+    is_valid_idx = steps_arr < num_active[0]
+    chunk_wait_list = []
+    for lo, hi in head_chunks:
+        in_chunk = is_valid_idx & (active_kvh >= lo) & (active_kvh < hi)
+        has_any = jnp.any(in_chunk)
+        first_idx = jnp.argmax(in_chunk)
+        chunk_wait_list.append(jnp.where(has_any, first_idx, -1).astype(jnp.int32))
+    chunk_wait_idx = jnp.stack(chunk_wait_list)
+
+    step_is_failing = jnp.logical_not(step_is_fixed)
+    num_failing = jnp.sum(step_is_failing.astype(jnp.int32)).reshape((1,))
+    failing_steps = jnp.nonzero(step_is_failing, size=total_q_tiles, fill_value=0)[
+        0
+    ].astype(jnp.int32)
+    return num_active, active_steps, chunk_wait_idx, num_failing, failing_steps
+
+
+def _compiler_params_for_v4(
+    *,
+    s_local: int,
+    eff_disable_bc: bool,
+    eff_skip_barrier: bool,
+    collective_id: int | None,
+) -> pltpu.CompilerParams:
+    kwargs: dict[str, Any] = {
+        "flags": {"XLA_TPU_FORCE_LP_LLO_SCHEDULER": True},
+        "vmem_limit_bytes": _splash_vmem_limit_bytes(),
+    }
+    if collective_id is not None:
+        kwargs["collective_id"] = collective_id
+    if eff_disable_bc and s_local % NUM_SUBLANES == 0:
+        kwargs["disable_bounds_checks"] = True
+    if eff_skip_barrier:
+        kwargs["skip_device_barrier"] = True
+    return pltpu.CompilerParams(**kwargs)
+
+
+def _k1_fixed_masked_v4(
+    q3: jax.Array,
+    k3: jax.Array,
+    v3: jax.Array,
+    mk_2d: jax.Array,
+    num_active: jax.Array,
+    active_steps: jax.Array,
+    chunk_wait_idx: jax.Array,
+    bsizes: BlockSizes,
+    *,
+    uly_size: int,
+    full_tiles: int,
+    tail_lens: tuple[int, ...],
+    score_scale: float,
+    ring_axis: str,
+    eff_out_dtype: Any,
+    eff_disable_bc: bool,
+    eff_skip_barrier: bool,
+    interpret: Any,
+) -> tuple[
+    jax.Array,
+    jax.Array,
+    jax.Array,
+    jax.Array | None,
+    jax.Array | None,
+    jax.Array | None,
+    jax.Array | None,
+]:
+    """K1_fixed_masked: untouched fixed-m loop on passing heads + 1-hop ring ICI."""
+    total_q_heads, s_local, head_dim_qk = q3.shape
+    total_kv_heads, _, head_dim_v = v3.shape
+    num_q_heads = total_q_heads // uly_size
+    num_kv_heads = total_kv_heads // uly_size
+    q_heads_per_kv_head = num_q_heads // num_kv_heads
+    bq, bkv = bsizes.block_q, bsizes.block_kv
+    q_tiles = s_local // bq
+    s_main = full_tiles * bkv
+    tot_tail = sum(tail_lens)
+    has_tail = tot_tail > 0
+
+    use_inline_tail, tail_copy_lens, rem_copy_len = _plan_inline_tail(
+        s_local=s_local,
+        s_main=s_main,
+        bkv=bkv,
+        tail_lens=tail_lens,
+        allow_inline=True,
+    )
+    legacy_tail = has_tail and not use_inline_tail
+    if legacy_tail:
+        k_tail, v_tail, tot_tail, pad_tail = _pad_and_concat_tails(
+            k3,
+            v3,
+            num_kv_heads=num_kv_heads,
+            s_main=s_main,
+            tail_lens=tail_lens,
+        )
+    else:
+        k_tail = v_tail = None
+        pad_tail = 0
+
+    head_chunks = _build_head_chunks(num_kv_heads)
+    n_chunks = len(head_chunks)
+    tiles_per_q_head_pair = q_heads_per_kv_head * q_tiles
+    tiles_per_kvh = uly_size * tiles_per_q_head_pair
+    total_kv_blocks, hop0_start, tail0_slot, hop1_start, tail1_slot = (
+        _compute_hop_slots(uly_size, full_tiles, use_inline_tail)
+    )
+
+    def _decode(step: Any) -> tuple[Any, Any, Any]:
+        return _decode_step_indices(
+            step,
+            tiles_per_kvh=tiles_per_kvh,
+            tiles_per_q_head_pair=tiles_per_q_head_pair,
+            q_tiles=q_tiles,
+            num_kv_heads=num_kv_heads,
+            q_heads_per_kv_head=q_heads_per_kv_head,
+        )
+
+    def _kern(
+        mk_ref,
+        num_active_ref,
+        active_steps_ref,
+        chunk_wait_idx_ref,
+        q_hbm,
+        k_hbm,
+        v_hbm,
+        *refs,
+    ):
+        idx_r = 0
+        if legacy_tail:
+            kt_hbm, vt_hbm = refs[idx_r], refs[idx_r + 1]
+            idx_r += 2
+        else:
+            kt_hbm = vt_hbm = None
+
+        out_hbm = refs[idx_r]
+        k_rem_hbm, v_rem_hbm = refs[idx_r + 1], refs[idx_r + 2]
+        idx_r += 3
+        if legacy_tail:
+            kt_rem_hbm, vt_rem_hbm = refs[idx_r], refs[idx_r + 1]
+            idx_r += 2
+        else:
+            kt_rem_hbm = vt_rem_hbm = None
+
+        q_vmem = refs[idx_r]
+        o_sc, l_sc = refs[idx_r + 1], refs[idx_r + 2]
+        k_vmem, v_vmem = refs[idx_r + 3], refs[idx_r + 4]
+        idx_r += 5
+        if legacy_tail:
+            kt_vmem, vt_vmem = refs[idx_r], refs[idx_r + 1]
+            idx_r += 2
+        else:
+            kt_vmem = vt_vmem = None
+        out_vmem = refs[idx_r]
+        sem_k, sem_v, sem_q, sem_out = refs[idx_r + 1 : idx_r + 5]
+        idx_r += 5
+        if legacy_tail:
+            sem_kt, sem_vt = refs[idx_r], refs[idx_r + 1]
+            idx_r += 2
+        else:
+            sem_kt = sem_vt = None
+        send_k_sem, recv_k_sem, send_v_sem, recv_v_sem = refs[idx_r : idx_r + 4]
+        idx_r += 4
+        if legacy_tail:
+            send_kt_sem, recv_kt_sem, send_vt_sem, recv_vt_sem = refs[idx_r : idx_r + 4]
+        else:
+            send_kt_sem = recv_kt_sem = send_vt_sem = recv_vt_sem = None
+
+        my_ring = lax.axis_index(ring_axis)
+        ring_partner = lax.rem(my_ring + 1, 2)
+        _ring_barrier(ring_axis, ring_partner)
+
+        k_copies: list[list[Any]] = []
+        v_copies: list[list[Any]] = []
+        for c, (lo, hi) in enumerate(head_chunks):
+            c_k = []
+            c_v = []
+            hc = hi - lo
+            for uk in range(uly_size):
+                h0 = uk * num_kv_heads + lo
+                h_ds = pl.ds(h0, hc)
+                if rem_copy_len == s_local:
+                    src_k_ref = k_hbm.at[h_ds]
+                    dst_k_ref = k_rem_hbm.at[h_ds]
+                    src_v_ref = v_hbm.at[h_ds]
+                    dst_v_ref = v_rem_hbm.at[h_ds]
+                else:
+                    s_ds = pl.ds(0, rem_copy_len)
+                    src_k_ref = k_hbm.at[h_ds, s_ds, :]
+                    dst_k_ref = k_rem_hbm.at[h_ds, s_ds, :]
+                    src_v_ref = v_hbm.at[h_ds, s_ds, :]
+                    dst_v_ref = v_rem_hbm.at[h_ds, s_ds, :]
+                ck = pltpu.make_async_remote_copy(
+                    src_k_ref,
+                    dst_k_ref,
+                    send_k_sem.at[c, uk],
+                    recv_k_sem.at[c, uk],
+                    device_id={ring_axis: ring_partner},
+                )
+                cv = pltpu.make_async_remote_copy(
+                    src_v_ref,
+                    dst_v_ref,
+                    send_v_sem.at[c, uk],
+                    recv_v_sem.at[c, uk],
+                    device_id={ring_axis: ring_partner},
+                )
+                ck.start()
+                cv.start()
+                c_k.append(ck)
+                c_v.append(cv)
+            k_copies.append(c_k)
+            v_copies.append(c_v)
+
+        kt_copy = vt_copy = None
+        if legacy_tail:
+            assert kt_hbm is not None and vt_hbm is not None
+            assert kt_rem_hbm is not None and vt_rem_hbm is not None
+            kt_copy = pltpu.make_async_remote_copy(
+                kt_hbm,
+                kt_rem_hbm,
+                send_kt_sem.at[0],
+                recv_kt_sem.at[0],
+                device_id={ring_axis: ring_partner},
+            )
+            vt_copy = pltpu.make_async_remote_copy(
+                vt_hbm,
+                vt_rem_hbm,
+                send_vt_sem.at[0],
+                recv_vt_sem.at[0],
+                device_id={ring_axis: ring_partner},
+            )
+            kt_copy.start()
+            vt_copy.start()
+
+        dma = _make_local_dma_helpers(
+            q_hbm=q_hbm,
+            q_vmem=q_vmem,
+            k_vmem=k_vmem,
+            v_vmem=v_vmem,
+            out_vmem=out_vmem,
+            sem_q=sem_q,
+            sem_k=sem_k,
+            sem_v=sem_v,
+            bq=bq,
+            bkv=bkv,
+            num_kv_heads=num_kv_heads,
+            s_main=s_main,
+            tail_lens=tail_lens,
+            tail_copy_lens=tail_copy_lens,
+        )
+
+        def _wait_remote_uk(idx_cur: Any, uk_w: int) -> None:
+            for ci in range(n_chunks):
+
+                @pl.when(idx_cur == chunk_wait_idx_ref[ci])
+                def _wu(_ci: int = ci) -> None:
+                    k_copies[_ci][uk_w].wait_recv()
+                    v_copies[_ci][uk_w].wait_recv()
+
+        def _run_hop_unified(
+            q_buf: Any,
+            src_k: Any,
+            src_v: Any,
+            kvh: Any,
+            start_slot: int,
+            m_fixed: Any,
+            *,
+            idx_outer: Any,
+            staged_remote: bool,
+        ) -> None:
+            def _unified_kv(step_kv: Any, _: None) -> None:
+                cur = (start_slot + step_kv) & 1
+                nxt = cur ^ 1
+                uk_c = lax.div(step_kv, full_tiles)
+                j_c = lax.rem(step_kv, full_tiles)
+                next_kv = step_kv + 1
+
+                @pl.when(next_kv < total_kv_blocks)
+                def _pref() -> None:
+                    if staged_remote and uly_size > 1:
+                        for uk_r in range(1, uly_size):
+
+                            @pl.when(next_kv == uk_r * full_tiles)
+                            def _wuk(_uk_r: int = uk_r) -> None:
+                                _wait_remote_uk(idx_outer, _uk_r)
+
+                    uk_n = lax.div(next_kv, full_tiles)
+                    j_n = lax.rem(next_kv, full_tiles)
+                    dma["start_kv"](src_k, src_v, kvh, uk_n, j_n, nxt)
+
+                if use_inline_tail:
+
+                    @pl.when(next_kv == total_kv_blocks)
+                    def _pref_tail() -> None:
+                        dma["start_inline_tail"](src_k, src_v, kvh, nxt)
+
+                dma["wait_kv"](src_k, src_v, kvh, uk_c, j_c, cur)
+                o_new, l_new = _fixed_inner_step(
+                    q_buf[...],
+                    k_vmem.at[cur][...],
+                    v_vmem.at[cur][...],
+                    o_sc[...],
+                    l_sc[...],
+                    m_fixed,
+                    score_scale=score_scale,
+                    valid_len=None,
+                )
+                o_sc[...] = o_new
+                l_sc[...] = l_new
+
+            _run_fori(0, total_kv_blocks, _unified_kv, None)
+
+        n_act = num_active_ref[0]
+
+        @pl.when(n_act > 0)
+        def _prolog() -> None:
+            s0 = active_steps_ref[0]
+            h0, qi0, kvh0 = _decode(s0)
+            dma["start_q"](h0, qi0, 0)
+            dma["start_kv"](k_hbm, v_hbm, kvh0, 0, 0, hop0_start)
+
+        def _run_active_idx(idx: Any) -> None:
+            cur_q = idx & 1
+            nxt_q = cur_q ^ 1
+            cur_o = idx & 1
+
+            step = active_steps_ref[idx]
+            h_q, qi, kvh = _decode(step)
+
+            dma["wait_q"](h_q, qi, cur_q)
+
+            @pl.when(idx + 1 < n_act)
+            def _pref_q_next() -> None:
+                hn, qin, _ = _decode(active_steps_ref[idx + 1])
+                dma["start_q"](hn, qin, nxt_q)
+
+            m_fixed = mk_ref[0, h_q] - FIXED_M_RECENTER
+            o_sc[...] = jnp.zeros_like(o_sc)
+            l_sc[...] = jnp.zeros_like(l_sc)
+
+            q_tile_ref = q_vmem.at[cur_q]
+            leg_kt_l = leg_vt_l = None
+            if legacy_tail:
+                assert kt_hbm is not None and vt_hbm is not None
+                leg_kt_l = pltpu.make_async_copy(kt_hbm.at[kvh], kt_vmem, sem_kt.at[0])
+                leg_vt_l = pltpu.make_async_copy(vt_hbm.at[kvh], vt_vmem, sem_vt.at[0])
+                leg_kt_l.start()
+                leg_vt_l.start()
+
+            _run_hop_unified(
+                q_tile_ref,
+                k_hbm,
+                v_hbm,
+                kvh,
+                hop0_start,
+                m_fixed,
+                idx_outer=idx,
+                staged_remote=False,
+            )
+
+            _wait_remote_uk(idx, 0)
+            if legacy_tail:
+
+                @pl.when(idx == 0)
+                def _wt_recv() -> None:
+                    assert kt_copy is not None and vt_copy is not None
+                    kt_copy.wait_recv()
+                    vt_copy.wait_recv()
+
+            dma["start_kv"](k_rem_hbm, v_rem_hbm, kvh, 0, 0, hop1_start)
+
+            leg_kt_r = leg_vt_r = None
+            if legacy_tail:
+                assert leg_kt_l is not None and leg_vt_l is not None
+                assert kt_rem_hbm is not None and vt_rem_hbm is not None
+                leg_kt_l.wait()
+                leg_vt_l.wait()
+                leg_kt_r = pltpu.make_async_copy(
+                    kt_rem_hbm.at[kvh], kt_vmem, sem_kt.at[0]
+                )
+                leg_vt_r = pltpu.make_async_copy(
+                    vt_rem_hbm.at[kvh], vt_vmem, sem_vt.at[0]
+                )
+                leg_kt_r.start()
+                leg_vt_r.start()
+                _compute_tail_block(
+                    q_tile_ref,
+                    kt_vmem,
+                    vt_vmem,
+                    o_sc,
+                    l_sc,
+                    m_fixed,
+                    tot_tail=tot_tail,
+                    bkv=bkv,
+                    score_scale=score_scale,
+                )
+            elif use_inline_tail:
+                dma["wait_inline_tail"](k_hbm, v_hbm, kvh, tail0_slot)
+                _compute_tail_block(
+                    q_tile_ref,
+                    k_vmem.at[tail0_slot],
+                    v_vmem.at[tail0_slot],
+                    o_sc,
+                    l_sc,
+                    m_fixed,
+                    tot_tail=tot_tail,
+                    bkv=bkv,
+                    score_scale=score_scale,
+                )
+
+            _run_hop_unified(
+                q_tile_ref,
+                k_rem_hbm,
+                v_rem_hbm,
+                kvh,
+                hop1_start,
+                m_fixed,
+                idx_outer=idx,
+                staged_remote=True,
+            )
+
+            @pl.when(idx + 1 < n_act)
+            def _pref_next_step_kv0() -> None:
+                _, _, next_kvh = _decode(active_steps_ref[idx + 1])
+                dma["start_kv"](k_hbm, v_hbm, next_kvh, 0, 0, hop0_start)
+
+            if legacy_tail:
+                assert leg_kt_r is not None and leg_vt_r is not None
+                leg_kt_r.wait()
+                leg_vt_r.wait()
+                _compute_tail_block(
+                    q_tile_ref,
+                    kt_vmem,
+                    vt_vmem,
+                    o_sc,
+                    l_sc,
+                    m_fixed,
+                    tot_tail=tot_tail,
+                    bkv=bkv,
+                    score_scale=score_scale,
+                )
+            elif use_inline_tail:
+                dma["wait_inline_tail"](k_rem_hbm, v_rem_hbm, kvh, tail1_slot)
+                _compute_tail_block(
+                    q_tile_ref,
+                    k_vmem.at[tail1_slot],
+                    v_vmem.at[tail1_slot],
+                    o_sc,
+                    l_sc,
+                    m_fixed,
+                    tot_tail=tot_tail,
+                    bkv=bkv,
+                    score_scale=score_scale,
+                )
+
+            @pl.when(idx >= 2)
+            def _wait_prev_o() -> None:
+                ph_q, pqi, _ = _decode(active_steps_ref[idx - 2])
+                pq_off = pl.multiple_of(pqi * bq, bq)
+                pltpu.make_async_copy(
+                    out_vmem.at[cur_o],
+                    out_hbm.at[ph_q, :, pl.ds(pq_off, bq)],
+                    sem_out.at[cur_o],
+                ).wait()
+
+            dma["normalize_out"](o_sc, l_sc, cur_o, eff_out_dtype)
+
+            q_off_out = pl.multiple_of(qi * bq, bq)
+            pltpu.make_async_copy(
+                out_vmem.at[cur_o],
+                out_hbm.at[h_q, :, pl.ds(q_off_out, bq)],
+                sem_out.at[cur_o],
+            ).start()
+
+        lax.fori_loop(0, n_act, _make_persistent_step_fn(_run_active_idx), None)
+
+        for prev in (1, 2):
+
+            @pl.when(n_act >= prev)
+            def _wait_tail_o(_prev: int = prev) -> None:
+                tidx = n_act - _prev
+                th_q, tqi, _ = _decode(active_steps_ref[tidx])
+                tq_off = pl.multiple_of(tqi * bq, bq)
+                slot = tidx & 1
+                pltpu.make_async_copy(
+                    out_vmem.at[slot],
+                    out_hbm.at[th_q, :, pl.ds(tq_off, bq)],
+                    sem_out.at[slot],
+                ).wait()
+
+        for ci in range(n_chunks):
+
+            @pl.when(chunk_wait_idx_ref[ci] < 0)
+            def _wait_skipped_recv(_ci: int = ci) -> None:
+                for uk_w in range(uly_size):
+                    k_copies[_ci][uk_w].wait_recv()
+                    v_copies[_ci][uk_w].wait_recv()
+
+        if legacy_tail:
+
+            @pl.when(n_act == 0)
+            def _wait_skipped_tail_recv() -> None:
+                assert kt_copy is not None and vt_copy is not None
+                kt_copy.wait_recv()
+                vt_copy.wait_recv()
+
+        for c_list in k_copies:
+            for ck in c_list:
+                ck.wait_send()
+        for c_list in v_copies:
+            for cv in c_list:
+                cv.wait_send()
+        if legacy_tail:
+            assert kt_copy is not None and vt_copy is not None
+            kt_copy.wait_send()
+            vt_copy.wait_send()
+
+    hbm_spec = pl.BlockSpec(memory_space=pltpu.HBM)
+    smem_spec = pl.BlockSpec(memory_space=pltpu.SMEM)
+    in_specs = [
+        smem_spec,
+        smem_spec,
+        smem_spec,
+        smem_spec,
+        hbm_spec,
+        hbm_spec,
+        hbm_spec,
+    ]
+    call_args: list[Any] = [mk_2d, num_active, active_steps, chunk_wait_idx, q3, k3, v3]
+    if legacy_tail:
+        in_specs.extend([hbm_spec, hbm_spec])
+        call_args.extend([k_tail, v_tail])
+
+    out_shapes: list[jax.ShapeDtypeStruct] = [
+        jax.ShapeDtypeStruct((total_q_heads, head_dim_v, s_local), eff_out_dtype),
+        jax.ShapeDtypeStruct((total_kv_heads, rem_copy_len, head_dim_qk), k3.dtype),
+        jax.ShapeDtypeStruct((total_kv_heads, rem_copy_len, head_dim_v), v3.dtype),
+    ]
+    out_specs = [hbm_spec, hbm_spec, hbm_spec]
+    if legacy_tail:
+        assert k_tail is not None and v_tail is not None
+        out_shapes.extend(
+            [
+                jax.ShapeDtypeStruct(k_tail.shape, k3.dtype),
+                jax.ShapeDtypeStruct(v_tail.shape, v3.dtype),
+            ]
+        )
+        out_specs.extend([hbm_spec, hbm_spec])
+
+    scratch_shapes: list[Any] = [
+        pltpu.VMEM((2, bq, head_dim_qk), jnp.bfloat16),
+        pltpu.VMEM((head_dim_v, bq), jnp.float32),
+        pltpu.VMEM((NUM_SUBLANES, bq), jnp.float32),
+        pltpu.VMEM((2, bkv, head_dim_qk), jnp.bfloat16),
+        pltpu.VMEM((2, bkv, head_dim_v), jnp.bfloat16),
+    ]
+    if legacy_tail:
+        scratch_shapes.extend(
+            [
+                pltpu.VMEM((pad_tail, head_dim_qk), jnp.bfloat16),
+                pltpu.VMEM((pad_tail, head_dim_v), jnp.bfloat16),
+            ]
+        )
+    scratch_shapes.extend(
+        [
+            pltpu.VMEM((2, head_dim_v, bq), eff_out_dtype),
+            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.SemaphoreType.DMA((2,)),
+        ]
+    )
+    if legacy_tail:
+        scratch_shapes.extend(
+            [
+                pltpu.SemaphoreType.DMA((1,)),
+                pltpu.SemaphoreType.DMA((1,)),
+            ]
+        )
+    scratch_shapes.extend(
+        [
+            pltpu.SemaphoreType.DMA((n_chunks, uly_size)),
+            pltpu.SemaphoreType.DMA((n_chunks, uly_size)),
+            pltpu.SemaphoreType.DMA((n_chunks, uly_size)),
+            pltpu.SemaphoreType.DMA((n_chunks, uly_size)),
+        ]
+    )
+    if legacy_tail:
+        scratch_shapes.extend(
+            [
+                pltpu.SemaphoreType.DMA((1,)),
+                pltpu.SemaphoreType.DMA((1,)),
+                pltpu.SemaphoreType.DMA((1,)),
+                pltpu.SemaphoreType.DMA((1,)),
+            ]
+        )
+
+    pallas_kwargs: dict[str, Any] = {
+        "out_shape": tuple(out_shapes),
+        "grid": (),
+        "in_specs": tuple(in_specs),
+        "out_specs": tuple(out_specs),
+        "scratch_shapes": tuple(scratch_shapes),
+        "compiler_params": _compiler_params_for_v4(
+            s_local=s_local,
+            eff_disable_bc=eff_disable_bc,
+            eff_skip_barrier=eff_skip_barrier,
+            collective_id=0,
+        ),
+    }
+    if interpret:
+        pallas_kwargs["interpret"] = interpret
+
+    outs = pl.pallas_call(_kern, **pallas_kwargs)(*call_args)
+    if legacy_tail:
+        return outs[0], outs[1], outs[2], k_tail, v_tail, outs[3], outs[4]
+    return outs[0], outs[1], outs[2], None, None, None, None
+
+
+def _k2_online_masked_v4(
+    q3: jax.Array,
+    k3: jax.Array,
+    v3: jax.Array,
+    k_rem_hbm: jax.Array,
+    v_rem_hbm: jax.Array,
+    out_partial: jax.Array,
+    num_failing: jax.Array,
+    failing_steps: jax.Array,
+    bsizes: BlockSizes,
+    *,
+    uly_size: int,
+    full_tiles: int,
+    tail_lens: tuple[int, ...],
+    score_scale: float,
+    eff_out_dtype: Any,
+    eff_disable_bc: bool,
+    eff_skip_barrier: bool,
+    interpret: Any,
+    k_tail: jax.Array | None = None,
+    v_tail: jax.Array | None = None,
+    kt_rem_hbm: jax.Array | None = None,
+    vt_rem_hbm: jax.Array | None = None,
+) -> jax.Array:
+    """K2_online_masked: 2-hop online softmax on failing heads, aliased in-place."""
+    total_q_heads, s_local, head_dim_qk = q3.shape
+    total_kv_heads, _, head_dim_v = v3.shape
+    num_q_heads = total_q_heads // uly_size
+    num_kv_heads = total_kv_heads // uly_size
+    q_heads_per_kv_head = num_q_heads // num_kv_heads
+    bq, bkv = bsizes.block_q, bsizes.block_kv
+    bkv_compute = _resolve_online_bkv_compute(bkv)
+    q_tiles = s_local // bq
+    s_main = full_tiles * bkv
+    tot_tail = sum(tail_lens)
+    has_tail = tot_tail > 0
+
+    use_inline_tail, tail_copy_lens, _ = _plan_inline_tail(
+        s_local=s_local,
+        s_main=s_main,
+        bkv=bkv,
+        tail_lens=tail_lens,
+        allow_inline=True,
+    )
+    legacy_tail = has_tail and not use_inline_tail
+    pad_tail = (
+        ((tot_tail + NUM_SUBLANES - 1) // NUM_SUBLANES) * NUM_SUBLANES
+        if legacy_tail
+        else 0
+    )
+
+    tiles_per_q_head_pair = q_heads_per_kv_head * q_tiles
+    tiles_per_kvh = uly_size * tiles_per_q_head_pair
+    total_kv_blocks, hop0_start, tail0_slot, hop1_start, tail1_slot = (
+        _compute_hop_slots(uly_size, full_tiles, use_inline_tail)
+    )
+
+    def _decode(step: Any) -> tuple[Any, Any, Any]:
+        return _decode_step_indices(
+            step,
+            tiles_per_kvh=tiles_per_kvh,
+            tiles_per_q_head_pair=tiles_per_q_head_pair,
+            q_tiles=q_tiles,
+            num_kv_heads=num_kv_heads,
+            q_heads_per_kv_head=q_heads_per_kv_head,
+        )
+
+    def _kern(
+        num_failing_ref,
+        failing_steps_ref,
+        q_hbm,
+        k_hbm,
+        v_hbm,
+        k_rem_in,
+        v_rem_in,
+        out_partial_in,
+        *refs,
+    ):
+        del out_partial_in
+        idx_r = 0
+        if legacy_tail:
+            kt_hbm, vt_hbm = refs[idx_r], refs[idx_r + 1]
+            kt_rem_in, vt_rem_in = refs[idx_r + 2], refs[idx_r + 3]
+            idx_r += 4
+        else:
+            kt_hbm = vt_hbm = kt_rem_in = vt_rem_in = None
+
+        out_hbm = refs[idx_r]
+        idx_r += 1
+        q_vmem = refs[idx_r]
+        o_sc, m_sc, l_sc = refs[idx_r + 1], refs[idx_r + 2], refs[idx_r + 3]
+        k_vmem, v_vmem = refs[idx_r + 4], refs[idx_r + 5]
+        idx_r += 6
+        if legacy_tail:
+            kt_vmem, vt_vmem = refs[idx_r], refs[idx_r + 1]
+            idx_r += 2
+        else:
+            kt_vmem = vt_vmem = None
+        out_vmem = refs[idx_r]
+        sem_k, sem_v, sem_q, sem_out = refs[idx_r + 1 : idx_r + 5]
+        idx_r += 5
+        if legacy_tail:
+            sem_kt, sem_vt = refs[idx_r], refs[idx_r + 1]
+        else:
+            sem_kt = sem_vt = None
+
+        dma = _make_local_dma_helpers(
+            q_hbm=q_hbm,
+            q_vmem=q_vmem,
+            k_vmem=k_vmem,
+            v_vmem=v_vmem,
+            out_vmem=out_vmem,
+            sem_q=sem_q,
+            sem_k=sem_k,
+            sem_v=sem_v,
+            bq=bq,
+            bkv=bkv,
+            num_kv_heads=num_kv_heads,
+            s_main=s_main,
+            tail_lens=tail_lens,
+            tail_copy_lens=tail_copy_lens,
+        )
+
+        n_sub = bkv // bkv_compute
+
+        def _run_hop_online(
+            q_buf: Any,
+            src_k: Any,
+            src_v: Any,
+            kvh: Any,
+            start_slot: int,
+        ) -> None:
+            def _online_kv(step_kv: Any, _: None) -> None:
+                cur = (start_slot + step_kv) & 1
+                nxt = cur ^ 1
+                uk_c = lax.div(step_kv, full_tiles)
+                j_c = lax.rem(step_kv, full_tiles)
+                next_kv = step_kv + 1
+
+                @pl.when(next_kv < total_kv_blocks)
+                def _pref() -> None:
+                    uk_n = lax.div(next_kv, full_tiles)
+                    j_n = lax.rem(next_kv, full_tiles)
+                    dma["start_kv"](src_k, src_v, kvh, uk_n, j_n, nxt)
+
+                if use_inline_tail:
+
+                    @pl.when(next_kv == total_kv_blocks)
+                    def _pref_tail() -> None:
+                        dma["start_inline_tail"](src_k, src_v, kvh, nxt)
+
+                dma["wait_kv"](src_k, src_v, kvh, uk_c, j_c, cur)
+                q_sub = q_buf[...]
+                k_cur_ref = k_vmem.at[cur]
+                v_cur_ref = v_vmem.at[cur]
+                for k_idx in range(n_sub):
+                    sk = pl.ds(k_idx * bkv_compute, bkv_compute)
+                    _online_inner_step_refs(
+                        q_sub,
+                        k_cur_ref[sk, :],
+                        v_cur_ref[sk, :],
+                        o_sc,
+                        m_sc,
+                        l_sc,
+                        score_scale=score_scale,
+                        valid_len=None,
+                    )
+
+            _run_fori(0, total_kv_blocks, _online_kv, None)
+
+        n_fail = num_failing_ref[0]
+
+        @pl.when(n_fail > 0)
+        def _prolog() -> None:
+            s0 = failing_steps_ref[0]
+            h0, qi0, kvh0 = _decode(s0)
+            dma["start_q"](h0, qi0, 0)
+            dma["start_kv"](k_hbm, v_hbm, kvh0, 0, 0, hop0_start)
+
+        def _run_failing_idx(idx: Any) -> None:
+            cur_q = idx & 1
+            nxt_q = cur_q ^ 1
+            cur_o = idx & 1
+
+            step = failing_steps_ref[idx]
+            h_q, qi, kvh = _decode(step)
+
+            dma["wait_q"](h_q, qi, cur_q)
+
+            @pl.when(idx + 1 < n_fail)
+            def _pref_q_next() -> None:
+                hn, qin, _ = _decode(failing_steps_ref[idx + 1])
+                dma["start_q"](hn, qin, nxt_q)
+
+            o_sc[...] = jnp.zeros_like(o_sc)
+            l_sc[...] = jnp.zeros_like(l_sc)
+            m_sc[...] = jnp.full_like(m_sc, DEFAULT_MASK_VALUE)
+
+            q_tile_ref = q_vmem.at[cur_q]
+            leg_kt_l = leg_vt_l = None
+            if legacy_tail:
+                assert kt_hbm is not None and vt_hbm is not None
+                leg_kt_l = pltpu.make_async_copy(kt_hbm.at[kvh], kt_vmem, sem_kt.at[0])
+                leg_vt_l = pltpu.make_async_copy(vt_hbm.at[kvh], vt_vmem, sem_vt.at[0])
+                leg_kt_l.start()
+                leg_vt_l.start()
+
+            _run_hop_online(q_tile_ref, k_hbm, v_hbm, kvh, hop0_start)
+            dma["start_kv"](k_rem_in, v_rem_in, kvh, 0, 0, hop1_start)
+
+            leg_kt_r = leg_vt_r = None
+            if legacy_tail:
+                assert leg_kt_l is not None and leg_vt_l is not None
+                assert kt_rem_in is not None and vt_rem_in is not None
+                leg_kt_l.wait()
+                leg_vt_l.wait()
+                leg_kt_r = pltpu.make_async_copy(
+                    kt_rem_in.at[kvh], kt_vmem, sem_kt.at[0]
+                )
+                leg_vt_r = pltpu.make_async_copy(
+                    vt_rem_in.at[kvh], vt_vmem, sem_vt.at[0]
+                )
+                leg_kt_r.start()
+                leg_vt_r.start()
+                _compute_tail_block_online(
+                    q_tile_ref,
+                    kt_vmem,
+                    vt_vmem,
+                    o_sc,
+                    m_sc,
+                    l_sc,
+                    tot_tail=tot_tail,
+                    bkv_compute=bkv_compute,
+                    score_scale=score_scale,
+                )
+            elif use_inline_tail:
+                dma["wait_inline_tail"](k_hbm, v_hbm, kvh, tail0_slot)
+                _compute_tail_block_online(
+                    q_tile_ref,
+                    k_vmem.at[tail0_slot],
+                    v_vmem.at[tail0_slot],
+                    o_sc,
+                    m_sc,
+                    l_sc,
+                    tot_tail=tot_tail,
+                    bkv_compute=bkv_compute,
+                    score_scale=score_scale,
+                )
+
+            _run_hop_online(q_tile_ref, k_rem_in, v_rem_in, kvh, hop1_start)
+
+            @pl.when(idx + 1 < n_fail)
+            def _pref_next_step_kv0() -> None:
+                _, _, next_kvh = _decode(failing_steps_ref[idx + 1])
+                dma["start_kv"](k_hbm, v_hbm, next_kvh, 0, 0, hop0_start)
+
+            if legacy_tail:
+                assert leg_kt_r is not None and leg_vt_r is not None
+                leg_kt_r.wait()
+                leg_vt_r.wait()
+                _compute_tail_block_online(
+                    q_tile_ref,
+                    kt_vmem,
+                    vt_vmem,
+                    o_sc,
+                    m_sc,
+                    l_sc,
+                    tot_tail=tot_tail,
+                    bkv_compute=bkv_compute,
+                    score_scale=score_scale,
+                )
+            elif use_inline_tail:
+                dma["wait_inline_tail"](k_rem_in, v_rem_in, kvh, tail1_slot)
+                _compute_tail_block_online(
+                    q_tile_ref,
+                    k_vmem.at[tail1_slot],
+                    v_vmem.at[tail1_slot],
+                    o_sc,
+                    m_sc,
+                    l_sc,
+                    tot_tail=tot_tail,
+                    bkv_compute=bkv_compute,
+                    score_scale=score_scale,
+                )
+
+            @pl.when(idx >= 2)
+            def _wait_prev_o() -> None:
+                ph_q, pqi, _ = _decode(failing_steps_ref[idx - 2])
+                pq_off = pl.multiple_of(pqi * bq, bq)
+                pltpu.make_async_copy(
+                    out_vmem.at[cur_o],
+                    out_hbm.at[ph_q, :, pl.ds(pq_off, bq)],
+                    sem_out.at[cur_o],
+                ).wait()
+
+            dma["normalize_out"](o_sc, l_sc, cur_o, eff_out_dtype)
+
+            q_off_out = pl.multiple_of(qi * bq, bq)
+            pltpu.make_async_copy(
+                out_vmem.at[cur_o],
+                out_hbm.at[h_q, :, pl.ds(q_off_out, bq)],
+                sem_out.at[cur_o],
+            ).start()
+
+        lax.fori_loop(0, n_fail, _make_persistent_step_fn(_run_failing_idx), None)
+
+        for prev in (1, 2):
+
+            @pl.when(n_fail >= prev)
+            def _wait_tail_o(_prev: int = prev) -> None:
+                tidx = n_fail - _prev
+                th_q, tqi, _ = _decode(failing_steps_ref[tidx])
+                tq_off = pl.multiple_of(tqi * bq, bq)
+                slot = tidx & 1
+                pltpu.make_async_copy(
+                    out_vmem.at[slot],
+                    out_hbm.at[th_q, :, pl.ds(tq_off, bq)],
+                    sem_out.at[slot],
+                ).wait()
+
+    hbm_spec = pl.BlockSpec(memory_space=pltpu.HBM)
+    smem_spec = pl.BlockSpec(memory_space=pltpu.SMEM)
+    in_specs = [
+        smem_spec,
+        smem_spec,
+        hbm_spec,
+        hbm_spec,
+        hbm_spec,
+        hbm_spec,
+        hbm_spec,
+        hbm_spec,
+    ]
+    call_args: list[Any] = [
+        num_failing,
+        failing_steps,
+        q3,
+        k3,
+        v3,
+        k_rem_hbm,
+        v_rem_hbm,
+        out_partial,
+    ]
+    if legacy_tail:
+        assert k_tail is not None and v_tail is not None
+        assert kt_rem_hbm is not None and vt_rem_hbm is not None
+        in_specs.extend([hbm_spec, hbm_spec, hbm_spec, hbm_spec])
+        call_args.extend([k_tail, v_tail, kt_rem_hbm, vt_rem_hbm])
+
+    out_shapes = (
+        jax.ShapeDtypeStruct((total_q_heads, head_dim_v, s_local), eff_out_dtype),
+    )
+    out_specs = (hbm_spec,)
+
+    scratch_shapes: list[Any] = [
+        pltpu.VMEM((2, bq, head_dim_qk), jnp.bfloat16),
+        pltpu.VMEM((head_dim_v, bq), jnp.float32),
+        pltpu.VMEM((NUM_SUBLANES, bq), jnp.float32),
+        pltpu.VMEM((NUM_SUBLANES, bq), jnp.float32),
+        pltpu.VMEM((2, bkv, head_dim_qk), jnp.bfloat16),
+        pltpu.VMEM((2, bkv, head_dim_v), jnp.bfloat16),
+    ]
+    if legacy_tail:
+        scratch_shapes.extend(
+            [
+                pltpu.VMEM((pad_tail, head_dim_qk), jnp.bfloat16),
+                pltpu.VMEM((pad_tail, head_dim_v), jnp.bfloat16),
+            ]
+        )
+    scratch_shapes.extend(
+        [
+            pltpu.VMEM((2, head_dim_v, bq), eff_out_dtype),
+            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.SemaphoreType.DMA((2,)),
+        ]
+    )
+    if legacy_tail:
+        scratch_shapes.extend(
+            [
+                pltpu.SemaphoreType.DMA((1,)),
+                pltpu.SemaphoreType.DMA((1,)),
+            ]
+        )
+
+    pallas_kwargs: dict[str, Any] = {
+        "out_shape": out_shapes,
+        "grid": (),
+        "in_specs": tuple(in_specs),
+        "out_specs": out_specs,
+        "scratch_shapes": tuple(scratch_shapes),
+        "input_output_aliases": {7: 0},
+        "compiler_params": _compiler_params_for_v4(
+            s_local=s_local,
+            eff_disable_bc=eff_disable_bc,
+            eff_skip_barrier=eff_skip_barrier,
+            collective_id=None,
+        ),
+    }
+    if interpret:
+        pallas_kwargs["interpret"] = interpret
+
+    return pl.pallas_call(_kern, **pallas_kwargs)(*call_args)[0]
+
+
+def selective_persistent_ring_flash_attention_uly_split_v4(
+    q: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+    mk: jax.Array,
+    bsizes: BlockSizes,
+    *,
+    uly_size: int,
+    full_tiles: int,
+    tail_lens: tuple[int, ...],
+    score_scale: float,
+    ring_axis: str = "ring",
+    out_dtype: Any | None = None,
+    disable_bounds_checks: bool | None = None,
+    skip_device_barrier: bool | None = None,
+    interpret: Any = False,
+) -> jax.Array:
+    """2-kernel selective persistent branch_0: K1_fixed_masked -> K2_online_masked."""
+    if lax.axis_size(ring_axis) != 2:
+        raise ValueError(
+            "selective_persistent_v4 requires ring_size == 2, "
+            f"got {lax.axis_size(ring_axis)}"
+        )
+
+    q3 = q[0] if q.ndim == 4 else q
+    k3 = k[0] if k.ndim == 4 else k
+    v3 = v[0] if v.ndim == 4 else v
+    total_q_heads, s_local, _ = q3.shape
+    total_kv_heads, _, _ = v3.shape
+    num_q_heads = total_q_heads // uly_size
+    num_kv_heads = total_kv_heads // uly_size
+    q_heads_per_kv_head = num_q_heads // num_kv_heads
+    q_tiles = s_local // bsizes.block_q
+    eff_out_dtype = q3.dtype if out_dtype is None else out_dtype
+
+    mk_2d = _normalize_mk_for_kernel(mk, num_q_heads=num_q_heads, uly_size=uly_size)
+    head_chunks = _build_head_chunks(num_kv_heads)
+    tiles_per_q_head_pair = q_heads_per_kv_head * q_tiles
+    tiles_per_kvh = uly_size * tiles_per_q_head_pair
+    total_q_tiles = num_kv_heads * tiles_per_kvh
+
+    num_active, active_steps, chunk_wait_idx, num_failing, failing_steps = (
+        _selective_b0_schedule(
+            mk_2d,
+            total_q_tiles=total_q_tiles,
+            tiles_per_kvh=tiles_per_kvh,
+            tiles_per_q_head_pair=tiles_per_q_head_pair,
+            q_tiles=q_tiles,
+            num_kv_heads=num_kv_heads,
+            q_heads_per_kv_head=q_heads_per_kv_head,
+            head_chunks=head_chunks,
+        )
+    )
+
+    _, eff_disable_bc, eff_skip_barrier, _ = _resolve_compiler_flags(
+        uniform_fixed_m=True,
+        disable_bounds_checks=disable_bounds_checks,
+        skip_device_barrier=skip_device_barrier,
+        cost_estimate=False,
+    )
+
+    out_partial, k_rem, v_rem, k_tail, v_tail, kt_rem, vt_rem = _k1_fixed_masked_v4(
+        q3,
+        k3,
+        v3,
+        mk_2d,
+        num_active,
+        active_steps,
+        chunk_wait_idx,
+        bsizes,
+        uly_size=uly_size,
+        full_tiles=full_tiles,
+        tail_lens=tail_lens,
+        score_scale=score_scale,
+        ring_axis=ring_axis,
+        eff_out_dtype=eff_out_dtype,
+        eff_disable_bc=eff_disable_bc,
+        eff_skip_barrier=eff_skip_barrier,
+        interpret=interpret,
+    )
+
+    out_full = _k2_online_masked_v4(
+        q3,
+        k3,
+        v3,
+        k_rem,
+        v_rem,
+        out_partial,
+        num_failing,
+        failing_steps,
+        bsizes,
+        uly_size=uly_size,
+        full_tiles=full_tiles,
+        tail_lens=tail_lens,
+        score_scale=score_scale,
+        eff_out_dtype=eff_out_dtype,
+        eff_disable_bc=eff_disable_bc,
+        eff_skip_barrier=eff_skip_barrier,
+        interpret=interpret,
+        k_tail=k_tail,
+        v_tail=v_tail,
+        kt_rem_hbm=kt_rem,
+        vt_rem_hbm=vt_rem,
+    )
+    return out_full[None]
+
+
 def ring_flash_attention_uly_split_v4(
     q: jax.Array,
     k: jax.Array,
@@ -1367,4 +2795,28 @@ def ring_flash_attention_uly_split_v4(
         assert o_acc is not None
         return o_acc.astype(q.dtype)
 
+    def _selective_branch0(_: None) -> jax.Array:
+        head_ok_global = (
+            lax.pmin((mk_arr[1] > 0.5).astype(jnp.int32), axis_name=ring_axis) > 0
+        ).astype(jnp.float32)
+        mk_sym = jnp.stack([mk_arr[0], head_ok_global])
+        return selective_persistent_ring_flash_attention_uly_split_v4(
+            q_bf16,
+            k_bf16,
+            v_bf16,
+            mk_sym,
+            bsizes,
+            uly_size=uly_size,
+            full_tiles=full_tiles,
+            tail_lens=tail_lens,
+            score_scale=score_scale,
+            ring_axis=ring_axis,
+            out_dtype=q.dtype,
+            disable_bounds_checks=disable_bounds_checks,
+            skip_device_barrier=skip_device_barrier,
+            interpret=interpret,
+        )
+
+    if selective_b0_enabled():
+        return lax.cond(all_fixed_global, _pers_fixed, _selective_branch0, None)
     return lax.cond(all_fixed_global, _pers_fixed, _direct_hybrid_lse_scan, None)
