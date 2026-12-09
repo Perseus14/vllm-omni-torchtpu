@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import functools
 import math
+import os
 
 import jax
 import jax.numpy as jnp
@@ -47,6 +48,17 @@ pytestmark = pytest.mark.skipif(
     len(jax.devices()) < 8,
     reason="Requires 8 virtual CPU devices (--xla_force_host_platform_device_count=8).",
 )
+
+
+@pytest.fixture(autouse=True)
+def _isolate_omni_tpu_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in list(os.environ):
+        if key.startswith(("VLLM_OMNI_TPU_", "VLLM_OMNI_WAN_")):
+            monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(
+        "vllm_omni_torchtpu.kernels.diffusion_attention.kernel.LSE_EPS", 1e-20
+    )
+
 
 OUTER = 2
 RING = 2
@@ -499,6 +511,19 @@ def test_v4_rev_d2d_two_consecutive_calls_race_free(monkeypatch):
 
 def test_precomputed_stats_and_ring_attention_dispatch(monkeypatch):
     # Track C+D interop: precomputed_stats_already_uly_exchanged + dispatch.
+    for env_name in (
+        "VLLM_OMNI_TPU_ATTN_V4",
+        "VLLM_OMNI_TPU_ATTN_V4_REV_D2D",
+        "VLLM_OMNI_TPU_ATTN_V4_PERSISTENT_BRANCH0",
+        "VLLM_OMNI_TPU_ATTN_V4_BLOCK_KV",
+        "VLLM_OMNI_TPU_ATTN_LSE_EPS",
+        "VLLM_OMNI_TPU_ATTN_ZERO_Q_PAD",
+        "VLLM_OMNI_TPU_RING_FIXED_M",
+        "VLLM_OMNI_TPU_RING_PACKED_STATS_AR",
+        "VLLM_OMNI_TPU_WAN_RING_PACKED_STATS_AR",
+        "VLLM_OMNI_TPU_WAN_HLO_GLUE",
+    ):
+        monkeypatch.delenv(env_name, raising=False)
     q, k, v = _make_qkv(heads=2, seed=41)
     qkv_sc = q * (1.0 / math.sqrt(D) * math.log2(math.e))
 
@@ -569,11 +594,37 @@ def test_precomputed_stats_and_ring_attention_dispatch(monkeypatch):
         np.array(jax.devices()).reshape(OUTER, RING, ULY),
         ("batch", "ring", "uly"),
     )
-    monkeypatch.setattr(
-        torch.tpu.pallas,
-        "get_pallas_mesh",
-        lambda *args, **kwargs: mesh,
-    )
+    if hasattr(torch, "tpu"):
+        monkeypatch.setattr(
+            torch.tpu.pallas,
+            "get_pallas_mesh",
+            lambda *args, **kwargs: mesh,
+        )
+    else:
+        from types import SimpleNamespace
+
+        def _stub_jax_op(name, fn, **_kwargs):
+            def _wrapped(*args, **kwargs):
+                return fn(*args, **kwargs)
+
+            _wrapped.name = name
+            _wrapped.register_fake = lambda f: f
+            return _wrapped
+
+        monkeypatch.setattr(
+            "vllm_omni_torchtpu.ring_ulysses_bhsd.pallas.jax_op", _stub_jax_op
+        )
+        monkeypatch.setattr(
+            torch,
+            "tpu",
+            SimpleNamespace(
+                pallas=SimpleNamespace(
+                    get_pallas_mesh=lambda *args, **kwargs: mesh,
+                    jax_op=_stub_jax_op,
+                )
+            ),
+            raising=False,
+        )
 
     # Ensure op_name includes _v4 and _qx so jax_op cache keys never collide.
     _ring_ulysses_attention_op.cache_clear()
@@ -715,6 +766,7 @@ def test_v4_routing_without_rev_d2d_and_packed_stats_envs(monkeypatch):
     )
     from vllm_omni_torchtpu.ring_ulysses_bhsd import ring_ulysses_layout
 
+    monkeypatch.delenv("VLLM_OMNI_TPU_ATTN_LSE_EPS", raising=False)
     # 1. Packed stats env precedence: both env names + WAN_HLO_GLUE fallback.
     for env_name in (
         "VLLM_OMNI_TPU_RING_PACKED_STATS_AR",
@@ -938,6 +990,7 @@ def test_v4_routing_without_rev_d2d_and_packed_stats_envs(monkeypatch):
 def test_v4_branch0_non_persistent_fallback(monkeypatch):
     # Verify PERSISTENT_BRANCH0=0 (and unset) executes the non-persistent 2-pass
     # hybrid fallback without raising NotImplementedError.
+    monkeypatch.delenv("VLLM_OMNI_TPU_ATTN_LSE_EPS", raising=False)
     q, k, v = _make_qkv(heads=2, outlier_heads=(1,), partial_tile_only=True, seed=23)
     ref = _baseline_3d(q, k, v)
     ip_fast = pltpu.InterpretParams(detect_races=False)

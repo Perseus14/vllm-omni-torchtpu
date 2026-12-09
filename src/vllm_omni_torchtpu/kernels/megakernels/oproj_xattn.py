@@ -1925,53 +1925,14 @@ def _is_oproj_kn_eligible(linear: Any) -> bool:
 
 def _wrap_oproj_kn_linear(linear: Any) -> None:
     """Wrap ``linear.forward`` so fallback calls remain exact after ``(K, N)`` pack."""
-    if getattr(linear.forward, _KN_LINEAR_WRAPPED, False):
-        return
-
     from vllm_omni_torchtpu.kernels.megakernels import wan_kn_tile_pack
 
-    orig_forward = linear.forward
-    return_bias = bool(getattr(linear, "return_bias", False))
-    skip_bias_add = bool(getattr(linear, "skip_bias_add", False))
-
-    def _kn_forward(x: torch.Tensor) -> Any:
-        w_kn = wan_kn_tile_pack.get_cached_kn_2d(linear)
-        if w_kn is None or not isinstance(x, torch.Tensor) or torch.is_grad_enabled():
-            weight = getattr(linear, "weight", None)
-            if weight is not None and weight.numel() == 0:
-                raise RuntimeError(
-                    f"{WAN_OPROJ_KN_ENV}: cannot run fallback on "
-                    f"{type(linear).__name__} after weights were released without "
-                    "a valid cached (K, N) weight."
-                )
-            return orig_forward(x)
-        bias = getattr(linear, "bias", None)
-        lin_bias = None if skip_bias_add else bias
-        if (
-            x.ndim >= 2
-            and x.dtype == w_kn.dtype
-            and x.device == w_kn.device
-            and (
-                lin_bias is None
-                or (lin_bias.dtype == x.dtype and lin_bias.device == x.device)
-            )
-        ):
-            if lin_bias is None:
-                out = torch.matmul(x, w_kn)
-            else:
-                orig_out_shape = (*x.shape[:-1], w_kn.shape[-1])
-                out = torch.addmm(lin_bias, x.reshape(-1, x.shape[-1]), w_kn).reshape(
-                    orig_out_shape
-                )
-        else:
-            out = torch.nn.functional.linear(x, w_kn.t(), lin_bias)
-        if return_bias:
-            return out, (bias if skip_bias_add else None)
-        return out
-
-    setattr(_kn_forward, _KN_LINEAR_WRAPPED, True)
-    linear._tpu_orig_oproj_kn_forward = orig_forward
-    linear.forward = _kn_forward
+    wan_kn_tile_pack.wrap_kn_2d_linear(
+        linear,
+        env_name=WAN_OPROJ_KN_ENV,
+        wrap_flag=_KN_LINEAR_WRAPPED,
+        orig_attr="_tpu_orig_oproj_kn_forward",
+    )
 
 
 def _maybe_pack_oproj_kn(

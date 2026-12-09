@@ -15,6 +15,8 @@
 
 from __future__ import annotations
 
+import math
+import os
 import sys
 import types
 from typing import Any
@@ -63,6 +65,13 @@ def _on_tpu() -> bool:
         return any(getattr(d, "platform", "") == "tpu" for d in jax.devices())
     except RuntimeError:
         return False
+
+
+@pytest.fixture(autouse=True)
+def _isolate_omni_tpu_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in list(os.environ):
+        if key.startswith(("VLLM_OMNI_TPU_", "VLLM_OMNI_WAN_")):
+            monkeypatch.delenv(key, raising=False)
 
 
 class _FakeTpuTensor(torch.Tensor):
@@ -650,11 +659,14 @@ def test_patch_wan_mk_oproj_xattn_o1_kn_gating_and_dummy_fallback(
     ):
         monkeypatch.setitem(sys.modules, m_name, mod)
 
+    import vllm_omni_torchtpu
+
     ru_mod = types.ModuleType("vllm_omni_torchtpu.ring_ulysses_bhsd")
     ru_mod.ring_ulysses_layout = lambda attn, hs, meta: (2, 2, 2)  # type: ignore[attr-defined]
     ru_mod._ring_padded_kv_seq_len = lambda s, ring_size, uly_size: s * uly_size  # type: ignore[attr-defined]
     ru_mod.can_use_ring_ulysses_bhsd = lambda attn, hs, meta: True  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "vllm_omni_torchtpu.ring_ulysses_bhsd", ru_mod)
+    monkeypatch.setattr(vllm_omni_torchtpu, "ring_ulysses_bhsd", ru_mod, raising=False)
 
     rope_mod = types.ModuleType("vllm_omni_torchtpu.rope")
     rope_mod.can_fuse_qk_norm_rope = lambda attn, hs, rot: True  # type: ignore[attr-defined]
@@ -682,9 +694,11 @@ def test_patch_wan_mk_oproj_xattn_o1_kn_gating_and_dummy_fallback(
     )
     rope_mod._wan_qkv_stats_block_rows = lambda: 512  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "vllm_omni_torchtpu.rope", rope_mod)
+    monkeypatch.setattr(vllm_omni_torchtpu, "rope", rope_mod, raising=False)
 
     kern_mod = types.ModuleType("vllm_omni_torchtpu.kernels.diffusion_attention.kernel")
     kern_mod._uly_split_plan = lambda *a: (1, 1)  # type: ignore[attr-defined]
+    kern_mod.LOG2_E = math.log2(math.e)  # type: ignore[attr-defined]
     monkeypatch.setitem(
         sys.modules, "vllm_omni_torchtpu.kernels.diffusion_attention.kernel", kern_mod
     )
@@ -728,10 +742,19 @@ def test_patch_wan_mk_oproj_xattn_o1_kn_gating_and_dummy_fallback(
     monkeypatch.setattr(ox, "_oproj_xattn_ring_attn_reva2a_op", _fake_reva2a_op)
     monkeypatch.setenv(ox.WAN_MK_OPROJ_REVA2A_ENV, "1")
     monkeypatch.setenv(ox.WAN_OPROJ_KN_ENV, oproj_kn_env)
-    monkeypatch.delenv(ox.WAN_MK_OPROJ_XATTN_ENV, raising=False)
-    monkeypatch.delenv(ox.WAN_MK_XATTN_CHAIN_ENV, raising=False)
-    monkeypatch.delenv(ox.WAN_MK_TO_OUT_RES2_ENV, raising=False)
-    monkeypatch.delenv("VLLM_OMNI_TPU_WAN_MK_QKV", raising=False)
+    for env_name in (
+        ox.WAN_MK_OPROJ_XATTN_ENV,
+        ox.WAN_MK_XATTN_CHAIN_ENV,
+        ox.WAN_MK_TO_OUT_RES2_ENV,
+        ox.WAN_OPROJ_KN_REPLACE_ENV,
+        "VLLM_OMNI_TPU_WAN_MK_QKV",
+        "VLLM_OMNI_TPU_WAN_MK_FFN",
+        "VLLM_OMNI_TPU_WAN_MK_CROSS_ATTN",
+        "VLLM_OMNI_TPU_WAN_MK_CROSS_ATTN_PACK_KN",
+        "VLLM_OMNI_TPU_RING_ULYSSES_BHSD",
+        "VLLM_OMNI_TPU_ATTN_V4",
+    ):
+        monkeypatch.delenv(env_name, raising=False)
 
     hs_192 = _FakeTpuTensor(torch.randn(1, 192, dim, dtype=torch.bfloat16) * 0.2)
     hs_1024 = _FakeTpuTensor(torch.randn(1, 1024, dim, dtype=torch.bfloat16) * 0.2)
@@ -783,6 +806,63 @@ def test_patch_wan_mk_oproj_xattn_o1_kn_gating_and_dummy_fallback(
         assert torch.allclose(
             out_post_192.as_subclass(torch.Tensor).float(),
             ref_dummy_192.float(),
+            atol=1e-2,
+            rtol=1e-2,
+        )
+
+
+def test_packed_kn_2d_and_oproj_kn_under_inference_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Packing and cache hits work cleanly on inference tensors."""
+    torch.manual_seed(37)
+    _patch_fake_tpu_sync_and_empty(monkeypatch)
+    dim = 64
+
+    with torch.inference_mode():
+        w_nk = torch.randn(dim, dim, dtype=torch.bfloat16) * 0.05
+        lin_cpu = nn.Linear(dim, dim, bias=False, dtype=torch.bfloat16)
+        lin_cpu.weight = nn.Parameter(w_nk.clone(), requires_grad=False)
+        assert lin_cpu.weight.is_inference()
+
+        w_kn = wan_kn_tile_pack.packed_kn_2d(lin_cpu, replace=False)
+        assert torch.equal(w_kn, w_nk.t())
+        assert wan_kn_tile_pack.get_cached_kn_2d(lin_cpu) is w_kn
+        assert wan_kn_tile_pack.packed_kn_2d(lin_cpu, replace=False) is w_kn
+
+        w_chunk = wan_kn_tile_pack.packed_weight(
+            lin_cpu, 16, chunk_axis="n", replace=False
+        )
+        assert (
+            wan_kn_tile_pack.packed_weight(lin_cpu, 16, chunk_axis="n", replace=False)
+            is w_chunk
+        )
+        w_sub = wan_kn_tile_pack.packed_weight_subchunks(lin_cpu, 16, 8, replace=False)
+        assert (
+            wan_kn_tile_pack.packed_weight_subchunks(lin_cpu, 16, 8, replace=False)
+            is w_sub
+        )
+
+        # Now verify oproj_xattn replace=True + cache hit + fallback parity.
+        lin_tpu = _DummyLinear(dim, dim, has_bias=True, fake_tpu=True)
+        assert lin_tpu.weight.is_inference()
+        x = _FakeTpuTensor(torch.randn(1, 192, dim, dtype=torch.bfloat16))
+        ref = lin_tpu(x)
+
+        packed_tpu, packed_ok = ox._maybe_pack_oproj_kn(
+            lin_tpu, lin_tpu.weight, replace=True
+        )
+        assert packed_ok is True
+        assert lin_tpu.weight.numel() == 0
+        assert wan_kn_tile_pack.get_cached_kn_2d(lin_tpu) is packed_tpu
+
+        got_cached = ox._get_linear_weight_and_bias(lin_tpu)
+        assert got_cached is not None and got_cached[0] is packed_tpu
+
+        got_fallback = lin_tpu(x)
+        assert torch.allclose(
+            got_fallback.as_subclass(torch.Tensor).float(),
+            ref.as_subclass(torch.Tensor).float(),
             atol=1e-2,
             rtol=1e-2,
         )

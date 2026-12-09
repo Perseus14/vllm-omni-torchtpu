@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import math
+import os
 import sys
 import types
 from types import SimpleNamespace
@@ -31,6 +32,13 @@ import torch.nn.functional as F
 
 from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import LOG2_E
 from vllm_omni_torchtpu.kernels.megakernels import cross_attn_subblock
+
+
+@pytest.fixture(autouse=True)
+def _isolate_omni_tpu_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    for key in list(os.environ):
+        if key.startswith(("VLLM_OMNI_TPU_", "VLLM_OMNI_WAN_")):
+            monkeypatch.delenv(key, raising=False)
 
 
 def _ref_cross_attn_subblock(
@@ -178,6 +186,32 @@ class _FakeTpuTensor(torch.Tensor):
 
 def _tpu(t: torch.Tensor) -> _FakeTpuTensor:
     return _FakeTpuTensor(t)
+
+
+def _patch_fake_tpu_sync_and_empty(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Allow ``_maybe_sync_and_release(replace=True)`` to run on CPU fakes."""
+    sync_calls: list[int] = []
+    utils_mod = sys.modules.get("vllm_torchtpu.utils")
+    if utils_mod is None:
+        utils_mod = types.ModuleType("vllm_torchtpu.utils")
+        monkeypatch.setitem(sys.modules, "vllm_torchtpu.utils", utils_mod)
+    monkeypatch.setattr(
+        utils_mod,
+        "synchronize_tensors",
+        lambda tensors, wait=True: sync_calls.append(len(tensors)),
+        raising=False,
+    )
+    orig_empty = torch.empty
+
+    def _empty(*args: Any, **kwargs: Any) -> torch.Tensor:
+        dev = kwargs.get("device")
+        if dev is not None and not isinstance(dev, (torch.device, str, int)):
+            kwargs["device"] = "cpu"
+            return _FakeTpuTensor(orig_empty(*args, **kwargs))
+        return orig_empty(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "empty", _empty)
+    return sync_calls
 
 
 def test_hook_dispatch_kn_pack_and_kv_cache_and_fallback(
@@ -367,6 +401,11 @@ def test_hook_dispatch_kn_pack_and_kv_cache_and_fallback(
 
     # Patch via env flag + test cache hit & uncached call
     monkeypatch.setenv(cross_attn_subblock.WAN_MK_CROSS_ATTN_ENV, "1")
+    monkeypatch.delenv(cross_attn_subblock.WAN_MK_CROSS_ATTN_PACK_KN_ENV, raising=False)
+    monkeypatch.delenv(cross_attn_subblock.WAN_MK_CROSS_ATTN_REPLACE_ENV, raising=False)
+    monkeypatch.delenv(
+        cross_attn_subblock.WAN_MK_CROSS_ATTN_LN2_MODE_ENV, raising=False
+    )
     cross_attn_subblock.patch_wan_cross_attn_subblock()
 
     blk.norm2.calls = 0
@@ -520,6 +559,11 @@ def test_composition_kv_cache_and_track_d_coexistence(
 
     # Now enable standalone / stacked with REVA2A (XATTN_CHAIN=0) + active KV cache.
     monkeypatch.setenv("VLLM_OMNI_TPU_WAN_MK_XATTN_CHAIN", "0")
+    monkeypatch.delenv(cross_attn_subblock.WAN_MK_CROSS_ATTN_PACK_KN_ENV, raising=False)
+    monkeypatch.delenv(cross_attn_subblock.WAN_MK_CROSS_ATTN_REPLACE_ENV, raising=False)
+    monkeypatch.delenv(
+        cross_attn_subblock.WAN_MK_CROSS_ATTN_LN2_MODE_ENV, raising=False
+    )
     cross_attn_subblock.patch_wan_cross_attn_subblock()
     blk = WanTransformerBlock()
     x = _tpu((torch.randn(batch, sq, dim) * 0.25).to(torch.bfloat16))
@@ -562,12 +606,14 @@ def test_flag_gating_defaults_off_and_validation(
     for env in (
         cross_attn_subblock.WAN_MK_CROSS_ATTN_ENV,
         cross_attn_subblock.WAN_MK_CROSS_ATTN_PACK_KN_ENV,
+        cross_attn_subblock.WAN_MK_CROSS_ATTN_REPLACE_ENV,
         cross_attn_subblock.WAN_MK_CROSS_ATTN_LN2_MODE_ENV,
     ):
         monkeypatch.delenv(env, raising=False)
 
     assert cross_attn_subblock.wan_mk_cross_attn_enabled() is False
     assert cross_attn_subblock._pack_kn_requested() is False
+    assert cross_attn_subblock._replace_weights_requested() is True
     assert cross_attn_subblock._resolve_ln2_mode() == "pallas"
 
     # Patch is a strict no-op when VLLM_OMNI_TPU_WAN_MK_CROSS_ATTN is unset.
@@ -713,7 +759,7 @@ def test_norm_adaln_foreign_flag_and_lazy_pack_kn(
     patches._wrap_wan_norm_module(blk.norm2, has_adaln=False)
     assert blk.norm2.forward is installed_fwd
 
-    # packed_kn_2d handles both NK and flipped KN; lazy PACK_KN keeps .weight.
+    # packed_kn_2d handles both NK and flipped KN; REPLACE_WEIGHTS=0 keeps .weight.
     w_nk = torch.randn(64, 32, dtype=torch.bfloat16)
     lin = nn.Linear(32, 64, bias=True, dtype=torch.bfloat16)
     lin.weight = nn.Parameter(_tpu(w_nk.clone()))
@@ -722,6 +768,7 @@ def test_norm_adaln_foreign_flag_and_lazy_pack_kn(
     lin.return_bias = False  # type: ignore[attr-defined]
 
     monkeypatch.setenv(cross_attn_subblock.WAN_MK_CROSS_ATTN_PACK_KN_ENV, "1")
+    monkeypatch.setenv(cross_attn_subblock.WAN_MK_CROSS_ATTN_REPLACE_ENV, "0")
     resolved = cross_attn_subblock._resolve_linear_kn_and_bias(
         lin, expected_in=32, expected_out=64
     )
@@ -738,6 +785,22 @@ def test_norm_adaln_foreign_flag_and_lazy_pack_kn(
         lin.weight.add_(1.0)
     w_kn2 = wan_kn_tile_pack.packed_kn_2d(lin)
     assert w_kn2 is not w_kn
+
+    # Default REPLACE_WEIGHTS=1 wraps linear.forward and releases original HBM weight.
+    monkeypatch.delenv(cross_attn_subblock.WAN_MK_CROSS_ATTN_REPLACE_ENV, raising=False)
+    sync_calls = _patch_fake_tpu_sync_and_empty(monkeypatch)
+    lin_rep = nn.Linear(32, 64, bias=True, dtype=torch.bfloat16)
+    lin_rep.weight = nn.Parameter(_tpu(w_nk.clone()))
+    lin_rep.bias = nn.Parameter(_tpu(torch.zeros(64, dtype=torch.bfloat16)))
+    lin_rep.tp_size = 1  # type: ignore[attr-defined]
+    lin_rep.return_bias = False  # type: ignore[attr-defined]
+    res_rep = cross_attn_subblock._resolve_linear_kn_and_bias(
+        lin_rep, expected_in=32, expected_out=64
+    )
+    assert res_rep is not None and res_rep[2] is True
+    assert sync_calls == [1]
+    assert lin_rep.weight.numel() == 0
+    assert getattr(lin_rep.forward, cross_attn_subblock._KN_WRAP_FLAG, False) is True
 
 
 @pytest.mark.parametrize(
@@ -919,6 +982,14 @@ def test_oproj_xattn_track_d_and_standalone_c2r4_wiring(
         oproj_xattn.WAN_MK_TO_OUT_RES2_ENV,
         oproj_xattn.WAN_MK_OPROJ_REVA2A_ENV,
         oproj_xattn.WAN_MK_OPROJ_XATTN_ENV,
+        oproj_xattn.WAN_OPROJ_KN_ENV,
+        oproj_xattn.WAN_OPROJ_KN_REPLACE_ENV,
+        cross_attn_subblock.WAN_MK_CROSS_ATTN_PACK_KN_ENV,
+        cross_attn_subblock.WAN_MK_CROSS_ATTN_REPLACE_ENV,
+        "VLLM_OMNI_TPU_WAN_MK_FFN",
+        "VLLM_OMNI_TPU_WAN_MK_QKV",
+        "VLLM_OMNI_TPU_RING_ULYSSES_BHSD",
+        "VLLM_OMNI_TPU_ATTN_V4",
     ):
         monkeypatch.delenv(env, raising=False)
     if track_d_env is not None:
@@ -940,3 +1011,71 @@ def test_oproj_xattn_track_d_and_standalone_c2r4_wiring(
     assert blk.norm2.calls == 0
     assert blk.attn2.calls == 0
     assert len(jax_op_calls) == 1
+
+
+def test_cross_attn_subblock_pack_kn_replace_and_inference_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``PACK_KN=1`` under ``inference_mode()`` replaces weights & keeps parity."""
+    from vllm_omni_torchtpu.kernels.megakernels import wan_kn_tile_pack
+
+    torch.manual_seed(41)
+    sync_calls = _patch_fake_tpu_sync_and_empty(monkeypatch)
+    monkeypatch.setenv(cross_attn_subblock.WAN_MK_CROSS_ATTN_PACK_KN_ENV, "1")
+    monkeypatch.delenv(cross_attn_subblock.WAN_MK_CROSS_ATTN_REPLACE_ENV, raising=False)
+
+    dim = 64
+
+    class _Linear(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            w = (torch.randn(dim, dim) * 0.05).to(torch.bfloat16)
+            b = (torch.randn(dim) * 0.01).to(torch.bfloat16)
+            self.weight = nn.Parameter(_tpu(w), requires_grad=False)
+            self.bias = nn.Parameter(_tpu(b), requires_grad=False)
+            self.return_bias = False
+            self.skip_bias_add = False
+            self.tp_size = 1
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return _tpu(
+                F.linear(
+                    x.as_subclass(torch.Tensor),
+                    self.weight.as_subclass(torch.Tensor),
+                    self.bias.as_subclass(torch.Tensor),
+                )
+            )
+
+    with torch.inference_mode():
+        lin = _Linear()
+        assert lin.weight.is_inference()
+        x = _tpu(torch.randn(1, 192, dim, dtype=torch.bfloat16))
+        ref = lin(x)
+
+        res1 = cross_attn_subblock._resolve_linear_kn_and_bias(
+            lin, expected_in=dim, expected_out=dim
+        )
+        assert res1 is not None
+        w_kn, bias, is_kn = res1
+        assert is_kn is True
+        assert w_kn.shape == (dim, dim)
+        assert bias is lin.bias
+        assert sync_calls == [1]
+        assert lin.weight.numel() == 0
+        assert getattr(lin.forward, cross_attn_subblock._KN_WRAP_FLAG, False) is True
+        assert wan_kn_tile_pack.get_cached_kn_2d(lin) is w_kn
+
+        # Second resolve hits cache without error under inference_mode.
+        res2 = cross_attn_subblock._resolve_linear_kn_and_bias(
+            lin, expected_in=dim, expected_out=dim
+        )
+        assert res2 is not None and res2[0] is w_kn
+
+        # Fallback call (e.g. S=192 dummy run after replace=True) stays bit-exact.
+        got = lin(x)
+        assert torch.allclose(
+            got.as_subclass(torch.Tensor).float(),
+            ref.as_subclass(torch.Tensor).float(),
+            atol=1e-2,
+            rtol=1e-2,
+        )

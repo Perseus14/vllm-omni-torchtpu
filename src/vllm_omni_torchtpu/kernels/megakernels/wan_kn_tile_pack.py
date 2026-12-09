@@ -29,6 +29,15 @@ from typing import Any
 _PACKED_ATTR = "_tpu_weight_kn"
 _PACKED_SUB_ATTR = "_tpu_weight_kn_sub"
 _PACKED_2D_ATTR = "_tpu_weight_kn_2d"
+_KN_WRAP_FLAG = "_tpu_wan_kn_linear_wrapped"
+
+
+def _safe_tensor_version(t: Any) -> int | None:
+    """Return ``t._version`` or ``None`` for inference tensors / non-tensors."""
+    try:
+        return getattr(t, "_version", None)
+    except RuntimeError:
+        return None
 
 
 def get_cached_kn_2d(linear: Any) -> Any | None:
@@ -41,10 +50,71 @@ def get_cached_kn_2d(linear: Any) -> Any | None:
         isinstance(cached, tuple)
         and len(cached) >= 3
         and cached[0] is weight
-        and cached[2] == getattr(weight, "_version", None)
+        and cached[2] == _safe_tensor_version(weight)
     ):
         return cached[1]
     return None
+
+
+def wrap_kn_2d_linear(
+    linear: Any,
+    *,
+    env_name: str = "wan_kn_tile_pack",
+    wrap_flag: str = _KN_WRAP_FLAG,
+    orig_attr: str = "_tpu_orig_kn_forward",
+) -> None:
+    """Wrap ``linear.forward`` so fallback calls remain exact after ``(K, N)`` pack."""
+    if getattr(linear.forward, wrap_flag, False) or getattr(
+        linear.forward, _KN_WRAP_FLAG, False
+    ):
+        return
+
+    import torch
+
+    orig_forward = linear.forward
+    return_bias = bool(getattr(linear, "return_bias", False))
+    skip_bias_add = bool(getattr(linear, "skip_bias_add", False))
+
+    def _kn_forward(x: torch.Tensor) -> Any:
+        w_kn = get_cached_kn_2d(linear)
+        if w_kn is None or not isinstance(x, torch.Tensor) or torch.is_grad_enabled():
+            weight = getattr(linear, "weight", None)
+            if weight is not None and weight.numel() == 0:
+                raise RuntimeError(
+                    f"{env_name}: cannot run fallback on "
+                    f"{type(linear).__name__} after weights were released without "
+                    "a valid cached (K, N) weight."
+                )
+            return orig_forward(x)
+        bias = getattr(linear, "bias", None)
+        lin_bias = None if skip_bias_add else bias
+        if (
+            x.ndim >= 2
+            and x.dtype == w_kn.dtype
+            and x.device == w_kn.device
+            and (
+                lin_bias is None
+                or (lin_bias.dtype == x.dtype and lin_bias.device == x.device)
+            )
+        ):
+            if lin_bias is None:
+                out = torch.matmul(x, w_kn)
+            else:
+                orig_out_shape = (*x.shape[:-1], w_kn.shape[-1])
+                out = torch.addmm(lin_bias, x.reshape(-1, x.shape[-1]), w_kn).reshape(
+                    orig_out_shape
+                )
+        else:
+            out = torch.nn.functional.linear(x, w_kn.t(), lin_bias)
+        if return_bias:
+            return out, (bias if skip_bias_add else None)
+        return out
+
+    setattr(_kn_forward, _KN_WRAP_FLAG, True)
+    if wrap_flag != _KN_WRAP_FLAG:
+        setattr(_kn_forward, wrap_flag, True)
+    object.__setattr__(linear, orig_attr, orig_forward)
+    linear.forward = _kn_forward
 
 
 def has_packed_weight(
@@ -125,7 +195,7 @@ def packed_kn_2d(linear: Any, *, replace: bool = False) -> Any:
     is_flipped = _is_weight_flipped(linear)
     packed = pack_kn(weight, is_flipped=is_flipped)
     key_weight = _maybe_sync_and_release(linear, weight, packed, replace)
-    key_version = getattr(key_weight, "_version", None)
+    key_version = _safe_tensor_version(key_weight)
     # Plain attribute, not a buffer: it must not show up in state_dict.
     object.__setattr__(linear, _PACKED_2D_ATTR, (key_weight, packed, key_version))
     return packed
@@ -183,7 +253,7 @@ def packed_weight(
     HBM.
     """
     weight = linear.weight
-    version = getattr(weight, "_version", None)
+    version = _safe_tensor_version(weight)
     key = (chunk, chunk_axis)
     cached = getattr(linear, _PACKED_ATTR, None)
     if (
@@ -196,7 +266,7 @@ def packed_weight(
     is_flipped = _is_weight_flipped(linear)
     packed = pack_kn_chunks(weight, chunk, chunk_axis=chunk_axis, is_flipped=is_flipped)
     key_weight = _maybe_sync_and_release(linear, weight, packed, replace)
-    key_version = getattr(key_weight, "_version", None)
+    key_version = _safe_tensor_version(key_weight)
     # Plain attribute, not a buffer: it must not show up in state_dict.
     object.__setattr__(linear, _PACKED_ATTR, (key_weight, key_version, key, packed))
     return packed
@@ -239,7 +309,7 @@ def packed_weight_subchunks(
 ) -> Any:
     """Return cached 4D sub-chunk pack ``(n_c, n_s, K, sub_chunk)``, packing once."""
     weight = linear.weight
-    version = getattr(weight, "_version", None)
+    version = _safe_tensor_version(weight)
     key = (chunk, sub_chunk)
     cached = getattr(linear, _PACKED_SUB_ATTR, None)
     if (
@@ -252,6 +322,6 @@ def packed_weight_subchunks(
     is_flipped = _is_weight_flipped(linear)
     packed = pack_kn_subchunks(weight, chunk, sub_chunk, is_flipped=is_flipped)
     key_weight = _maybe_sync_and_release(linear, weight, packed, replace)
-    key_version = getattr(key_weight, "_version", None)
+    key_version = _safe_tensor_version(key_weight)
     object.__setattr__(linear, _PACKED_SUB_ATTR, (key_weight, key_version, key, packed))
     return packed

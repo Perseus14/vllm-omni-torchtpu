@@ -52,12 +52,14 @@ from vllm_omni_torchtpu.kernels.diffusion_attention.cross_attention import (
     supports_fused_cross_attn_shapes,
 )
 from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import LOG2_E
+from vllm_omni_torchtpu.kernels.megakernels import wan_kn_tile_pack
 
 logger = init_logger(__name__)
 
 WAN_MK_CROSS_ATTN_ENV = "VLLM_OMNI_TPU_WAN_MK_CROSS_ATTN"
 WAN_MK_CROSS_ATTN_LN2_MODE_ENV = "VLLM_OMNI_TPU_WAN_MK_CROSS_ATTN_LN2_MODE"
 WAN_MK_CROSS_ATTN_PACK_KN_ENV = "VLLM_OMNI_TPU_WAN_MK_CROSS_ATTN_PACK_KN"
+WAN_MK_CROSS_ATTN_REPLACE_ENV = "VLLM_OMNI_TPU_WAN_MK_CROSS_ATTN_REPLACE_WEIGHTS"
 
 _VALID_LN2_MODES = frozenset({"jax", "jax_fenced", "pallas"})
 _PATCHED = "_tpu_wan_mk_cross_attn_patched"
@@ -66,8 +68,9 @@ _FOREIGN_NORM2_FLAGS = (
     "_tpu_wan_fused_norm_adaln_wrapped",
     "_tpu_wan_norm_adaln_wrapped",
 )
-_KN_PACKED_2D_ATTR = "_tpu_weight_kn_2d"
-_KN_WRAP_FLAG = "_tpu_wan_kn_linear_wrapped"
+_KN_PACKED_2D_ATTR = wan_kn_tile_pack._PACKED_2D_ATTR
+_KN_WRAP_FLAG = wan_kn_tile_pack._KN_WRAP_FLAG
+_LOGGED_PACK_KN_FAILURE = False
 
 
 def wan_mk_cross_attn_enabled() -> bool:
@@ -87,6 +90,10 @@ def _resolve_ln2_mode() -> str:
 
 def _pack_kn_requested() -> bool:
     return bool(env_bool(WAN_MK_CROSS_ATTN_PACK_KN_ENV, False)())
+
+
+def _replace_weights_requested() -> bool:
+    return bool(env_bool(WAN_MK_CROSS_ATTN_REPLACE_ENV, True)())
 
 
 def _pad_q_len(q_len: int) -> int | None:
@@ -402,7 +409,7 @@ def _resolve_linear_kn_and_bias(
         isinstance(cached, tuple)
         and len(cached) >= 2
         and cached[0] is w
-        and (len(cached) < 3 or cached[2] == getattr(w, "_version", None))
+        and (len(cached) < 3 or cached[2] == wan_kn_tile_pack._safe_tensor_version(w))
         and isinstance(cached[1], torch.Tensor)
         and cached[1].shape == (expected_in, expected_out)
         and cached[1].dtype == torch.bfloat16
@@ -424,11 +431,12 @@ def _resolve_linear_kn_and_bias(
             WEIGHT_FLIPPED_ATTR,
         )
 
+        keep_vllm_layout = bool(getattr(linear, KEEP_VLLM_LAYOUT_ATTR, False))
         is_flipped = bool(
-            getattr(linear, WEIGHT_FLIPPED_ATTR, False)
-            and not getattr(linear, KEEP_VLLM_LAYOUT_ATTR, False)
+            getattr(linear, WEIGHT_FLIPPED_ATTR, False) and not keep_vllm_layout
         )
     except ImportError:
+        keep_vllm_layout = False
         is_flipped = False
 
     if is_flipped:
@@ -436,13 +444,28 @@ def _resolve_linear_kn_and_bias(
             return None
         return w, bias, True
 
+    if w.shape != (expected_out, expected_in):
+        return None
+
+    qm = getattr(linear, "quant_method", None)
+    kn_eligible = not keep_vllm_layout and (
+        qm is None or "Unquantized" in qm.__class__.__name__
+    )
+
     # Trigger lazy (K,N) packing only when Track B2/B3 already wrapped linear.forward
     # OR when VLLM_OMNI_TPU_WAN_MK_CROSS_ATTN_PACK_KN=1 is explicitly enabled.
-    if getattr(linear.forward, _KN_WRAP_FLAG, False) or _pack_kn_requested():
+    already_wrapped = bool(getattr(linear.forward, _KN_WRAP_FLAG, False))
+    if kn_eligible and (already_wrapped or _pack_kn_requested()):
+        global _LOGGED_PACK_KN_FAILURE
         try:
-            from vllm_omni_torchtpu.kernels.megakernels import wan_kn_tile_pack
-
-            replace = bool(getattr(linear.forward, _KN_WRAP_FLAG, False))
+            replace = (
+                _replace_weights_requested()
+                if _pack_kn_requested()
+                else already_wrapped
+            )
+            wan_kn_tile_pack.wrap_kn_2d_linear(
+                linear, env_name=WAN_MK_CROSS_ATTN_PACK_KN_ENV
+            )
             w_kn = wan_kn_tile_pack.packed_kn_2d(linear, replace=replace)
             if (
                 isinstance(w_kn, torch.Tensor)
@@ -451,10 +474,12 @@ def _resolve_linear_kn_and_bias(
             ):
                 return w_kn, bias, True
         except Exception as exc:
-            logger.debug("Skipping lazy KN pack for %r: %s", linear, exc)
+            if not _LOGGED_PACK_KN_FAILURE:
+                _LOGGED_PACK_KN_FAILURE = True
+                logger.warning("Skipping lazy KN pack for %r: %s", linear, exc)
+            else:
+                logger.debug("Skipping lazy KN pack for %r: %s", linear, exc)
 
-    if w.shape != (expected_out, expected_in):
-        return None
     return w, bias, False
 
 
@@ -786,8 +811,10 @@ def patch_wan_cross_attn_subblock() -> None:
     WanTransformerBlock._tpu_orig_mk_cross_attn_block_forward = orig_block_forward  # type: ignore[attr-defined]
     WanTransformerBlock.forward = _mk_cross_attn_block_forward  # type: ignore[method-assign]
     logger.info(
-        "Applied TPU patch: %s (cross-attn subblock, ln2_mode=%s, pack_kn=%s).",
+        "Applied TPU patch: %s (cross-attn subblock, ln2_mode=%s, pack_kn=%s, "
+        "replace_weights=%s).",
         WAN_MK_CROSS_ATTN_ENV,
         ln2_mode,
         _pack_kn_requested(),
+        _replace_weights_requested(),
     )
