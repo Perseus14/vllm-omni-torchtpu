@@ -1231,7 +1231,7 @@ def _ring_flash_attention_uly_split_v4_or_raise(
             precomputed_stats=precomputed_stats,
             precomputed_stats_already_uly_exchanged=precomputed_stats_already_uly_exchanged,
             fuse_final_norm=fuse_final_norm,
-            rev_d2d=True,
+            rev_d2d=False,
         )
     raise NotImplementedError(
         "Non-v4 uly_split_bhsd is not ported in this branch; enable "
