@@ -43,6 +43,7 @@ from vllm_omni_torchtpu.patches.ulysses import (
     _patch_ulysses_inference_all_to_all_4d,
 )
 from vllm_omni_torchtpu.patches.wan_ffn_megakernel import patch_wan_ffn_megakernel
+from vllm_omni_torchtpu.patches.wan_fused_cross_attn import patch_wan_fused_cross_attn
 from vllm_omni_torchtpu.patches.wan_hlo_glue import patch_wan_hlo_glue
 from vllm_omni_torchtpu.patches.wan_host_schedule import (
     ENV as _HOST_SCHEDULE_ENV,
@@ -137,6 +138,7 @@ def apply_omni_model_specific_patches() -> None:
     apply_wan_host_schedule_patch()
     apply_wan_vae_tile_merge_patches()
     patch_wan_ffn_megakernel()
+    patch_wan_fused_cross_attn()
     patch_wan_cross_attn_kv_cache()
     _patch_wan_norm_adaln()
     patch_wan_hlo_glue()

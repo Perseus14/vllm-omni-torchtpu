@@ -359,7 +359,14 @@ def patch_wan_cross_attn_kv_cache() -> None:
                 return orig_cross_forward(
                     self, hidden_states, encoder_hidden_states, attn_metadata
                 )
+            from vllm_omni_torchtpu.patches.wan_fused_cross_attn import (
+                maybe_run_fused_wan_cross_attn_with_kv as _fused_xattn,
+            )
+
             key, value = kv
+            out = _fused_xattn(self, hidden_states, key, value, attn_metadata)
+            if out is not None:
+                return out
             query = self.norm_q(self.to_q(hidden_states)).unflatten(
                 2, (self.num_heads, self.head_dim)
             )
