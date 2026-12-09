@@ -28,6 +28,7 @@ from typing import Any
 
 _PACKED_ATTR = "_tpu_weight_kn"
 _PACKED_SUB_ATTR = "_tpu_weight_kn_sub"
+_PACKED_2D_ATTR = "_tpu_weight_kn_2d"
 
 
 def has_packed_weight(linear: Any, *, subchunks: bool = False) -> bool:
@@ -86,6 +87,30 @@ def pack_kn(weight: Any, *, is_flipped: bool = False) -> Any:
     if is_flipped:
         return weight.detach().contiguous() if is_torch else weight.copy()
     return weight.detach().t().contiguous() if is_torch else weight.T.copy()
+
+
+def packed_kn_2d(linear: Any, *, replace: bool = False) -> Any:
+    """Return the cached 2D ``(K, N)`` pack of ``linear.weight``, packing once.
+
+    Stores ``(key_weight, packed, key_version)`` on ``linear._tpu_weight_kn_2d``
+    so callers reading index ``1`` get the ``(K, N)`` tensor while weight
+    replacement or in-place mutation invalidates the cache.
+    """
+    weight = linear.weight
+    version = getattr(weight, "_version", None)
+    cached = getattr(linear, _PACKED_2D_ATTR, None)
+    if (
+        cached is not None
+        and len(cached) >= 3
+        and cached[0] is weight
+        and cached[2] == version
+    ):
+        return cached[1]
+    packed = pack_kn(weight, is_flipped=_is_weight_flipped(linear))
+    key_weight = _maybe_sync_and_release(linear, weight, packed, replace)
+    key_version = getattr(key_weight, "_version", None)
+    object.__setattr__(linear, _PACKED_2D_ATTR, (key_weight, packed, key_version))
+    return packed
 
 
 def pack_kn_chunks(

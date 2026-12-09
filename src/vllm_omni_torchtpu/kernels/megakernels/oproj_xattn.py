@@ -1953,6 +1953,10 @@ def patch_wan_mk_oproj_xattn() -> None:
     )
     from vllm_torchtpu.utils import synchronize_tensors
 
+    from vllm_omni_torchtpu.kernels.megakernels.cross_attn_subblock import (
+        _PendingCrossAttn,
+    )
+
     current = WanTransformerBlock.forward
     if getattr(current, _BLOCK_PATCHED, False):
         return
@@ -2275,6 +2279,7 @@ def patch_wan_mk_oproj_xattn() -> None:
                 ).type_as(hidden_states)
 
         used_to_out_res2 = False
+        used_mk_cross_attn = False
         if xattn_info is not None and use_chain and xattn_info[6] and xattn_info[7]:
             k_hm, v_hm, w_q, b_q, w_o2, b_o2, _, _ = xattn_info
             attn2 = self.attn2
@@ -2325,10 +2330,9 @@ def patch_wan_mk_oproj_xattn() -> None:
             used_to_out_res2 = True
         else:
             norm_hidden_states = self.norm2(hidden_states).type_as(hidden_states)
-            hidden_states = (
-                hidden_states
-                + self.attn2(norm_hidden_states, encoder_hidden_states, None)
-            ).type_as(hidden_states)
+            attn2_out = self.attn2(norm_hidden_states, encoder_hidden_states, None)
+            used_mk_cross_attn = isinstance(attn2_out, _PendingCrossAttn)
+            hidden_states = (hidden_states + attn2_out).type_as(hidden_states)
 
         nonlocal logged_first
         if not logged_first and hidden_states.shape[1] >= 1024:
@@ -2410,12 +2414,14 @@ def patch_wan_mk_oproj_xattn() -> None:
                 )
             logger.info(
                 "Track D first block: shape=%s used_reva2a=%s "
-                "(o1_kn=%s, mk_qkv=%s) used_to_out_res2=%s%s",
+                "(o1_kn=%s, mk_qkv=%s) used_to_out_res2=%s "
+                "used_mk_cross_attn=%s%s",
                 tuple(hidden_states.shape),
                 used_reva2a,
                 o1_kn,
                 use_mk_qkv,
                 used_to_out_res2,
+                used_mk_cross_attn,
                 diag,
             )
 
