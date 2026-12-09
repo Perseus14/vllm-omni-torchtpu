@@ -1367,6 +1367,9 @@ def _oproj_xattn_ring_attn_reva2a_op(
                 check_vma=False,
             )(q, k, v, stats, w_o1, b_o1, x_res, gate1)
 
+        _fn_st.__annotations__["return"] = (
+            tuple[jax.Array, jax.Array, jax.Array] if fuse_ln2 else jax.Array
+        )
         op = torch_pallas.jax_op(
             op_name,
             _fn_st,
@@ -1439,6 +1442,9 @@ def _oproj_xattn_ring_attn_reva2a_op(
             check_vma=False,
         )(q, k, v, w_o1, b_o1, x_res, gate1)
 
+    _fn.__annotations__["return"] = (
+        tuple[jax.Array, jax.Array, jax.Array] if fuse_ln2 else jax.Array
+    )
     op = torch_pallas.jax_op(
         op_name,
         _fn,
@@ -1642,6 +1648,9 @@ def _mk_qkv_attn_reva2a_op(
         f"_{heads}_{head_dim}_{kv_seq_len or 0}_{block_rows}_{m_sub}"
         f"_{int(qkv_weights_kn)}_{int(o1_weights_kn)}_{int(prescale)}"
         f"{fast_tag}{ln2_tag}"
+    )
+    _fn.__annotations__["return"] = (
+        tuple[jax.Array, jax.Array, jax.Array] if fuse_ln2 else jax.Array
     )
     op = torch_pallas.jax_op(
         op_name,
