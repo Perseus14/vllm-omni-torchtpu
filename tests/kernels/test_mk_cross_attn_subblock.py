@@ -1079,3 +1079,305 @@ def test_cross_attn_subblock_pack_kn_replace_and_inference_mode(
             atol=1e-2,
             rtol=1e-2,
         )
+
+
+def test_cross_attn_single_mod_flag_default_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(cross_attn_subblock.WAN_CROSS_ATTN_SINGLE_MOD_ENV, raising=False)
+    assert cross_attn_subblock.wan_cross_attn_single_mod_enabled() is False
+
+    monkeypatch.setenv(cross_attn_subblock.WAN_CROSS_ATTN_SINGLE_MOD_ENV, "1")
+    assert cross_attn_subblock.wan_cross_attn_single_mod_enabled() is True
+
+
+def test_cross_attn_single_mod_releases_refs_and_fuses_gamma(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ``SINGLE_MOD=1`` drops intermediate refs before sync & fuses gamma."""
+    import gc
+    import weakref
+
+    from vllm_omni_torchtpu.kernels.megakernels import oproj_xattn
+
+    torch.manual_seed(53)
+    batch, sq, skv, nh, hd = 1, 256, 32, 4, 128
+    dim = nh * hd
+    scale = 1.0 / math.sqrt(hd)
+
+    # 1. Numerical parity when gamma_mult is applied inside cross_attn_subblock_bshd.
+    x_j = jnp.asarray((torch.randn(batch, sq, dim) * 0.25).float().numpy()).astype(
+        jnp.bfloat16
+    )
+    ln2_w_j = jnp.ones((dim,), dtype=jnp.bfloat16)
+    ln2_b_j = jnp.zeros((dim,), dtype=jnp.bfloat16)
+    w_q_j = jnp.asarray((torch.randn(dim, dim) * 0.05).float().numpy()).astype(
+        jnp.bfloat16
+    )
+    w_o2_j = jnp.asarray((torch.randn(dim, dim) * 0.05).float().numpy()).astype(
+        jnp.bfloat16
+    )
+    k_j = jnp.asarray((torch.randn(batch, nh, skv, hd) * 0.25).float().numpy()).astype(
+        jnp.bfloat16
+    )
+    v_j = jnp.asarray((torch.randn(batch, nh, skv, hd) * 0.25).float().numpy()).astype(
+        jnp.bfloat16
+    )
+    nq_w_j = jnp.asarray(
+        (torch.ones(dim) + torch.randn(dim) * 0.1).float().numpy()
+    ).astype(jnp.bfloat16)
+    g_mult = scale * LOG2_E
+
+    out_eager = cross_attn_subblock.cross_attn_subblock_bshd(
+        x_j,
+        ln2_w_j,
+        ln2_b_j,
+        w_q_j,
+        None,
+        k_j,
+        v_j,
+        nq_w_j.astype(jnp.float32) * jnp.float32(g_mult),
+        w_o2_j,
+        None,
+        kv_head_major=True,
+        ln2_mode="jax",
+        interpret=True,
+    )
+    out_fused = cross_attn_subblock.cross_attn_subblock_bshd(
+        x_j,
+        ln2_w_j,
+        ln2_b_j,
+        w_q_j,
+        None,
+        k_j,
+        v_j,
+        nq_w_j,
+        w_o2_j,
+        None,
+        kv_head_major=True,
+        ln2_mode="jax",
+        gamma_mult=g_mult,
+        interpret=True,
+    )
+    assert np.array_equal(
+        np.asarray(out_eager, dtype=np.float32),
+        np.asarray(out_fused, dtype=np.float32),
+    )
+
+    # 2. _PendingCrossAttn releases both raw_x and closure result when release=True.
+    raw = _tpu(torch.zeros(1, 8, dim, dtype=torch.bfloat16))
+    res = _tpu(torch.ones(1, 8, dim, dtype=torch.bfloat16))
+    raw_ref = weakref.ref(raw)
+    res_ref = weakref.ref(res)
+    pending = cross_attn_subblock._PendingCrossAttn(
+        lambda _lhs, r=res: r, raw, release=True
+    )
+    out_add = raw + pending
+    assert out_add is res
+    assert pending._x is None and pending._run is None
+    del raw, res, out_add
+    gc.collect()
+    assert raw_ref() is None and res_ref() is None
+
+    # 3. Full block forward under SINGLE_MOD=1 drops SelfAttn & CrossAttn refs before
+    # synchronize_tensors([hidden_states]) runs, and passes raw bf16 norm_q.weight.
+    sync_snapshots: list[tuple[bool, bool]] = []
+    intermediate_refs: list[weakref.ref[Any]] = []
+
+    class _Norm1(nn.Module):
+        def forward(self, x: torch.Tensor, scale_msa: Any, shift_msa: Any) -> Any:
+            del scale_msa, shift_msa
+            return x
+
+    class _Norm2(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.weight = nn.Parameter(_tpu(torch.ones(dim, dtype=torch.bfloat16)))
+            self.bias = nn.Parameter(_tpu(torch.zeros(dim, dtype=torch.bfloat16)))
+            self.eps = 1e-6
+            self.elementwise_affine = True
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            intermediate_refs.append(weakref.ref(x))
+            return x
+
+    class _Norm3(nn.Module):
+        def forward(self, x: torch.Tensor, scale_msa: Any, shift_msa: Any) -> Any:
+            del scale_msa, shift_msa
+            return x
+
+    class _Attn1(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.to_out = [SimpleNamespace(weight=None, bias=None, tp_size=1)]
+            self.dropout = SimpleNamespace(p=0.0)
+
+        def forward(self, x: torch.Tensor, *args: Any, **kwargs: Any) -> torch.Tensor:
+            del args, kwargs
+            return _tpu(torch.ones_like(x.as_subclass(torch.Tensor)))
+
+    class _Linear(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.weight = nn.Parameter(
+                _tpu((torch.randn(dim, dim) * 0.05).to(torch.bfloat16))
+            )
+            self.bias = None
+            self.return_bias = False
+            self.tp_size = 1
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return x
+
+    class _Attn2(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.num_heads = nh
+            self.head_dim = hd
+            self.add_k_proj = None
+            self.to_q = _Linear()
+            self.to_k = _Linear()
+            self.to_v = _Linear()
+            self.to_out = _Linear()
+            self.norm_q = SimpleNamespace(
+                weight=_tpu(torch.ones(dim, dtype=torch.bfloat16)),
+                variance_epsilon=1e-6,
+            )
+            self.norm_k = lambda k: k
+            self.dropout = SimpleNamespace(p=0.0)
+            self.attn = SimpleNamespace(
+                causal=False,
+                use_ring=False,
+                _has_custom_attention=False,
+                _cross_head_limitation=None,
+                _cross_mask_limitation=None,
+                backend_pref=None,
+                softmax_scale=scale,
+                attention=None,
+                is_paged_kv_active=lambda: False,
+                _kv_cache_dtype="float",
+            )
+
+        def forward(self, *args: Any, **kwargs: Any) -> torch.Tensor:
+            raise AssertionError("Should be handled by cross_attn_subblock")
+
+    class _Ffn(nn.Module):
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            return _tpu(torch.zeros_like(x.as_subclass(torch.Tensor)))
+
+    class WanTransformerBlock(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.scale_shift_table = nn.Parameter(
+                _tpu(torch.zeros(1, 6, dim, dtype=torch.bfloat16))
+            )
+            self.norm1 = _Norm1()
+            self.attn1 = _Attn1()
+            self.norm2 = _Norm2()
+            self.attn2 = _Attn2()
+            self.norm3 = _Norm3()
+            self.ffn = _Ffn()
+
+        def forward(
+            self,
+            hidden_states: torch.Tensor,
+            encoder_hidden_states: torch.Tensor,
+            temb: torch.Tensor,
+            rotary_emb: Any,
+            hidden_states_mask: Any = None,
+            vsa_dit_seq_shape: Any = None,
+            preserve_vsa_all_blocks: bool = False,
+        ) -> torch.Tensor:
+            del (
+                encoder_hidden_states,
+                temb,
+                rotary_emb,
+                hidden_states_mask,
+                vsa_dit_seq_shape,
+                preserve_vsa_all_blocks,
+            )
+            return hidden_states
+
+    utils_mod = sys.modules.get("vllm_torchtpu.utils")
+    if utils_mod is None:
+        utils_mod = types.ModuleType("vllm_torchtpu.utils")
+        monkeypatch.setitem(sys.modules, "vllm_torchtpu.utils", utils_mod)
+
+    def _spy_sync(tensors: list[Any], wait: bool = True) -> None:
+        del tensors, wait
+        gc.collect()
+        sync_snapshots.append(tuple(r() is not None for r in intermediate_refs))  # type: ignore[arg-type]
+
+    monkeypatch.setattr(utils_mod, "synchronize_tensors", _spy_sync, raising=False)
+
+    abs_mod = types.ModuleType("vllm_omni.diffusion.attention.backends.abstract")
+    abs_mod.AttentionMetadata = lambda **kw: SimpleNamespace(**kw)  # type: ignore[attr-defined]
+    abs_mod.VideoTokenLayout = lambda **kw: SimpleNamespace(**kw)  # type: ignore[attr-defined]
+    wan_mod = types.ModuleType("vllm_omni.diffusion.models.wan2_2.wan2_2_transformer")
+    wan_mod.WanTransformerBlock = WanTransformerBlock  # type: ignore[attr-defined]
+    for m_name, mod in (
+        ("vllm_omni", types.ModuleType("vllm_omni")),
+        ("vllm_omni.diffusion", types.ModuleType("vllm_omni.diffusion")),
+        (
+            "vllm_omni.diffusion.attention",
+            types.ModuleType("vllm_omni.diffusion.attention"),
+        ),
+        (
+            "vllm_omni.diffusion.attention.backends",
+            types.ModuleType("vllm_omni.diffusion.attention.backends"),
+        ),
+        ("vllm_omni.diffusion.attention.backends.abstract", abs_mod),
+        ("vllm_omni.diffusion.models", types.ModuleType("vllm_omni.diffusion.models")),
+        (
+            "vllm_omni.diffusion.models.wan2_2",
+            types.ModuleType("vllm_omni.diffusion.models.wan2_2"),
+        ),
+        ("vllm_omni.diffusion.models.wan2_2.wan2_2_transformer", wan_mod),
+    ):
+        monkeypatch.setitem(sys.modules, m_name, mod)
+
+    seen_gamma_args: list[tuple[str, torch.dtype]] = []
+
+    def _spy_jax_op(name: str, fn: Any) -> Any:
+        del fn
+
+        def _runner(*args: Any) -> Any:
+            seen_gamma_args.append((name, args[-2].dtype))
+            intermediate_refs.append(weakref.ref(args[0]))
+            res_t = _tpu(torch.ones(batch, sq, dim, dtype=torch.bfloat16))
+            intermediate_refs.append(weakref.ref(res_t))
+            return res_t
+
+        _runner.register_fake = lambda f: f
+        return _runner
+
+    monkeypatch.setattr(
+        cross_attn_subblock,
+        "_get_torch_pallas",
+        lambda: SimpleNamespace(jax_op=_spy_jax_op),
+    )
+    monkeypatch.setattr(
+        cross_attn_subblock, "_uses_tpu_flash_backend", lambda pref: True
+    )
+    cross_attn_subblock._cross_attn_subblock_op.cache_clear()
+
+    monkeypatch.setenv(oproj_xattn.WAN_MK_OPROJ_REVA2A_ENV, "1")
+    monkeypatch.setenv(cross_attn_subblock.WAN_MK_CROSS_ATTN_ENV, "1")
+    monkeypatch.setenv(cross_attn_subblock.WAN_MK_CROSS_ATTN_LN2_MODE_ENV, "jax")
+    monkeypatch.setenv(cross_attn_subblock.WAN_CROSS_ATTN_SINGLE_MOD_ENV, "1")
+
+    oproj_xattn.patch_wan_mk_oproj_xattn()
+    cross_attn_subblock.patch_wan_cross_attn_subblock()
+
+    blk = WanTransformerBlock()
+    x = _tpu(torch.zeros(batch, sq, dim, dtype=torch.bfloat16))
+    enc = _tpu(torch.zeros(batch, skv, dim, dtype=torch.bfloat16))
+    temb = _tpu(torch.zeros(1, 6, dim, dtype=torch.bfloat16))
+    rot = (_tpu(torch.zeros(1, sq, 64)), _tpu(torch.zeros(1, sq, 64)))
+    out = blk(x, enc, temb, rot)
+    assert out.shape == x.shape
+    assert len(seen_gamma_args) == 1
+    assert "_gm" in seen_gamma_args[0][0]
+    assert seen_gamma_args[0][1] == torch.bfloat16
+    assert sync_snapshots == [(False, False)]
+    cross_attn_subblock._cross_attn_subblock_op.cache_clear()

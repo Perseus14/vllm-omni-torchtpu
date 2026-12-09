@@ -60,6 +60,7 @@ WAN_MK_CROSS_ATTN_ENV = "VLLM_OMNI_TPU_WAN_MK_CROSS_ATTN"
 WAN_MK_CROSS_ATTN_LN2_MODE_ENV = "VLLM_OMNI_TPU_WAN_MK_CROSS_ATTN_LN2_MODE"
 WAN_MK_CROSS_ATTN_PACK_KN_ENV = "VLLM_OMNI_TPU_WAN_MK_CROSS_ATTN_PACK_KN"
 WAN_MK_CROSS_ATTN_REPLACE_ENV = "VLLM_OMNI_TPU_WAN_MK_CROSS_ATTN_REPLACE_WEIGHTS"
+WAN_CROSS_ATTN_SINGLE_MOD_ENV = "VLLM_OMNI_TPU_WAN_CROSS_ATTN_SINGLE_MOD"
 
 _VALID_LN2_MODES = frozenset({"jax", "jax_fenced", "pallas"})
 _PATCHED = "_tpu_wan_mk_cross_attn_patched"
@@ -76,6 +77,11 @@ _LOGGED_PACK_KN_FAILURE = False
 def wan_mk_cross_attn_enabled() -> bool:
     """Return whether ``VLLM_OMNI_TPU_WAN_MK_CROSS_ATTN=1`` is active."""
     return bool(env_bool(WAN_MK_CROSS_ATTN_ENV, False)())
+
+
+def wan_cross_attn_single_mod_enabled() -> bool:
+    """Return whether P0-1 single-module DiT fusion optimizations are active."""
+    return bool(env_bool(WAN_CROSS_ATTN_SINGLE_MOD_ENV, False)())
 
 
 def _resolve_ln2_mode() -> str:
@@ -125,6 +131,7 @@ def cross_attn_subblock_bshd(
     o2_kn: bool = False,
     kv_head_major: bool = True,
     ln2_mode: str = "jax",
+    gamma_mult: float | None = None,
     interpret: bool = False,
 ) -> jax.Array:
     """Pure-JAX ``norm2 -> to_q -> norm_q + cross_attn -> to_out2 + residual2``.
@@ -180,12 +187,17 @@ def cross_attn_subblock_bshd(
     q_f32 = q_raw.astype(jnp.float32)
     mean_sq = jnp.mean(q_f32 * q_f32, axis=-1)
     inv_rms = lax.rsqrt(mean_sq + jnp.float32(q_eps))
+    gamma_scale_f32 = (
+        gamma_scale.astype(jnp.float32) * jnp.float32(gamma_mult)
+        if gamma_mult is not None
+        else gamma_scale
+    )
 
     attn_out = fused_cross_attn_q_norm(
         q_raw,
         k,
         v,
-        gamma_scale,
+        gamma_scale_f32,
         inv_rms,
         kv_head_major=kv_head_major,
         interpret=interpret,
@@ -210,6 +222,15 @@ def _float_bits(val: float) -> int:
 
 
 def _get_torch_pallas() -> Any:
+    if wan_cross_attn_single_mod_enabled():
+        try:
+            from torch_tpu._internal import pallas
+
+            return pallas
+        except Exception:
+            from torch.tpu import pallas  # type: ignore[attr-defined]
+
+            return pallas
     try:
         from torch.tpu import pallas  # type: ignore[attr-defined]
 
@@ -231,15 +252,22 @@ def _cross_attn_subblock_op(
     ln2_mode: str,
     ln_eps_bits: int,
     q_eps_bits: int,
+    gamma_mult_bits: int | None = None,
 ) -> Any:
     """Build cached ``pallas.jax_op`` with explicit typed args for ``infer_schema``."""
     pallas = _get_torch_pallas()
     ln_eps = struct.unpack("<f", struct.pack("<I", ln_eps_bits))[0]
     q_eps = struct.unpack("<f", struct.pack("<I", q_eps_bits))[0]
+    gamma_mult = (
+        struct.unpack("<f", struct.pack("<I", gamma_mult_bits))[0]
+        if gamma_mult_bits is not None
+        else None
+    )
+    gm_suffix = f"_gm{gamma_mult_bits:08x}" if gamma_mult_bits is not None else ""
     op_name = (
         f"pallas::wan_mk_xattn_sub_{int(q_kn)}{int(o2_kn)}_"
         f"{int(has_b_q)}{int(has_b_o2)}_{int(kv_head_major)}_"
-        f"{ln2_mode}_{ln_eps_bits:08x}_{q_eps_bits:08x}"
+        f"{ln2_mode}_{ln_eps_bits:08x}_{q_eps_bits:08x}{gm_suffix}"
     )
 
     def _run(
@@ -271,6 +299,7 @@ def _cross_attn_subblock_op(
             o2_kn=o2_kn,
             kv_head_major=kv_head_major,
             ln2_mode=ln2_mode,
+            gamma_mult=gamma_mult,
         )
 
     if has_b_q and has_b_o2:
@@ -678,7 +707,13 @@ def maybe_run_wan_cross_attn_subblock(
     softmax_scale = float(
         getattr(attn2.attn, "softmax_scale", 1.0 / math.sqrt(attn2.head_dim))
     )
-    gamma_scale = attn2.norm_q.weight.to(torch.float32) * (softmax_scale * LOG2_E)
+    single_mod = wan_cross_attn_single_mod_enabled()
+    if single_mod:
+        gamma_scale = attn2.norm_q.weight
+        gamma_mult_bits: int | None = _float_bits(softmax_scale * LOG2_E)
+    else:
+        gamma_scale = attn2.norm_q.weight.to(torch.float32) * (softmax_scale * LOG2_E)
+        gamma_mult_bits = None
     op = _cross_attn_subblock_op(
         q_kn=q_kn,
         o2_kn=o2_kn,
@@ -688,6 +723,7 @@ def maybe_run_wan_cross_attn_subblock(
         ln2_mode=ln2_mode,
         ln_eps_bits=_float_bits(float(norm2.eps)),
         q_eps_bits=_float_bits(float(attn2.norm_q.variance_epsilon)),
+        gamma_mult_bits=gamma_mult_bits,
     )
 
     args: list[Any] = [hidden_states, ln2_w, ln2_b, w_q]
@@ -702,9 +738,10 @@ def maybe_run_wan_cross_attn_subblock(
 class _PendingCrossAttn:
     """``attn2(norm2(x))`` deferred until ``x + pending`` triggers fused subblock."""
 
-    def __init__(self, run: Any, x: torch.Tensor) -> None:
+    def __init__(self, run: Any, x: torch.Tensor, *, release: bool = False) -> None:
         self._run = run
         self._x = x
+        self._release = release
 
     def __radd__(self, lhs: torch.Tensor) -> torch.Tensor:
         if lhs is not self._x:
@@ -712,7 +749,11 @@ class _PendingCrossAttn:
                 f"{WAN_MK_CROSS_ATTN_ENV}: expected `hidden + attn2(norm2(hidden))`; "
                 f"unset {WAN_MK_CROSS_ATTN_ENV} for this model."
             )
-        return self._run(lhs)
+        run = self._run
+        if self._release:
+            self._run = None
+            self._x = None
+        return run(lhs)
 
 
 def _install_subblock(block: Any) -> None:
@@ -764,7 +805,11 @@ def _install_subblock(block: Any) -> None:
         )
         if probe_out is not None:
             # _PendingCrossAttn resolves `raw_x + attn2(norm2(raw_x))` once.
-            return _PendingCrossAttn(lambda _lhs, res=probe_out: res, raw_x)
+            return _PendingCrossAttn(
+                lambda _lhs, res=probe_out: res,
+                raw_x,
+                release=wan_cross_attn_single_mod_enabled(),
+            )
         normed = orig_norm2(raw_x).type_as(raw_x)
         return orig_attn2(normed, encoder_hidden_states, attn_metadata)
 

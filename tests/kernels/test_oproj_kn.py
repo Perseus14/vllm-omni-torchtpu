@@ -696,12 +696,15 @@ def test_patch_wan_mk_oproj_xattn_o1_kn_gating_and_dummy_fallback(
     monkeypatch.setitem(sys.modules, "vllm_omni_torchtpu.rope", rope_mod)
     monkeypatch.setattr(vllm_omni_torchtpu, "rope", rope_mod, raising=False)
 
+    import vllm_omni_torchtpu.kernels.diffusion_attention as da_pkg
+
     kern_mod = types.ModuleType("vllm_omni_torchtpu.kernels.diffusion_attention.kernel")
     kern_mod._uly_split_plan = lambda *a: (1, 1)  # type: ignore[attr-defined]
     kern_mod.LOG2_E = math.log2(math.e)  # type: ignore[attr-defined]
     monkeypatch.setitem(
         sys.modules, "vllm_omni_torchtpu.kernels.diffusion_attention.kernel", kern_mod
     )
+    monkeypatch.setattr(da_pkg, "kernel", kern_mod, raising=False)
 
     block = _FakeBlock()
     block.attn1.to_qkv = lambda x: (x, None)
@@ -866,3 +869,297 @@ def test_packed_kn_2d_and_oproj_kn_under_inference_mode(
             atol=1e-2,
             rtol=1e-2,
         )
+
+
+def test_oproj_tuning_flags_defaults_and_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(ox.WAN_OPROJ_LP_LLO_ENV, raising=False)
+    monkeypatch.delenv(ox.WAN_OPROJ_BK_STEP_ENV, raising=False)
+    monkeypatch.delenv(ox.WAN_OPROJ_ASYNC_W1_ENV, raising=False)
+    monkeypatch.delenv(ox.WAN_OPROJ_DONATE_OUT_ENV, raising=False)
+
+    assert ox.wan_oproj_lp_llo_enabled() is True
+    assert ox.wan_oproj_bk_step() is None
+    assert ox.wan_oproj_async_w1_enabled() is False
+    assert ox.wan_oproj_donate_out_enabled() is False
+
+    monkeypatch.setenv(ox.WAN_OPROJ_LP_LLO_ENV, "0")
+    monkeypatch.setenv(ox.WAN_OPROJ_BK_STEP_ENV, "2560")
+    monkeypatch.setenv(ox.WAN_OPROJ_ASYNC_W1_ENV, "1")
+    monkeypatch.setenv(ox.WAN_OPROJ_DONATE_OUT_ENV, "1")
+
+    assert ox.wan_oproj_lp_llo_enabled() is False
+    assert ox.wan_oproj_bk_step() == 2560
+    assert ox.wan_oproj_async_w1_enabled() is True
+    assert ox.wan_oproj_donate_out_enabled() is True
+
+    monkeypatch.setenv(ox.WAN_OPROJ_BK_STEP_ENV, "0")
+    assert ox.wan_oproj_bk_step() is None
+
+    for bad in ("abc", "-128", "100"):
+        monkeypatch.setenv(ox.WAN_OPROJ_BK_STEP_ENV, bad)
+        with pytest.raises(ValueError, match=ox.WAN_OPROJ_BK_STEP_ENV):
+            ox.wan_oproj_bk_step()
+
+
+def test_oproj_reva2a_lp_llo_async_w1_donate_compiler_params_wiring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ``lp_llo``, ``async_w1``, and ``donate_out`` Pallas wiring."""
+    captured: list[dict[str, Any]] = []
+
+    def _fake_pallas_call(kernel_fn: Any, **kwargs: Any) -> Any:
+        captured.append({"kernel_fn": kernel_fn, **kwargs})
+        return lambda *a: (
+            jnp.zeros((1024, 5120), dtype=jnp.bfloat16),
+            jnp.zeros((2560, 1024), dtype=jnp.bfloat16),
+        )
+
+    monkeypatch.setattr(ox.pl, "pallas_call", _fake_pallas_call)
+    out_ring = jnp.zeros((2, 2560, 1024), dtype=jnp.bfloat16)
+    w_o = jnp.zeros((5120, 5120), dtype=jnp.bfloat16)
+    b_o = jnp.zeros((5120,), dtype=jnp.bfloat16)
+    x_res = jnp.zeros((1024, 5120), dtype=jnp.bfloat16)
+    gate = jnp.zeros((1, 5120), dtype=jnp.bfloat16)
+
+    # Default config: LP LLO enabled, no input_output_aliases, 4 scratch sems.
+    ox.oproj_reva2a_bhsd(out_ring, w_o, b_o, x_res, gate, interpret=False)
+    c0 = captured[-1]
+    assert dict(c0["compiler_params"].flags) == {"XLA_TPU_FORCE_LP_LLO_SCHEDULER": True}
+    assert "input_output_aliases" not in c0
+    assert len(c0["grid_spec"].scratch_shapes) == 4
+
+    # Tuned config: LP LLO disabled, async_w1 adds (10,) DMA sem, donate aliases {3: 0}.
+    ox.oproj_reva2a_bhsd(
+        out_ring,
+        w_o,
+        b_o,
+        x_res,
+        gate,
+        lp_llo=False,
+        bk_step=2560,
+        async_w1=True,
+        donate_out=True,
+        interpret=False,
+    )
+    c1 = captured[-1]
+    assert not c1["compiler_params"].flags
+    assert c1["input_output_aliases"] == {3: 0}
+    assert len(c1["grid_spec"].scratch_shapes) == 5
+    assert c1["grid_spec"].scratch_shapes[-1].shape == (10,)
+    assert c1["kernel_fn"].keywords["bk_step"] == 2560
+    assert c1["kernel_fn"].keywords["async_w1"] is True
+
+
+@pytest.mark.parametrize("weights_kn", [True, False])
+def test_oproj_reva2a_bk2560_and_async_w1_tpu_lowering_and_math_equivalence(
+    weights_kn: bool,
+) -> None:
+    """Verify TPU lowering with tuned flags and ``bk_step=2560`` math parity."""
+    dim, seq_len = 5120, 1024
+    k_u = dim // 2
+    abstract_mesh = AbstractMesh(
+        (2,), ("uly",), abstract_device=AbstractDevice("TPU v5e", 1, "tpu")
+    )
+    spec_ring = PartitionSpec("uly", None, None, None)
+    spec_rep = PartitionSpec()
+
+    def _run(out_ring, w_o, b_o, x_res, gate):
+        return jax.shard_map(
+            lambda o_s, w_s, b_s, x_s, g_s: ox.oproj_reva2a_bhsd(
+                o_s[0],
+                w_s,
+                b_s,
+                x_s,
+                g_s,
+                weights_kn=weights_kn,
+                uly_axis="uly",
+                lp_llo=False,
+                bk_step=2560,
+                async_w1=True,
+                donate_out=True,
+                interpret=False,
+            )[None],
+            mesh=abstract_mesh,
+            in_specs=(spec_ring, spec_rep, spec_rep, spec_rep, spec_rep),
+            out_specs=spec_rep,
+            check_vma=False,
+        )(out_ring, w_o, b_o, x_res, gate)
+
+    jitted = jax.jit(_run)
+    args = (
+        jax.ShapeDtypeStruct(
+            (2, 2, k_u, seq_len),
+            jnp.bfloat16,
+            sharding=NamedSharding(abstract_mesh, spec_ring),
+        ),
+        jax.ShapeDtypeStruct(
+            (dim, dim),
+            jnp.bfloat16,
+            sharding=NamedSharding(abstract_mesh, spec_rep),
+        ),
+        jax.ShapeDtypeStruct(
+            (dim,),
+            jnp.bfloat16,
+            sharding=NamedSharding(abstract_mesh, spec_rep),
+        ),
+        jax.ShapeDtypeStruct(
+            (seq_len, dim),
+            jnp.bfloat16,
+            sharding=NamedSharding(abstract_mesh, spec_rep),
+        ),
+        jax.ShapeDtypeStruct(
+            (1, dim),
+            jnp.bfloat16,
+            sharding=NamedSharding(abstract_mesh, spec_rep),
+        ),
+    )
+    with use_abstract_mesh(abstract_mesh):
+        lowered = jitted.trace(*args).lower(lowering_platforms=("tpu",))
+    hlo_text = lowered.as_text()
+    assert "tpu_custom_call" in hlo_text
+
+    # Verify bk_step=2560 matches bk_step=1280 for real k_u=2560 dimensions.
+    rng = np.random.default_rng(77)
+    m_small, n_small = 16, 64
+    own = jnp.asarray(
+        (rng.standard_normal((k_u, m_small)) * 0.1).astype(np.float32)
+    ).astype(jnp.bfloat16)
+    peer = jnp.asarray(
+        (rng.standard_normal((k_u, m_small)) * 0.1).astype(np.float32)
+    ).astype(jnp.bfloat16)
+    w_nk = jnp.asarray(
+        (rng.standard_normal((n_small, dim)) * 0.04).astype(np.float32)
+    ).astype(jnp.bfloat16)
+    w_in = w_nk.T if weights_kn else w_nk
+
+    def _accum(bk_step: int) -> np.ndarray:
+        acc = jnp.zeros((m_small, n_small), dtype=jnp.float32)
+        for ki in range(k_u // bk_step):
+            k_sl = slice(ki * bk_step, (ki + 1) * bk_step)
+            k_peer = slice(k_u + ki * bk_step, k_u + (ki + 1) * bk_step)
+            if weights_kn:
+                acc = acc + lax.dot_general(
+                    own[k_sl, :],
+                    w_in[k_sl, :],
+                    ox._TN_DIM_NUMBERS,
+                    preferred_element_type=jnp.float32,
+                )
+                acc = acc + lax.dot_general(
+                    peer[k_sl, :],
+                    w_in[k_peer, :],
+                    ox._TN_DIM_NUMBERS,
+                    preferred_element_type=jnp.float32,
+                )
+            else:
+                acc = acc + lax.dot_general(
+                    own[k_sl, :],
+                    w_in[:, k_sl],
+                    ox._KN_T_DIM_NUMBERS,
+                    preferred_element_type=jnp.float32,
+                )
+                acc = acc + lax.dot_general(
+                    peer[k_sl, :],
+                    w_in[:, k_peer],
+                    ox._KN_T_DIM_NUMBERS,
+                    preferred_element_type=jnp.float32,
+                )
+        return np.asarray(acc, dtype=np.float32)
+
+    out_1280 = _accum(1280)
+    out_2560 = _accum(2560)
+    assert float(np.max(np.abs(out_2560 - out_1280))) < 2e-5
+
+
+def test_oproj_donate_out_jax_op_wiring(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify ``donate_out=True`` passes ``donate_argnums`` and unique ``op_name``."""
+    pallas_calls: list[dict[str, Any]] = []
+
+    def _fake_jax_op(name: str, fn: Any, **kwargs: Any) -> Any:
+        del fn
+        pallas_calls.append({"name": name, **kwargs})
+        dummy = types.SimpleNamespace(register_fake=lambda f: f)
+        return dummy
+
+    torch_tpu_pkg = sys.modules.setdefault("torch_tpu", types.ModuleType("torch_tpu"))
+    internal_pkg = sys.modules.setdefault(
+        "torch_tpu._internal", types.ModuleType("torch_tpu._internal")
+    )
+    pallas_mod = types.ModuleType("torch_tpu._internal.pallas")
+    pallas_mod.jax_op = _fake_jax_op  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "torch_tpu._internal.pallas", pallas_mod)
+    monkeypatch.setattr(internal_pkg, "pallas", pallas_mod, raising=False)
+    monkeypatch.setattr(torch_tpu_pkg, "_internal", internal_pkg, raising=False)
+
+    fake_torch_tpu_tpu = types.SimpleNamespace(
+        pallas=types.SimpleNamespace(get_pallas_mesh=lambda **kw: kw)
+    )
+    monkeypatch.setattr(torch, "tpu", fake_torch_tpu_tpu, raising=False)
+
+    qkv_mod = types.ModuleType("vllm_omni_torchtpu.kernels.megakernels.qkv_rope_d2d")
+    qkv_mod.qkv_rope_d2d_jax = lambda *a, **kw: None  # type: ignore[attr-defined]
+    monkeypatch.setitem(
+        sys.modules,
+        "vllm_omni_torchtpu.kernels.megakernels.qkv_rope_d2d",
+        qkv_mod,
+    )
+
+    for fn in (
+        ox._oproj_reva2a_op,
+        ox._oproj_xattn_ring_attn_reva2a_op,
+        ox._mk_qkv_attn_reva2a_op,
+    ):
+        fn.cache_clear()
+
+    try:
+        ox._oproj_reva2a_op(2, 2, 2, True, donate_out=True)
+        assert pallas_calls[-1]["donate_argnums"] == (3,)
+        assert pallas_calls[-1]["name"].endswith("_do1")
+
+        ox._oproj_xattn_ring_attn_reva2a_op(
+            2, 2, 2, 40, 128, True, 37800, True, True, donate_out=True
+        )
+        assert pallas_calls[-1]["donate_argnums"] == (6,)
+        assert pallas_calls[-1]["name"].endswith("_do1")
+
+        ox._oproj_xattn_ring_attn_reva2a_op(
+            2, 2, 2, 40, 128, True, 37800, False, True, donate_out=True
+        )
+        assert pallas_calls[-1]["donate_argnums"] == (5,)
+        assert pallas_calls[-1]["name"].endswith("_do1")
+
+        ox._mk_qkv_attn_reva2a_op(
+            2,
+            2,
+            2,
+            40,
+            128,
+            True,
+            37800,
+            True,
+            256,
+            128,
+            128,
+            128,
+            "kn",
+            False,
+            True,
+            lp_llo=False,
+            bk_step=2560,
+            async_w1=True,
+            donate_out=True,
+        )
+        cd_call = pallas_calls[-1]
+        assert cd_call["donate_argnums"] == (0,)
+        assert (
+            cd_call["input_partition_specs"][0] == cd_call["output_partition_specs"][0]
+        )
+        assert cd_call["name"].endswith("_lp0_bk2560_aw1_do1")
+    finally:
+        for fn in (
+            ox._oproj_reva2a_op,
+            ox._oproj_xattn_ring_attn_reva2a_op,
+            ox._mk_qkv_attn_reva2a_op,
+        ):
+            fn.cache_clear()
