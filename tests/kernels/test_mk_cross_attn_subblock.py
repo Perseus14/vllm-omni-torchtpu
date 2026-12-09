@@ -1079,3 +1079,218 @@ def test_cross_attn_subblock_pack_kn_replace_and_inference_mode(
             atol=1e-2,
             rtol=1e-2,
         )
+
+
+def _xattn_rel_l2(a: np.ndarray, b: np.ndarray) -> float:
+    denom = float(np.linalg.norm(b.ravel()))
+    return float(np.linalg.norm((a - b).ravel())) / max(denom, 1e-12)
+
+
+def test_xattn_tuned_compiler_params_and_bq_selection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vllm_omni_torchtpu.kernels.diffusion_attention import cross_attention
+
+    assert cross_attention.select_cross_attn_bq(18944, 512, 128) == 9472
+    assert cross_attention.select_cross_attn_bq(18944, 512, 128, max_bq=4736) == 4736
+
+    captured: list[dict[str, Any]] = []
+
+    def _fake_pallas_call(_fn: Any, **kwargs: Any) -> Any:
+        captured.append(
+            {
+                "grid": kwargs["grid_spec"].grid,
+                "compiler_params": kwargs["compiler_params"],
+            }
+        )
+        return lambda *args: jnp.zeros((40, 128, 18944), dtype=jnp.bfloat16)
+
+    monkeypatch.setattr(cross_attention.pl, "pallas_call", _fake_pallas_call)
+    q_raw = jnp.zeros((1, 18944, 5120), dtype=jnp.bfloat16)
+    k = jnp.zeros((1, 40, 512, 128), dtype=jnp.bfloat16)
+    v = jnp.zeros((1, 40, 512, 128), dtype=jnp.bfloat16)
+    gamma = jnp.ones((5120,), dtype=jnp.float32)
+    inv_rms = jnp.ones((1, 18944), dtype=jnp.float32)
+
+    cross_attention.fused_cross_attn_q_norm(
+        q_raw, k, v, gamma, inv_rms, kv_head_major=True, interpret=False
+    )
+    assert captured[-1]["grid"] == (40, 2)
+    cp0 = captured[-1]["compiler_params"]
+    assert cp0.vmem_limit_bytes == 38 * 1024 * 1024
+    assert dict(cp0.flags) == {"XLA_TPU_FORCE_LP_LLO_SCHEDULER": True}
+
+    monkeypatch.setenv(cross_attention.WAN_XATTN_TUNED_ENV, "1")
+    cross_attention.fused_cross_attn_q_norm(
+        q_raw, k, v, gamma, inv_rms, kv_head_major=True, interpret=False
+    )
+    assert captured[-1]["grid"] == (40, 4)
+    cp1 = captured[-1]["compiler_params"]
+    assert cp1.vmem_limit_bytes == 59 * 1024 * 1024
+    assert dict(cp1.flags) == {"XLA_TPU_FORCE_LP_LLO_SCHEDULER": False}
+
+    monkeypatch.setenv(cross_attention.WAN_XATTN_BQ_ENV, "9472")
+    cross_attention.fused_cross_attn_q_norm(
+        q_raw, k, v, gamma, inv_rms, kv_head_major=True, interpret=False
+    )
+    assert captured[-1]["grid"] == (40, 2)
+    cp2 = captured[-1]["compiler_params"]
+    assert cp2.vmem_limit_bytes == 59 * 1024 * 1024
+    assert dict(cp2.flags) == {"XLA_TPU_FORCE_LP_LLO_SCHEDULER": False}
+
+
+def test_xattn_tuned_numerical_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+    from vllm_omni_torchtpu.kernels.diffusion_attention import cross_attention
+
+    rng = np.random.default_rng(13)
+    q_raw = jnp.asarray(rng.standard_normal((1, 512, 512)) * 0.3, dtype=jnp.bfloat16)
+    k = jnp.asarray(rng.standard_normal((1, 4, 64, 128)) * 0.3, dtype=jnp.bfloat16)
+    v = jnp.asarray(rng.standard_normal((1, 4, 64, 128)) * 0.3, dtype=jnp.bfloat16)
+    gamma = jnp.asarray(np.ones(512, dtype=np.float32) * (LOG2_E / math.sqrt(128)))
+    inv_rms = jnp.asarray(np.full((1, 512), 1.0, dtype=np.float32), dtype=jnp.float32)
+
+    ref = np.asarray(
+        cross_attention.fused_cross_attn_q_norm(
+            q_raw, k, v, gamma, inv_rms, kv_head_major=True, interpret=True
+        ),
+        dtype=np.float32,
+    )
+    monkeypatch.setenv(cross_attention.WAN_XATTN_TUNED_ENV, "1")
+    monkeypatch.setenv(cross_attention.WAN_XATTN_BQ_ENV, "256")
+    cand = np.asarray(
+        cross_attention.fused_cross_attn_q_norm(
+            q_raw, k, v, gamma, inv_rms, kv_head_major=True, interpret=True
+        ),
+        dtype=np.float32,
+    )
+    assert _xattn_rel_l2(cand, ref) < 1e-4
+
+
+@pytest.mark.parametrize("has_bias", [True, False])
+def test_cross_attn_subblock_fuse_ln2_q_and_tuned_parity(
+    has_bias: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    torch.manual_seed(17)
+    batch, sq, skv, nh, hd = 1, 256, 32, 12, 128
+    dim = nh * hd  # 1536 -> mouter_norm_q uses bn=512 (3 chunks, snake + ci>0).
+    scale = 1.0 / math.sqrt(hd)
+
+    x = (torch.randn(batch, sq, dim) * 0.4).to(torch.bfloat16)
+    ln2_w = (torch.ones(dim) + torch.randn(dim) * 0.1).to(torch.bfloat16)
+    ln2_b = (torch.randn(dim) * 0.05).to(torch.bfloat16)
+    w_q_nk = (torch.randn(dim, dim) * (1.0 / math.sqrt(dim))).to(torch.bfloat16)
+    w_o2_nk = (torch.randn(dim, dim) * (1.0 / math.sqrt(dim))).to(torch.bfloat16)
+    b_q = (torch.randn(dim) * 0.05).to(torch.bfloat16) if has_bias else None
+    b_o2 = (torch.randn(dim) * 0.05).to(torch.bfloat16) if has_bias else None
+    k_hm = (torch.randn(batch, nh, skv, hd) * 0.4).to(torch.bfloat16)
+    v_hm = (torch.randn(batch, nh, skv, hd) * 0.4).to(torch.bfloat16)
+    norm_q_w = (torch.ones(dim) + torch.randn(dim) * 0.1).to(torch.bfloat16)
+
+    def _to_jnp(t: torch.Tensor) -> jax.Array:
+        return jnp.asarray(t.float().numpy()).astype(jnp.bfloat16)
+
+    w_q_kn = _to_jnp(w_q_nk.t().contiguous())
+    w_o2_kn = _to_jnp(w_o2_nk.t().contiguous())
+    gamma_scale = jnp.asarray(norm_q_w.float().numpy(), dtype=jnp.float32) * (
+        scale * LOG2_E
+    )
+
+    ref_sub = np.asarray(
+        cross_attn_subblock.cross_attn_subblock_bshd(
+            _to_jnp(x),
+            _to_jnp(ln2_w),
+            _to_jnp(ln2_b),
+            w_q_kn,
+            _to_jnp(b_q) if b_q is not None else None,
+            _to_jnp(k_hm),
+            _to_jnp(v_hm),
+            gamma_scale,
+            w_o2_kn,
+            _to_jnp(b_o2) if b_o2 is not None else None,
+            q_kn=True,
+            o2_kn=True,
+            kv_head_major=True,
+            ln2_mode="pallas",
+            fuse_ln2_q=False,
+            xattn_tuned=False,
+            interpret=True,
+        ),
+        dtype=np.float32,
+    )
+
+    monkeypatch.setenv(cross_attn_subblock.WAN_XATTN_FUSE_LN2_Q_ENV, "1")
+    monkeypatch.setenv("VLLM_OMNI_TPU_WAN_XATTN_TUNED", "1")
+    cand = np.asarray(
+        cross_attn_subblock.cross_attn_subblock_bshd(
+            _to_jnp(x),
+            _to_jnp(ln2_w),
+            _to_jnp(ln2_b),
+            w_q_kn,
+            _to_jnp(b_q) if b_q is not None else None,
+            _to_jnp(k_hm),
+            _to_jnp(v_hm),
+            gamma_scale,
+            w_o2_kn,
+            _to_jnp(b_o2) if b_o2 is not None else None,
+            q_kn=True,
+            o2_kn=True,
+            kv_head_major=True,
+            ln2_mode="pallas",
+            interpret=True,
+        ),
+        dtype=np.float32,
+    )
+    assert _xattn_rel_l2(cand, ref_sub) < 5e-4
+
+    ref_pt = _ref_cross_attn_subblock(
+        x,
+        ln2_w,
+        ln2_b,
+        w_q_nk,
+        b_q,
+        k_hm,
+        v_hm,
+        norm_q_w,
+        w_o2_nk,
+        b_o2,
+        scale=scale,
+    )
+    assert float(np.abs(cand - ref_pt).max()) < 2.5e-2
+    assert float(np.abs(cand - ref_pt).mean()) < 1.5e-3
+
+
+def test_cross_attn_subblock_op_cache_key_includes_p15_flags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_names: list[str] = []
+
+    def _stub_jax_op(name: str, fn: Any) -> Any:
+        seen_names.append(name)
+
+        def _runner(*args: Any) -> Any:
+            return fn(*args)
+
+        _runner.register_fake = lambda f: f
+        return _runner
+
+    monkeypatch.setattr(
+        cross_attn_subblock,
+        "_get_torch_pallas",
+        lambda: SimpleNamespace(jax_op=_stub_jax_op),
+    )
+    cross_attn_subblock._cross_attn_subblock_op.cache_clear()
+    for fuse in (False, True):
+        for tuned in (False, True):
+            cross_attn_subblock._cross_attn_subblock_op(
+                q_kn=True,
+                o2_kn=True,
+                has_b_q=True,
+                has_b_o2=True,
+                kv_head_major=True,
+                ln2_mode="pallas",
+                ln_eps_bits=cross_attn_subblock._float_bits(1e-6),
+                q_eps_bits=cross_attn_subblock._float_bits(1e-6),
+                fuse_ln2_q=fuse,
+                xattn_tuned=tuned,
+            )
+    assert len(set(seen_names)) == 4

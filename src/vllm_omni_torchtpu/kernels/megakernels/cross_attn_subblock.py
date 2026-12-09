@@ -44,12 +44,18 @@ import jax
 import jax.numpy as jnp
 import torch
 from jax import lax
+from jax.experimental import pallas as pl
+from jax.experimental.layout import Layout, with_layout_constraint
+from jax.experimental.pallas import tpu as pltpu
 from vllm_torchtpu.envs import env_bool
 from vllm_torchtpu.logger import init_logger
 
+from vllm_omni_torchtpu.kernels.diffusion_attention.block_sizes import detect_spec
 from vllm_omni_torchtpu.kernels.diffusion_attention.cross_attention import (
+    TUNED_VMEM_LIMIT_BYTES,
     fused_cross_attn_q_norm,
     supports_fused_cross_attn_shapes,
+    wan_xattn_tuned_enabled,
 )
 from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import LOG2_E
 from vllm_omni_torchtpu.kernels.megakernels import wan_kn_tile_pack
@@ -60,6 +66,10 @@ WAN_MK_CROSS_ATTN_ENV = "VLLM_OMNI_TPU_WAN_MK_CROSS_ATTN"
 WAN_MK_CROSS_ATTN_LN2_MODE_ENV = "VLLM_OMNI_TPU_WAN_MK_CROSS_ATTN_LN2_MODE"
 WAN_MK_CROSS_ATTN_PACK_KN_ENV = "VLLM_OMNI_TPU_WAN_MK_CROSS_ATTN_PACK_KN"
 WAN_MK_CROSS_ATTN_REPLACE_ENV = "VLLM_OMNI_TPU_WAN_MK_CROSS_ATTN_REPLACE_WEIGHTS"
+WAN_XATTN_FUSE_LN2_Q_ENV = "VLLM_OMNI_TPU_WAN_XATTN_FUSE_LN2_Q"
+
+_NUM_SUBLANES = 8
+_NUM_LANES = 128
 
 _VALID_LN2_MODES = frozenset({"jax", "jax_fenced", "pallas"})
 _PATCHED = "_tpu_wan_mk_cross_attn_patched"
@@ -96,6 +106,177 @@ def _replace_weights_requested() -> bool:
     return bool(env_bool(WAN_MK_CROSS_ATTN_REPLACE_ENV, True)())
 
 
+def wan_xattn_fuse_ln2_q_enabled() -> bool:
+    """Return whether ``VLLM_OMNI_TPU_WAN_XATTN_FUSE_LN2_Q=1`` is active."""
+    return bool(env_bool(WAN_XATTN_FUSE_LN2_Q_ENV, False)())
+
+
+def _choose_mouter_q_tiling(
+    q_len: int, dim: int, inner_dim: int
+) -> tuple[int, int, int, int, int] | None:
+    """Return ``(bm, bn, bk, sub_n, norm_rows)`` for ``mouter_norm_q``, or ``None``."""
+    if dim % _NUM_LANES != 0 or inner_dim % 256 != 0 or q_len % _NUM_LANES != 0:
+        return None
+    bm = next((c for c in (512, 256, 128) if q_len % c == 0), None)
+    bn = next((c for c in (1024, 512, 256) if inner_dim % c == 0), None)
+    bk = next((c for c in (1024, 512, 256, 128) if dim % c == 0), None)
+    if bm is None or bn is None or bk is None:
+        return None
+    sub_n = 512 if bn % 512 == 0 else 256
+    norm_rows = 16 if bm % 16 == 0 else _NUM_SUBLANES
+    return bm, bn, bk, sub_n, norm_rows
+
+
+def _mouter_norm_q_kernel(
+    x_ref: Any,
+    w_ref: Any,
+    b_ref: Any,
+    ln_w_ref: Any,
+    ln_b_ref: Any,
+    q_out_ref: Any,
+    xn_vmem: Any,
+    *,
+    bm: int,
+    bn: int,
+    dim: int,
+    bk: int,
+    sub_n: int,
+    norm_rows: int,
+    ln_eps: float,
+    has_bias: bool,
+) -> None:
+    """M-outer fused 1-pass ``LN2 -> to_q`` kernel (reuses ``xn_vmem``)."""
+    ci = pl.program_id(1)
+    inv_d = jnp.float32(1.0 / dim)
+    n_k = dim // bk
+
+    def _do_norm() -> None:
+        w_row = ln_w_ref[0:1, :]
+        b_row = ln_b_ref[0:1, :]
+        for r0 in range(0, bm, norm_rows):
+            sl = slice(r0, r0 + norm_rows)
+            xf = x_ref[sl, :].astype(jnp.float32)
+            mean = jnp.sum(xf, axis=1, keepdims=True) * inv_d
+            ex2 = jnp.sum(xf * xf, axis=1, keepdims=True) * inv_d
+            var = jnp.maximum(ex2 - mean * mean, jnp.float32(0.0))
+            rstd = lax.rsqrt(var + jnp.float32(ln_eps))
+            xn_vmem[sl, :] = ((xf - mean) * rstd * w_row + b_row).astype(jnp.bfloat16)
+
+    def _dot_body() -> None:
+        for sn in range(0, bn, sub_n):
+            acc = lax.dot(
+                xn_vmem[:, 0:bk],
+                w_ref[0:bk, sn : sn + sub_n],
+                preferred_element_type=jnp.float32,
+            )
+            for ki in range(1, n_k):
+                k_sl = slice(ki * bk, (ki + 1) * bk)
+                acc = acc + lax.dot(
+                    xn_vmem[:, k_sl],
+                    w_ref[k_sl, sn : sn + sub_n],
+                    preferred_element_type=jnp.float32,
+                )
+            q_tile = acc.astype(jnp.bfloat16)
+            if has_bias:
+                q_tile = q_tile + b_ref[0:1, sn : sn + sub_n].astype(jnp.bfloat16)
+            q_out_ref[:, sn : sn + sub_n] = q_tile
+
+    @pl.when(ci > 0)
+    def _steady() -> None:
+        _dot_body()
+
+    @pl.when(ci == 0)
+    def _first() -> None:
+        _do_norm()
+        _dot_body()
+
+
+def _mouter_norm_q_bshd(
+    x: jax.Array,
+    ln2_w: jax.Array,
+    ln2_b: jax.Array,
+    w_q_kn: jax.Array,
+    b_q: jax.Array | None,
+    *,
+    ln_eps: float,
+    tiling: tuple[int, int, int, int, int],
+    interpret: bool = False,
+) -> jax.Array:
+    """Fused 1-pass ``LN2 + to_q`` avoiding the 388 MB ``h_norm`` HBM roundtrip."""
+    batch, q_len, dim = x.shape
+    inner_dim = w_q_kn.shape[1]
+    bm, bn, bk, sub_n, norm_rows = tiling
+    n_m = q_len // bm
+    n_chunks = inner_dim // bn
+
+    if not interpret:
+        x = with_layout_constraint(x, Layout((0, 1, 2)))
+
+    ln_w_8 = jnp.broadcast_to(
+        ln2_w.reshape(1, dim).astype(jnp.float32), (_NUM_SUBLANES, dim)
+    )
+    ln_b_8 = jnp.broadcast_to(
+        ln2_b.reshape(1, dim).astype(jnp.float32), (_NUM_SUBLANES, dim)
+    )
+    if b_q is not None:
+        b_q_8 = jnp.broadcast_to(
+            b_q.reshape(1, inner_dim).astype(jnp.float32), (_NUM_SUBLANES, inner_dim)
+        )
+    else:
+        b_q_8 = jnp.zeros((_NUM_SUBLANES, inner_dim), dtype=jnp.float32)
+
+    def _ci_map(mi: Any, ci: Any) -> Any:
+        return jnp.where((mi & 1) == 0, ci, (n_chunks - 1) - ci)
+
+    cparams_kw: dict[str, Any] = {"dimension_semantics": ("arbitrary", "arbitrary")}
+    if not interpret:
+        spec = detect_spec()
+        if spec.vmem_bytes >= TUNED_VMEM_LIMIT_BYTES:
+            cparams_kw["vmem_limit_bytes"] = TUNED_VMEM_LIMIT_BYTES
+        cparams_kw["disable_bounds_checks"] = True
+        cparams_kw["skip_device_barrier"] = True
+        cparams_kw["flags"] = {"XLA_TPU_FORCE_LP_LLO_SCHEDULER": False}
+    cparams = pltpu.CompilerParams(**cparams_kw)
+
+    def _run_2d(x_2d: jax.Array) -> jax.Array:
+        return pl.pallas_call(
+            functools.partial(
+                _mouter_norm_q_kernel,
+                bm=bm,
+                bn=bn,
+                dim=dim,
+                bk=bk,
+                sub_n=sub_n,
+                norm_rows=norm_rows,
+                ln_eps=ln_eps,
+                has_bias=b_q is not None,
+            ),
+            out_shape=jax.ShapeDtypeStruct((q_len, inner_dim), x.dtype),
+            grid=(n_m, n_chunks),
+            in_specs=[
+                pl.BlockSpec((bm, dim), lambda mi, ci: (mi, 0)),
+                pl.BlockSpec(
+                    (dim, bn),
+                    lambda mi, ci: (0, _ci_map(mi, ci)),
+                    pipeline_mode=pl.Buffered(2),
+                ),
+                pl.BlockSpec((_NUM_SUBLANES, bn), lambda mi, ci: (0, _ci_map(mi, ci))),
+                pl.BlockSpec((_NUM_SUBLANES, dim), lambda mi, ci: (0, 0)),
+                pl.BlockSpec((_NUM_SUBLANES, dim), lambda mi, ci: (0, 0)),
+            ],
+            out_specs=pl.BlockSpec((bm, bn), lambda mi, ci: (mi, _ci_map(mi, ci))),
+            scratch_shapes=[pltpu.VMEM((bm, dim), x.dtype)],
+            compiler_params=cparams,
+            interpret=interpret,
+            name="wan_xattn_mouter_norm_q",
+        )(x_2d, w_q_kn, b_q_8, ln_w_8, ln_b_8)
+
+    q_raw = _run_2d(x[0])[None] if batch == 1 else jax.vmap(_run_2d)(x)
+    if not interpret:
+        q_raw = with_layout_constraint(q_raw, Layout((0, 1, 2)))
+    return q_raw
+
+
 def _pad_q_len(q_len: int) -> int | None:
     """Return 128-aligned query length, padding only for ``q_len >= 512``."""
     if q_len < 128:
@@ -125,6 +306,8 @@ def cross_attn_subblock_bshd(
     o2_kn: bool = False,
     kv_head_major: bool = True,
     ln2_mode: str = "jax",
+    fuse_ln2_q: bool | None = None,
+    xattn_tuned: bool | None = None,
     interpret: bool = False,
 ) -> jax.Array:
     """Pure-JAX ``norm2 -> to_q -> norm_q + cross_attn -> to_out2 + residual2``.
@@ -141,41 +324,61 @@ def cross_attn_subblock_bshd(
     if pad_q:
         x = jnp.pad(x, ((0, 0), (0, pad_q), (0, 0)))
 
-    if ln2_mode == "pallas":
-        from vllm_omni_torchtpu.kernels.wan_norm_adaln import wan_layer_norm_adaln
-
-        h_norm = wan_layer_norm_adaln(
+    eff_fuse_ln2_q = (
+        wan_xattn_fuse_ln2_q_enabled() if fuse_ln2_q is None else bool(fuse_ln2_q)
+    )
+    mouter_tiling = (
+        _choose_mouter_q_tiling(int(x.shape[1]), int(x.shape[2]), int(w_q.shape[1]))
+        if (eff_fuse_ln2_q and q_kn)
+        else None
+    )
+    if mouter_tiling is not None:
+        q_raw = _mouter_norm_q_bshd(
             x,
             ln2_w,
             ln2_b,
-            eps=ln_eps,
-            has_adaln=False,
+            w_q,
+            b_q,
+            ln_eps=ln_eps,
+            tiling=mouter_tiling,
             interpret=interpret,
         )
     else:
-        xf = x.astype(jnp.float32)
-        inv_dim = jnp.float32(1.0 / xf.shape[-1])
-        mean = jnp.sum(xf, axis=-1, keepdims=True) * inv_dim
-        diff = xf - mean
-        var = jnp.sum(diff * diff, axis=-1, keepdims=True) * inv_dim
-        inv_std = lax.rsqrt(var + jnp.float32(ln_eps))
-        normed = diff * inv_std
-        h_norm = (
-            normed * ln2_w.astype(jnp.float32)[None, None, :]
-            + ln2_b.astype(jnp.float32)[None, None, :]
-        ).astype(x.dtype)
-        if ln2_mode == "jax_fenced":
-            h_norm = lax.optimization_barrier(h_norm)
+        if ln2_mode == "pallas":
+            from vllm_omni_torchtpu.kernels.wan_norm_adaln import wan_layer_norm_adaln
 
-    q_contract = ((2,), (0,)) if q_kn else ((2,), (1,))
-    q_raw = lax.dot_general(
-        h_norm,
-        w_q,
-        (q_contract, ((), ())),
-        preferred_element_type=jnp.bfloat16,
-    )
-    if b_q is not None:
-        q_raw = q_raw + b_q.astype(jnp.bfloat16)[None, None, :]
+            h_norm = wan_layer_norm_adaln(
+                x,
+                ln2_w,
+                ln2_b,
+                eps=ln_eps,
+                has_adaln=False,
+                interpret=interpret,
+            )
+        else:
+            xf = x.astype(jnp.float32)
+            inv_dim = jnp.float32(1.0 / xf.shape[-1])
+            mean = jnp.sum(xf, axis=-1, keepdims=True) * inv_dim
+            diff = xf - mean
+            var = jnp.sum(diff * diff, axis=-1, keepdims=True) * inv_dim
+            inv_std = lax.rsqrt(var + jnp.float32(ln_eps))
+            normed = diff * inv_std
+            h_norm = (
+                normed * ln2_w.astype(jnp.float32)[None, None, :]
+                + ln2_b.astype(jnp.float32)[None, None, :]
+            ).astype(x.dtype)
+            if ln2_mode == "jax_fenced":
+                h_norm = lax.optimization_barrier(h_norm)
+
+        q_contract = ((2,), (0,)) if q_kn else ((2,), (1,))
+        q_raw = lax.dot_general(
+            h_norm,
+            w_q,
+            (q_contract, ((), ())),
+            preferred_element_type=jnp.bfloat16,
+        )
+        if b_q is not None:
+            q_raw = q_raw + b_q.astype(jnp.bfloat16)[None, None, :]
 
     q_f32 = q_raw.astype(jnp.float32)
     mean_sq = jnp.mean(q_f32 * q_f32, axis=-1)
@@ -189,6 +392,7 @@ def cross_attn_subblock_bshd(
         inv_rms,
         kv_head_major=kv_head_major,
         interpret=interpret,
+        tuned=xattn_tuned,
     )
 
     o_contract = ((2,), (0,)) if o2_kn else ((2,), (1,))
@@ -231,6 +435,8 @@ def _cross_attn_subblock_op(
     ln2_mode: str,
     ln_eps_bits: int,
     q_eps_bits: int,
+    fuse_ln2_q: bool = False,
+    xattn_tuned: bool = False,
 ) -> Any:
     """Build cached ``pallas.jax_op`` with explicit typed args for ``infer_schema``."""
     pallas = _get_torch_pallas()
@@ -239,7 +445,8 @@ def _cross_attn_subblock_op(
     op_name = (
         f"pallas::wan_mk_xattn_sub_{int(q_kn)}{int(o2_kn)}_"
         f"{int(has_b_q)}{int(has_b_o2)}_{int(kv_head_major)}_"
-        f"{ln2_mode}_{ln_eps_bits:08x}_{q_eps_bits:08x}"
+        f"{ln2_mode}_{int(fuse_ln2_q)}{int(xattn_tuned)}_"
+        f"{ln_eps_bits:08x}_{q_eps_bits:08x}"
     )
 
     def _run(
@@ -271,6 +478,8 @@ def _cross_attn_subblock_op(
             o2_kn=o2_kn,
             kv_head_major=kv_head_major,
             ln2_mode=ln2_mode,
+            fuse_ln2_q=fuse_ln2_q,
+            xattn_tuned=xattn_tuned,
         )
 
     if has_b_q and has_b_o2:
@@ -688,6 +897,8 @@ def maybe_run_wan_cross_attn_subblock(
         ln2_mode=ln2_mode,
         ln_eps_bits=_float_bits(float(norm2.eps)),
         q_eps_bits=_float_bits(float(attn2.norm_q.variance_epsilon)),
+        fuse_ln2_q=wan_xattn_fuse_ln2_q_enabled(),
+        xattn_tuned=wan_xattn_tuned_enabled(),
     )
 
     args: list[Any] = [hidden_states, ln2_w, ln2_b, w_q]
@@ -812,9 +1023,11 @@ def patch_wan_cross_attn_subblock() -> None:
     WanTransformerBlock.forward = _mk_cross_attn_block_forward  # type: ignore[method-assign]
     logger.info(
         "Applied TPU patch: %s (cross-attn subblock, ln2_mode=%s, pack_kn=%s, "
-        "replace_weights=%s).",
+        "replace_weights=%s, xattn_tuned=%s, fuse_ln2_q=%s).",
         WAN_MK_CROSS_ATTN_ENV,
         ln2_mode,
         _pack_kn_requested(),
         _replace_weights_requested(),
+        wan_xattn_tuned_enabled(),
+        wan_xattn_fuse_ln2_q_enabled(),
     )

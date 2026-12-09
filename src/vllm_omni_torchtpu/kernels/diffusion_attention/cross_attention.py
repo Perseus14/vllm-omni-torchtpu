@@ -29,26 +29,63 @@ downstream ``to_out`` matmul consumes it via a zero-cost bitcast.
 from __future__ import annotations
 
 import functools
+import os
 
 import jax
 import jax.numpy as jnp
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
+from vllm_torchtpu.envs import env_bool
 
 NUM_SUBLANES = 8
 NUM_LANES = 128
 MAX_SINGLE_TILE_KV_LEN = 512
 DEFAULT_VMEM_LIMIT_BYTES = 38 * 1024 * 1024
+TUNED_VMEM_LIMIT_BYTES = 59 * 1024 * 1024
+TUNED_DEFAULT_BQ = 4736
 _MAX_SCORE_TILE_BYTES = 20 * 1024 * 1024
 _MAX_ACTIVE_VMEM_BYTES = 28 * 1024 * 1024
+
+WAN_XATTN_TUNED_ENV = "VLLM_OMNI_TPU_WAN_XATTN_TUNED"
+WAN_XATTN_BQ_ENV = "VLLM_OMNI_TPU_WAN_XATTN_BQ"
+WAN_XATTN_LP_ENV = "VLLM_OMNI_TPU_WAN_XATTN_LP"
 
 _NT_DIM_NUMBERS = (((1,), (1,)), ((), ()))
 _SV_DIM_NUMBERS = (((0,), (0,)), ((), ()))
 
 
+def wan_xattn_tuned_enabled() -> bool:
+    """Return whether ``VLLM_OMNI_TPU_WAN_XATTN_TUNED=1`` is active."""
+    return bool(env_bool(WAN_XATTN_TUNED_ENV, False)())
+
+
+def _resolve_xattn_bq_env() -> int | None:
+    raw = os.environ.get(WAN_XATTN_BQ_ENV, "").strip()
+    if not raw:
+        return None
+    val = int(raw)
+    if val < NUM_LANES or val % NUM_LANES != 0:
+        raise ValueError(
+            f"{WAN_XATTN_BQ_ENV}={val} must be >= {NUM_LANES} and divisible by "
+            f"{NUM_LANES}."
+        )
+    return val
+
+
+def _resolve_xattn_lp_scheduler(tuned: bool) -> bool:
+    raw = os.environ.get(WAN_XATTN_LP_ENV, "").strip()
+    if raw:
+        return bool(env_bool(WAN_XATTN_LP_ENV, True)())
+    return not tuned
+
+
 def select_cross_attn_bq(
-    q_len: int, kv_len: int, head_dim: int = NUM_LANES
+    q_len: int,
+    kv_len: int,
+    head_dim: int = NUM_LANES,
+    *,
+    max_bq: int | None = None,
 ) -> int | None:
     """Return largest Mosaic-aligned query tile ``bq`` dividing ``q_len``.
 
@@ -57,7 +94,14 @@ def select_cross_attn_bq(
     """
     if q_len < NUM_LANES or q_len % NUM_LANES != 0 or kv_len <= 0:
         return None
-    for bq in range(q_len, NUM_LANES - 1, -NUM_LANES):
+    start_bq = q_len
+    if max_bq is not None:
+        if max_bq < NUM_LANES or max_bq % NUM_LANES != 0:
+            raise ValueError(
+                f"max_bq={max_bq} must be >= {NUM_LANES} and divisible by {NUM_LANES}."
+            )
+        start_bq = min(q_len, max_bq)
+    for bq in range(start_bq, NUM_LANES - 1, -NUM_LANES):
         if q_len % bq != 0:
             continue
         score_bytes = kv_len * bq * 4
@@ -93,11 +137,16 @@ def supports_fused_cross_attn_shapes(
 
 
 def _resolve_vmem_limit_bytes(
-    vmem_limit_bytes: int | None, interpret: bool
+    vmem_limit_bytes: int | None,
+    interpret: bool,
+    *,
+    tuned: bool = False,
 ) -> int | None:
     if interpret:
         return None
-    return DEFAULT_VMEM_LIMIT_BYTES if vmem_limit_bytes is None else vmem_limit_bytes
+    if vmem_limit_bytes is not None:
+        return vmem_limit_bytes
+    return TUNED_VMEM_LIMIT_BYTES if tuned else DEFAULT_VMEM_LIMIT_BYTES
 
 
 def _cross_attn_kernel_body(
@@ -151,6 +200,7 @@ def _run_single_batch(
     bq: int,
     interpret: bool,
     vmem_limit: int | None,
+    lp_scheduler: bool = True,
 ) -> jax.Array:
     inner_dim = num_heads * head_dim
     heads_per_kv = num_heads // num_kv_heads
@@ -165,7 +215,7 @@ def _run_single_batch(
         "vmem_limit_bytes": vmem_limit,
     }
     if not interpret:
-        compiler_kwargs["flags"] = {"XLA_TPU_FORCE_LP_LLO_SCHEDULER": True}
+        compiler_kwargs["flags"] = {"XLA_TPU_FORCE_LP_LLO_SCHEDULER": lp_scheduler}
         compiler_kwargs["disable_bounds_checks"] = True
         compiler_kwargs["skip_device_barrier"] = True
 
@@ -212,6 +262,9 @@ def fused_cross_attn_q_norm(
     kv_head_major: bool = False,
     interpret: bool = False,
     vmem_limit_bytes: int | None = None,
+    tuned: bool | None = None,
+    bq_override: int | None = None,
+    lp_scheduler: bool | None = None,
 ) -> jax.Array:
     """Compute cross-attention with inline Q RMSNorm from raw ``to_q`` output.
 
@@ -225,6 +278,10 @@ def fused_cross_attn_q_norm(
         kv_head_major: Whether ``k`` and ``v`` are already ``(B_kv, H_kv, S_kv, D)``.
         interpret: Run Pallas in CPU interpret mode for unit tests.
         vmem_limit_bytes: Optional Pallas scoped VMEM limit override.
+        tuned: Override ``VLLM_OMNI_TPU_WAN_XATTN_TUNED`` (59 MiB VMEM,
+            ``bq <= 4736``, ``XLA_TPU_FORCE_LP_LLO_SCHEDULER=False``).
+        bq_override: Optional query tile override (must be a multiple of 128).
+        lp_scheduler: Optional ``XLA_TPU_FORCE_LP_LLO_SCHEDULER`` override.
 
     Returns:
         ``(B, S_q, H * D)`` bfloat16 attention output before ``to_out``.
@@ -265,9 +322,20 @@ def fused_cross_attn_q_norm(
             f"kv=({batch_kv}, {kv_len}, {num_kv_heads}, {head_dim})."
         )
 
-    bq = select_cross_attn_bq(q_len, kv_len, head_dim)
+    eff_tuned = wan_xattn_tuned_enabled() if tuned is None else bool(tuned)
+    eff_bq_cap = bq_override if bq_override is not None else _resolve_xattn_bq_env()
+    if eff_bq_cap is None and eff_tuned:
+        eff_bq_cap = TUNED_DEFAULT_BQ
+    bq = select_cross_attn_bq(q_len, kv_len, head_dim, max_bq=eff_bq_cap)
+    if bq is None:
+        bq = select_cross_attn_bq(q_len, kv_len, head_dim)
     assert bq is not None
-    vmem_limit = _resolve_vmem_limit_bytes(vmem_limit_bytes, interpret)
+    vmem_limit = _resolve_vmem_limit_bytes(vmem_limit_bytes, interpret, tuned=eff_tuned)
+    eff_lp = (
+        _resolve_xattn_lp_scheduler(eff_tuned)
+        if lp_scheduler is None
+        else bool(lp_scheduler)
+    )
     gamma_8 = jnp.broadcast_to(
         gamma_scale.astype(jnp.float32)[None, :], (NUM_SUBLANES, inner_dim)
     )
@@ -285,6 +353,7 @@ def fused_cross_attn_q_norm(
         bq=bq,
         interpret=interpret,
         vmem_limit=vmem_limit,
+        lp_scheduler=eff_lp,
     )
     if batch == 1:
         return fn(q_raw[0], k_hm[0], v_hm[0], gamma_8, inv_3d[0])[None, :, :]

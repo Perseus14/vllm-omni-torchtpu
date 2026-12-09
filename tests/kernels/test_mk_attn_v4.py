@@ -31,11 +31,17 @@ from jax.sharding import PartitionSpec as P
 from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import BlockSizes
 from vllm_omni_torchtpu.kernels.megakernels.attn_v4 import (
     ATTN_V4_BLOCK_KV_ENV,
+    ATTN_V4_MASK_SCORES_ENV,
+    ATTN_V4_SW_PIPE_ENV,
+    ATTN_V4_UNROLL_ENV,
     _maybe_override_block_kv,
     _plan_inline_tail,
+    _resolve_sw_pipe_split,
+    _resolve_v4_config,
     _V4KernelConfig,
     attn_v4_enabled,
     compute_per_tile_mk_uly_split,
+    persistent_ring_flash_attention_uly_split_v4,
     ring_fixed_m_operands_from_stats,
     ring_flash_attention_uly_split_v4,
 )
@@ -1057,3 +1063,189 @@ def test_v4_branch0_non_persistent_fallback(monkeypatch):
     diff_pt = np.abs(np.asarray(ref, np.float32) - np.asarray(cand_pt, np.float32))
     assert float(diff_pt.mean()) < 1e-4
     assert float(diff_pt.max()) < 2e-2
+
+
+def _rel_l2(a: np.ndarray, b: np.ndarray) -> float:
+    denom = float(np.linalg.norm(b.ravel()))
+    return float(np.linalg.norm((a - b).ravel())) / max(denom, 1e-12)
+
+
+def test_v4_p14_config_and_sw_pipe_split(monkeypatch):
+    assert _resolve_sw_pipe_split(2304) == (1280, 1024)
+    assert _resolve_sw_pipe_split(2048) == (1024, 1024)
+    assert _resolve_sw_pipe_split(2560) == (1280, 1280)
+    assert _resolve_sw_pipe_split(512) == (256, 256)
+    assert _resolve_sw_pipe_split(128) is None
+
+    bs = BlockSizes(4736, 2304)
+    cfg_default = _resolve_v4_config(bs)
+    assert cfg_default.sw_pipe is False
+    assert cfg_default.kv_unroll == 1
+    assert cfg_default.mask_scores is False
+
+    monkeypatch.setenv(ATTN_V4_SW_PIPE_ENV, "1")
+    monkeypatch.setenv(ATTN_V4_UNROLL_ENV, "2")
+    monkeypatch.setenv(ATTN_V4_MASK_SCORES_ENV, "1")
+    cfg_on = _resolve_v4_config(bs)
+    assert cfg_on.sw_pipe is True
+    assert cfg_on.kv_unroll == 2
+    assert cfg_on.mask_scores is True
+
+
+@pytest.mark.parametrize(
+    ("sw_pipe", "kv_unroll", "mask_scores", "kv_seq_len"),
+    [
+        (True, 1, False, KV_SEQ_LEN),
+        (False, 2, False, KV_SEQ_LEN),
+        (False, 1, True, S_LOCAL * ULY - 85),
+        (True, 2, True, S_LOCAL * ULY - 85),
+    ],
+)
+def test_v4_p14_sw_pipe_unroll_mask_scores_parity(
+    sw_pipe: bool,
+    kv_unroll: int,
+    mask_scores: bool,
+    kv_seq_len: int,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    q, k, v = _make_qkv(heads=2, seed=53)
+    ref_base = np.asarray(
+        _run_3d(
+            lambda qi, ki, vi: ring_flash_attention_uly_split_v4(
+                qi[0, 0],
+                ki[0, 0],
+                vi[0, 0],
+                uly_size=ULY,
+                ring_axis="ring",
+                uly_axis="uly",
+                kv_seq_len=kv_seq_len,
+                zero_q_pad=True,
+                block_q_override=512,
+                rev_d2d=False,
+                interpret=pltpu.InterpretParams(detect_races=False),
+            )[None, None],
+            q,
+            k,
+            v,
+        ),
+        np.float32,
+    )
+
+    if sw_pipe:
+        monkeypatch.setenv(ATTN_V4_SW_PIPE_ENV, "1")
+    if kv_unroll > 1:
+        monkeypatch.setenv(ATTN_V4_UNROLL_ENV, str(kv_unroll))
+    if mask_scores:
+        monkeypatch.setenv(ATTN_V4_MASK_SCORES_ENV, "1")
+
+    ip = pltpu.InterpretParams(detect_races=(kv_seq_len == KV_SEQ_LEN))
+    cand = np.asarray(
+        _run_3d(
+            lambda qi, ki, vi: ring_flash_attention_uly_split_v4(
+                qi[0, 0],
+                ki[0, 0],
+                vi[0, 0],
+                uly_size=ULY,
+                ring_axis="ring",
+                uly_axis="uly",
+                kv_seq_len=kv_seq_len,
+                zero_q_pad=True,
+                block_q_override=512,
+                rev_d2d=False,
+                interpret=ip,
+            )[None, None],
+            q,
+            k,
+            v,
+        ),
+        np.float32,
+    )
+    assert _rel_l2(cand, ref_base) < 1e-4
+
+    # Also verify non-8-aligned tail with MASK_SCORES=1 in hybrid online path.
+    if mask_scores and not sw_pipe and kv_unroll == 1:
+        qo, ko, vo = _make_qkv(heads=2, outlier_heads=(1,), seed=59)
+        ref_onl = np.asarray(
+            _run_3d(
+                lambda qi, ki, vi: ring_flash_attention_uly_split_v4(
+                    qi[0, 0],
+                    ki[0, 0],
+                    vi[0, 0],
+                    uly_size=ULY,
+                    ring_axis="ring",
+                    uly_axis="uly",
+                    kv_seq_len=kv_seq_len,
+                    zero_q_pad=True,
+                    block_q_override=512,
+                    persistent_branch0=True,
+                    rev_d2d=False,
+                    interpret=ip,
+                    v4_config=_resolve_v4_config(
+                        BlockSizes(512, 2048), mask_scores=False
+                    ),
+                )[None, None],
+                qo,
+                ko,
+                vo,
+            ),
+            np.float32,
+        )
+        cand_onl = np.asarray(
+            _run_3d(
+                lambda qi, ki, vi: ring_flash_attention_uly_split_v4(
+                    qi[0, 0],
+                    ki[0, 0],
+                    vi[0, 0],
+                    uly_size=ULY,
+                    ring_axis="ring",
+                    uly_axis="uly",
+                    kv_seq_len=kv_seq_len,
+                    zero_q_pad=True,
+                    block_q_override=512,
+                    persistent_branch0=True,
+                    rev_d2d=False,
+                    interpret=ip,
+                )[None, None],
+                qo,
+                ko,
+                vo,
+            ),
+            np.float32,
+        )
+        assert _rel_l2(cand_onl, ref_onl) < 1e-4
+
+
+def test_v4_p14_sw_pipe_2304_split_parity(monkeypatch):
+    """Explicitly test the asymmetric (1280, 1024) SW_PIPE split at bkv=2304."""
+    s_loc_2304 = 2304
+    q, k, v = _make_qkv(heads=2, s_local=s_loc_2304, seed=61)
+    ip = pltpu.InterpretParams(detect_races=False)
+    bs_2304 = BlockSizes(256, 2304)
+    score_scale = 1.0 / math.sqrt(D) * math.log2(math.e)
+
+    def _run_2304(qi, ki, vi):
+        mk = jnp.stack([jnp.full((2,), 50.0, jnp.float32), jnp.ones((2,), jnp.float32)])
+        return persistent_ring_flash_attention_uly_split_v4(
+            qi[0, 0],
+            ki[0, 0],
+            vi[0, 0],
+            mk,
+            bs_2304,
+            uly_size=ULY,
+            full_tiles=1,
+            tail_lens=(0, 0),
+            score_scale=score_scale,
+            ring_axis="ring",
+            uly_axis="uly",
+            rev_d2d=False,
+            fixed_mode=True,
+            interpret=ip,
+        )[None, None]
+
+    monkeypatch.setenv(ATTN_V4_SW_PIPE_ENV, "0")
+    ref = np.asarray(_run_3d(_run_2304, q, k, v), np.float32)
+
+    monkeypatch.setenv(ATTN_V4_SW_PIPE_ENV, "1")
+    monkeypatch.setenv(ATTN_V4_UNROLL_ENV, "2")
+    cand = np.asarray(_run_3d(_run_2304, q, k, v), np.float32)
+    assert _rel_l2(cand, ref) < 1e-4

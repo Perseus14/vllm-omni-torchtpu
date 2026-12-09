@@ -381,6 +381,9 @@ ATTN_V4_REV_D2D_T_ENV = "VLLM_OMNI_TPU_ATTN_V4_REV_D2D_T"
 ATTN_V4_REV_D2D_SAFE_BARRIER_ENV = "VLLM_OMNI_TPU_ATTN_V4_REV_D2D_SAFE_BARRIER"
 ATTN_V4_DB_Q_OUT_ENV = "VLLM_OMNI_TPU_ATTN_V4_DB_Q_OUT"
 ATTN_V4_BLOCK_KV_ENV = "VLLM_OMNI_TPU_ATTN_V4_BLOCK_KV"
+ATTN_V4_SW_PIPE_ENV = "VLLM_OMNI_TPU_ATTN_V4_SW_PIPE"
+ATTN_V4_UNROLL_ENV = "VLLM_OMNI_TPU_ATTN_V4_UNROLL"
+ATTN_V4_MASK_SCORES_ENV = "VLLM_OMNI_TPU_ATTN_V4_MASK_SCORES"
 
 # 8 x 2304 = 18432 = 9 x 2048: WAN 2.2 720p (s_local=18944) keeps the exact same
 # main/tail split with one fewer KV block per Ulysses shard, which removes one
@@ -416,6 +419,9 @@ class _V4KernelConfig:
     fast_barrier: bool
     db_q_out: bool
     rev_d2d_safe_barrier: bool
+    sw_pipe: bool = False
+    kv_unroll: int = 1
+    mask_scores: bool = False
 
 
 def _env_int(name: str, default: int) -> int:
@@ -477,6 +483,27 @@ def _q_subtile_config(bq: int, sub_q: int) -> tuple[int, int]:
     return bq // sub_q, sub_q
 
 
+def _resolve_sw_pipe_split(bkv: int) -> tuple[int, int] | None:
+    """Split ``bkv`` into two MXU-aligned sub-tiles ``(bkv_0, bkv_1)``.
+
+    Ironwood v7x MXU ``block_k`` is 256, so both halves are kept as exact
+    multiples of 256 whenever ``bkv >= 512`` and ``bkv % 256 == 0`` (e.g.
+    ``2304 -> (1280, 1024)``, ``2048 -> (1024, 1024)``, ``2560 -> (1280, 1280)``).
+    """
+    if bkv >= 512 and bkv % 256 == 0:
+        n_256 = bkv // 256
+        bkv_0 = ((n_256 + 1) // 2) * 256
+        bkv_1 = bkv - bkv_0
+        return bkv_0, bkv_1
+    if bkv >= 256 and bkv % NUM_LANES == 0:
+        n_128 = bkv // NUM_LANES
+        bkv_0 = ((n_128 + 1) // 2) * NUM_LANES
+        bkv_1 = bkv - bkv_0
+        if bkv_1 >= NUM_LANES and bkv_1 % NUM_SUBLANES == 0:
+            return bkv_0, bkv_1
+    return None
+
+
 def _resolve_v4_config(
     bsizes: BlockSizes,
     *,
@@ -492,6 +519,9 @@ def _resolve_v4_config(
     fast_barrier: bool | None = None,
     db_q_out: bool | None = None,
     rev_d2d_safe_barrier: bool | None = None,
+    sw_pipe: bool | None = None,
+    kv_unroll: int | None = None,
+    mask_scores: bool | None = None,
 ) -> _V4KernelConfig:
     bkv = bsizes.block_kv
     req_fixed = (
@@ -517,6 +547,11 @@ def _resolve_v4_config(
         if remote_chunks is None
         else int(remote_chunks)
     )
+    req_unroll = (
+        _env_int(ATTN_V4_UNROLL_ENV, 1) if kv_unroll is None else int(kv_unroll)
+    )
+    if req_unroll < 1:
+        raise ValueError(f"kv_unroll={req_unroll} must be >= 1")
     return _V4KernelConfig(
         inline_tail=(
             _env_flag(ATTN_V4_INLINE_TAIL_ENV, True)
@@ -555,6 +590,15 @@ def _resolve_v4_config(
             _env_flag(ATTN_V4_REV_D2D_SAFE_BARRIER_ENV, True)
             if rev_d2d_safe_barrier is None
             else bool(rev_d2d_safe_barrier)
+        ),
+        sw_pipe=(
+            _env_flag(ATTN_V4_SW_PIPE_ENV, False) if sw_pipe is None else bool(sw_pipe)
+        ),
+        kv_unroll=req_unroll,
+        mask_scores=(
+            _env_flag(ATTN_V4_MASK_SCORES_ENV, False)
+            if mask_scores is None
+            else bool(mask_scores)
         ),
     )
 
@@ -719,7 +763,15 @@ def _mask_kv_tail(
     qk: jax.Array,
     v_chunk: jax.Array,
     valid_len: int,
+    *,
+    mask_scores: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
+    if mask_scores:
+        # SGLang #2452: 0/-inf additive tail mask avoids v_masked select & qk
+        # DEFAULT_MASK_VALUE select; exp2(-inf) = 0 zeroes out padded V rows.
+        qk_mask = lax.broadcasted_iota(jnp.int32, qk.shape, 0) < valid_len
+        qk_masked = qk + jnp.where(qk_mask, jnp.float32(0.0), jnp.float32(-jnp.inf))
+        return qk_masked, v_chunk
     v_mask = lax.broadcasted_iota(jnp.int32, v_chunk.shape, 0) < valid_len
     v_masked = jnp.where(v_mask, v_chunk, jnp.asarray(0, dtype=v_chunk.dtype))
     qk_mask = lax.broadcasted_iota(jnp.int32, qk.shape, 0) < valid_len
@@ -738,6 +790,7 @@ def _fixed_inner_step(
     score_scale: float,
     valid_len: int | None,
     bkv_compute_in: int,
+    mask_scores: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Single fixed-m update over one ``(bkv_c, sq)`` tile."""
     qk = lax.dot_general(
@@ -746,7 +799,7 @@ def _fixed_inner_step(
     if score_scale != 1.0:
         qk = qk * score_scale
     if valid_len is not None:
-        qk, v_chunk = _mask_kv_tail(qk, v_chunk, valid_len)
+        qk, v_chunk = _mask_kv_tail(qk, v_chunk, valid_len, mask_scores=mask_scores)
 
     sv_dims = (((0,), (0,)), ((), ()))
     rows = qk.shape[0]
@@ -771,6 +824,58 @@ def _fixed_inner_step(
     return o_acc, l_acc
 
 
+def _fixed_sw_pipe_step(
+    q_sub: jax.Array,
+    k_buf: Any,
+    v_buf: Any,
+    o_acc: jax.Array,
+    l_acc: jax.Array,
+    m_fixed: jax.Array,
+    *,
+    bkv_0: int,
+    bkv_1: int,
+    score_scale: float,
+) -> tuple[jax.Array, jax.Array]:
+    """2-stage software-pipelined fixed-m KV step over ``(bkv_0, bkv_1)``.
+
+    Splits ``bkv`` into two MXU-aligned sub-tiles so Stage 1's independent
+    ``Q @ K_1^T`` (MXU) can overlap with Stage 0's ``exp2``/cast/sum (VPU),
+    and Stage 0's ``V_0^T @ P_0`` (MXU) can overlap with Stage 1's VPU work.
+    """
+    sv_dims = (((0,), (0,)), ((), ()))
+    sk0 = pl.ds(0, bkv_0)
+    sk1 = pl.ds(bkv_0, bkv_1)
+
+    qk_0 = lax.dot_general(
+        k_buf[sk0, :], q_sub, NT_DIM_NUMBERS, preferred_element_type=jnp.float32
+    )
+    if score_scale != 1.0:
+        qk_0 = qk_0 * score_scale
+    s_0 = _exp2(qk_0 - m_fixed)
+    s_0_cast = s_0.astype(q_sub.dtype)
+    l_0 = s_0.sum(axis=0, keepdims=True).astype(jnp.float32)
+
+    qk_1 = lax.dot_general(
+        k_buf[sk1, :], q_sub, NT_DIM_NUMBERS, preferred_element_type=jnp.float32
+    )
+    if score_scale != 1.0:
+        qk_1 = qk_1 * score_scale
+
+    o_0 = lax.dot_general(
+        v_buf[sk0, :], s_0_cast, sv_dims, preferred_element_type=jnp.float32
+    )
+    s_1 = _exp2(qk_1 - m_fixed)
+    s_1_cast = s_1.astype(q_sub.dtype)
+    l_1 = s_1.sum(axis=0, keepdims=True).astype(jnp.float32)
+
+    o_acc = o_acc + o_0
+    l_acc = l_acc + l_0
+    o_1 = lax.dot_general(
+        v_buf[sk1, :], s_1_cast, sv_dims, preferred_element_type=jnp.float32
+    )
+    return o_acc + o_1, l_acc + l_1
+
+
 def _online_inner_step(
     q_sub: jax.Array,
     k_chunk: jax.Array,
@@ -782,6 +887,7 @@ def _online_inner_step(
     score_scale: float,
     valid_len: int | None,
     bkv_compute_in: int,
+    mask_scores: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Single online-softmax update over one ``(bkv_c, sq)`` tile."""
     qk = lax.dot_general(
@@ -790,7 +896,7 @@ def _online_inner_step(
     if score_scale != 1.0:
         qk = qk * score_scale
     if valid_len is not None:
-        qk, v_chunk = _mask_kv_tail(qk, v_chunk, valid_len)
+        qk, v_chunk = _mask_kv_tail(qk, v_chunk, valid_len, mask_scores=mask_scores)
 
     sv_dims = (((0,), (0,)), ((), ()))
     rows = qk.shape[0]
@@ -827,7 +933,7 @@ def _run_fori(
     body_fn: Any,
     init_val: Any,
     *,
-    unroll: bool | None = None,
+    unroll: bool | int | None = None,
 ) -> Any:
     """Module-level wrapper so ``lax.fori_loop`` passes PF108 cleanly."""
     if unroll is None:
@@ -877,17 +983,33 @@ def _compute_kv_block(
         n_sub = bkv // bkv_fixed
         if n_sub == 1:
             q_sub = q_hoisted if q_hoisted is not None else _q_slice(si)
-            o_new, l_new = _fixed_inner_step(
-                q_sub,
-                k_buf[...],
-                v_buf[...],
-                _read_sc(o_sc, si, use_2d),
-                _read_sc(l_sc, si, use_2d),
-                m_fixed,
-                score_scale=score_scale,
-                valid_len=None,
-                bkv_compute_in=cfg.bkv_compute_in,
-            )
+            sw_split = _resolve_sw_pipe_split(bkv) if cfg.sw_pipe else None
+            if sw_split is not None:
+                bkv_0, bkv_1 = sw_split
+                o_new, l_new = _fixed_sw_pipe_step(
+                    q_sub,
+                    k_buf,
+                    v_buf,
+                    _read_sc(o_sc, si, use_2d),
+                    _read_sc(l_sc, si, use_2d),
+                    m_fixed,
+                    bkv_0=bkv_0,
+                    bkv_1=bkv_1,
+                    score_scale=score_scale,
+                )
+            else:
+                o_new, l_new = _fixed_inner_step(
+                    q_sub,
+                    k_buf[...],
+                    v_buf[...],
+                    _read_sc(o_sc, si, use_2d),
+                    _read_sc(l_sc, si, use_2d),
+                    m_fixed,
+                    score_scale=score_scale,
+                    valid_len=None,
+                    bkv_compute_in=cfg.bkv_compute_in,
+                    mask_scores=cfg.mask_scores,
+                )
             _write_sc(o_sc, si, o_new, use_2d)
             _write_sc(l_sc, si, l_new, use_2d)
             return
@@ -1201,6 +1323,7 @@ def _compute_tail_block(
                         score_scale=score_scale,
                         valid_len=valid_len,
                         bkv_compute_in=0,
+                        mask_scores=cfg.mask_scores,
                     )
                 else:
                     assert m_acc is not None
@@ -1214,6 +1337,7 @@ def _compute_tail_block(
                         score_scale=score_scale,
                         valid_len=valid_len,
                         bkv_compute_in=0,
+                        mask_scores=cfg.mask_scores,
                     )
 
             _write_sc(o_sc, si, o_acc, use_2d)
@@ -1748,7 +1872,13 @@ def persistent_ring_flash_attention_uly_split_v4(
                     )
 
                 if full_tiles > 1:
-                    _run_fori(0, full_tiles - 1, _kv_body, None)
+                    _run_fori(
+                        0,
+                        full_tiles - 1,
+                        _kv_body,
+                        None,
+                        unroll=cfg.kv_unroll if cfg.kv_unroll > 1 else None,
+                    )
 
                 last_j = full_tiles - 1
                 last_slot = (start_slot + last_j) & 1
@@ -1894,7 +2024,13 @@ def persistent_ring_flash_attention_uly_split_v4(
                     cfg=cfg,
                 )
 
-            _run_fori(0, total_kv_blocks, _unified_kv, None)
+            _run_fori(
+                0,
+                total_kv_blocks,
+                _unified_kv,
+                None,
+                unroll=cfg.kv_unroll if cfg.kv_unroll > 1 else None,
+            )
 
         # Prolog: prefetch first Q tile and first Hop-0 K/V block.
         h0, qi0 = _decode_step(0)
