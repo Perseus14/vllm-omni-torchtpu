@@ -33,8 +33,12 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from .qkv_rope_d2d import _broadcast_1_to_m, _pad_heads_8, _vpu_row_sum
-from .qkv_rope_d2d_v4 import _choose_h_grp
+from .qkv_rope_d2d import (
+    _broadcast_1_to_m,
+    _choose_h_grp,
+    _pad_heads_8,
+    _vpu_row_sum,
+)
 
 
 def _choose_bk_candidates(dim: int, candidates: tuple[int, ...]) -> int:
