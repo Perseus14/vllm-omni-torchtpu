@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import math
 import os
+import subprocess
 import sys
 import types
 from typing import Any
@@ -869,3 +870,434 @@ def test_packed_kn_2d_and_oproj_kn_under_inference_mode(
             atol=1e-2,
             rtol=1e-2,
         )
+
+
+def test_oproj_fast_and_fuse_ln2_flags_default_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both ``WAN_OPROJ_FAST`` and ``WAN_OPROJ_FUSE_LN2`` default OFF."""
+    for env_name, getter in (
+        (ox.WAN_OPROJ_FAST_ENV, ox.wan_oproj_fast_enabled),
+        (ox.WAN_OPROJ_FUSE_LN2_ENV, ox.wan_oproj_fuse_ln2_enabled),
+    ):
+        monkeypatch.delenv(env_name, raising=False)
+        assert getter() is False
+        monkeypatch.setenv(env_name, "0")
+        assert getter() is False
+        monkeypatch.setenv(env_name, "1")
+        assert getter() is True
+
+
+@pytest.mark.parametrize("seq_len", [512, 18944])
+@pytest.mark.parametrize("fast", [False, True])
+@pytest.mark.parametrize("fuse_ln2", [False, True])
+@pytest.mark.parametrize("weights_kn", [False, True])
+def test_oproj_reva2a_fast_and_fuse_ln2_tpu_lowering(
+    seq_len: int, fast: bool, fuse_ln2: bool, weights_kn: bool
+) -> None:
+    """Verify TPU lowering for fast rolling-W + hoisted .T + fused LN2 stats."""
+    dim = 5120
+    k_u = dim // 2
+    abstract_mesh = AbstractMesh(
+        (2,), ("uly",), abstract_device=AbstractDevice("TPU v5e", 1, "tpu")
+    )
+    spec_ring = PartitionSpec("uly", None, None, None)
+    spec_rep = PartitionSpec()
+
+    def _run(out_ring, w_o, b_o, x_res, gate):
+        def _b(o_s, w_s, b_s, x_s, g_s):
+            res = ox.oproj_reva2a_bhsd(
+                o_s[0],
+                w_s,
+                b_s,
+                x_s,
+                g_s,
+                weights_kn=weights_kn,
+                uly_axis="uly",
+                fast=fast,
+                fuse_ln2=fuse_ln2,
+                interpret=False,
+            )
+            if fuse_ln2:
+                return res[0][None], res[1][None], res[2][None]
+            return res[None]
+
+        out_specs = (spec_rep, spec_rep, spec_rep) if fuse_ln2 else spec_rep
+        return jax.shard_map(
+            _b,
+            mesh=abstract_mesh,
+            in_specs=(spec_ring, spec_rep, spec_rep, spec_rep, spec_rep),
+            out_specs=out_specs,
+            check_vma=False,
+        )(out_ring, w_o, b_o, x_res, gate)
+
+    args = (
+        jax.ShapeDtypeStruct(
+            (2, 2, k_u, seq_len),
+            jnp.bfloat16,
+            sharding=NamedSharding(abstract_mesh, spec_ring),
+        ),
+        jax.ShapeDtypeStruct(
+            (dim, dim),
+            jnp.bfloat16,
+            sharding=NamedSharding(abstract_mesh, spec_rep),
+        ),
+        jax.ShapeDtypeStruct(
+            (dim,),
+            jnp.bfloat16,
+            sharding=NamedSharding(abstract_mesh, spec_rep),
+        ),
+        jax.ShapeDtypeStruct(
+            (seq_len, dim),
+            jnp.bfloat16,
+            sharding=NamedSharding(abstract_mesh, spec_rep),
+        ),
+        jax.ShapeDtypeStruct(
+            (1, dim),
+            jnp.bfloat16,
+            sharding=NamedSharding(abstract_mesh, spec_rep),
+        ),
+    )
+    with use_abstract_mesh(abstract_mesh):
+        lowered = jax.jit(_run).trace(*args).lower(lowering_platforms=("tpu",))
+    assert "tpu_custom_call" in lowered.as_text()
+
+
+def test_oproj_reva2a_fast_and_fuse_ln2_interpret_parity() -> None:
+    """2-device CPU interpret parity (zero races, rel_l2 < 1e-4) for fast & fuse_ln2."""
+    cpu_devices = jax.devices("cpu")
+    if len(cpu_devices) < 2:
+        env = dict(os.environ)
+        env["JAX_PLATFORMS"] = "cpu"
+        xla_flags = env.get("XLA_FLAGS", "")
+        if "--xla_force_host_platform_device_count" not in xla_flags:
+            env["XLA_FLAGS"] = (
+                f"{xla_flags} --xla_force_host_platform_device_count=2".strip()
+            )
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "--noconftest",
+                (
+                    f"{os.path.abspath(__file__)}"
+                    "::test_oproj_reva2a_fast_and_fuse_ln2_interpret_parity"
+                ),
+                "-q",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"{proc.stdout}\n{proc.stderr}"
+        return
+
+    from jax._src.pallas.mosaic.interpret import interpret_pallas_call as ipc
+    from jax.experimental.pallas import tpu as pltpu
+
+    mesh = jax.sharding.Mesh(np.array(cpu_devices[:2]), ("uly",))
+    spec_ring = PartitionSpec("uly", None, None, None)
+    spec_rep = PartitionSpec()
+    dim, seq_len = 5120, 1024
+    k_u = dim // 2
+    ln_eps = 1e-6
+
+    rng = np.random.default_rng(77)
+    out_ring_j = jax.device_put(
+        jnp.asarray(
+            (rng.standard_normal((2, 2, k_u, seq_len)) * 0.15).astype(np.float32),
+            dtype=jnp.bfloat16,
+        ),
+        NamedSharding(mesh, spec_ring),
+    )
+    w_nk_j = jnp.asarray(
+        (rng.standard_normal((dim, dim)) * 0.02).astype(np.float32),
+        dtype=jnp.bfloat16,
+    )
+    w_kn_j = w_nk_j.T
+    b_o_j = jnp.asarray(
+        (rng.standard_normal((dim,)) * 0.02).astype(np.float32),
+        dtype=jnp.bfloat16,
+    )
+    x_res_j = jnp.asarray(
+        (rng.standard_normal((seq_len, dim)) * 0.3 + 0.1).astype(np.float32),
+        dtype=jnp.bfloat16,
+    )
+    gate_j = jnp.asarray(
+        (rng.standard_normal((1, dim)) * 0.25).astype(np.float32),
+        dtype=jnp.bfloat16,
+    )
+
+    def _run_case(fast: bool, fuse_ln2: bool, weights_kn: bool) -> Any:
+        pltpu.reset_tpu_interpret_mode_state()
+        w = w_kn_j if weights_kn else w_nk_j
+
+        def _b(o_s):
+            res = ox.oproj_reva2a_bhsd(
+                o_s[0],
+                w,
+                b_o_j,
+                x_res_j,
+                gate_j,
+                weights_kn=weights_kn,
+                uly_axis="uly",
+                fast=fast,
+                fuse_ln2=fuse_ln2,
+                ln2_eps=ln_eps,
+                interpret=pltpu.InterpretParams(detect_races=True),
+            )
+            if fuse_ln2:
+                return res[0][None], res[1][None], res[2][None]
+            return res[None]
+
+        out_sp = (spec_rep, spec_rep, spec_rep) if fuse_ln2 else spec_rep
+        got = jax.shard_map(
+            _b, mesh=mesh, in_specs=spec_ring, out_specs=out_sp, check_vma=False
+        )(out_ring_j)
+        assert not (ipc.races is not None and ipc.races.races_found)
+        return got
+
+    base_out = np.asarray(_run_case(False, False, True)[0], dtype=np.float32)
+
+    for fast in (False, True):
+        for fuse_ln2 in (False, True):
+            for weights_kn in (False, True):
+                if not fast and not fuse_ln2 and weights_kn:
+                    continue
+                res = _run_case(fast, fuse_ln2, weights_kn)
+                if fuse_ln2:
+                    cand_out = np.asarray(res[0][0], dtype=np.float32)
+                    cand_mean = np.asarray(res[1][0], dtype=np.float32)
+                    cand_inv_std = np.asarray(res[2][0], dtype=np.float32)
+                    rel_out = float(
+                        np.linalg.norm(cand_out - base_out) / np.linalg.norm(base_out)
+                    )
+                    assert rel_out < 1e-4, (
+                        f"fast={fast}, fuse_ln2={fuse_ln2}, "
+                        f"kn={weights_kn}: rel={rel_out:.3e}"
+                    )
+                    ref_mean = cand_out.mean(axis=-1, keepdims=True)
+                    ref_var = np.maximum(
+                        (cand_out * cand_out).mean(axis=-1, keepdims=True)
+                        - ref_mean * ref_mean,
+                        0.0,
+                    )
+                    ref_inv_std = 1.0 / np.sqrt(ref_var + ln_eps)
+                    rel_m = float(
+                        np.linalg.norm(cand_mean - ref_mean) / np.linalg.norm(ref_mean)
+                    )
+                    rel_is = float(
+                        np.linalg.norm(cand_inv_std - ref_inv_std)
+                        / np.linalg.norm(ref_inv_std)
+                    )
+                    assert rel_m < 1e-4, f"mean rel_l2={rel_m:.3e}"
+                    assert rel_is < 1e-4, f"inv_std rel_l2={rel_is:.3e}"
+                else:
+                    cand_out = np.asarray(res[0], dtype=np.float32)
+                    rel_out = float(
+                        np.linalg.norm(cand_out - base_out) / np.linalg.norm(base_out)
+                    )
+                    assert rel_out < 1e-4, (
+                        f"fast={fast}, fuse_ln2={fuse_ln2}, "
+                        f"kn={weights_kn}: rel={rel_out:.3e}"
+                    )
+
+
+@pytest.mark.parametrize("fast_env", ["0", "1"])
+@pytest.mark.parametrize("fuse_ln2_env", ["0", "1"])
+def test_patch_wan_mk_oproj_xattn_fast_and_fuse_ln2_wiring(
+    monkeypatch: pytest.MonkeyPatch, fast_env: str, fuse_ln2_env: str
+) -> None:
+    """Verify ``WAN_OPROJ_FAST`` and ``WAN_OPROJ_FUSE_LN2`` wiring and cleanup."""
+    from vllm_omni_torchtpu.kernels.megakernels import cross_attn_subblock
+
+    torch.manual_seed(29)
+    _patch_fake_tpu_sync_and_empty(monkeypatch)
+    dim, head_dim, num_heads = 5120, 128, 40
+
+    class _FakeAttnMeta:
+        def __init__(
+            self,
+            attn_mask: Any = None,
+            extra: Any = None,
+            video_layout: Any = None,
+        ) -> None:
+            self.attn_mask = attn_mask
+            self.extra = extra or {}
+            self.video_layout = video_layout
+
+    class _FakeBlock:
+        def __init__(self) -> None:
+            sst = torch.zeros(1, 6, dim, dtype=torch.bfloat16)
+            sst[:, 2, :] = 1.0
+            self.scale_shift_table = nn.Parameter(
+                _FakeTpuTensor(sst), requires_grad=False
+            )
+            self.norm1 = lambda x, s, sh: x
+            self.norm2 = types.SimpleNamespace(eps=1e-6)
+            self.norm3 = lambda x, s, sh: x
+            self.ffn = lambda x: torch.zeros_like(x)
+            self.seen_pending_stats: list[Any] = []
+
+            def _norm2_call(x: torch.Tensor) -> torch.Tensor:
+                self.seen_pending_stats.append(
+                    cross_attn_subblock._pop_pending_ln2_stats(self, x)
+                )
+                return x
+
+            self.norm2 = _norm2_call
+            self.norm2.eps = 1e-6  # type: ignore[attr-defined]
+            self.attn2 = lambda x, enc, meta: torch.zeros_like(x)
+            to_out = _DummyLinear(dim, dim, has_bias=True, fake_tpu=True)
+            self.attn1 = types.SimpleNamespace(
+                to_out=to_out,
+                to_qkv=lambda x: (x, None),
+                dropout=types.SimpleNamespace(p=0.0),
+                num_heads=num_heads,
+                head_dim=head_dim,
+                norm_q=types.SimpleNamespace(
+                    variance_epsilon=1e-6,
+                    weight=_FakeTpuTensor(torch.ones(dim, dtype=torch.bfloat16)),
+                ),
+                norm_k=types.SimpleNamespace(
+                    variance_epsilon=1e-6,
+                    weight=_FakeTpuTensor(torch.ones(dim, dtype=torch.bfloat16)),
+                ),
+                attn=types.SimpleNamespace(causal=False),
+            )
+
+        def forward(self, *args: Any, **kwargs: Any) -> torch.Tensor:
+            raise AssertionError("Should be patched")
+
+    abs_mod = types.ModuleType("vllm_omni.diffusion.attention.backends.abstract")
+    abs_mod.AttentionMetadata = _FakeAttnMeta  # type: ignore[attr-defined]
+    abs_mod.VideoTokenLayout = lambda **kw: kw  # type: ignore[attr-defined]
+    wan_mod = types.ModuleType("vllm_omni.diffusion.models.wan2_2.wan2_2_transformer")
+    wan_mod.WanTransformerBlock = _FakeBlock  # type: ignore[attr-defined]
+    for m_name, mod in (
+        ("vllm_omni", types.ModuleType("vllm_omni")),
+        ("vllm_omni.diffusion", types.ModuleType("vllm_omni.diffusion")),
+        (
+            "vllm_omni.diffusion.attention",
+            types.ModuleType("vllm_omni.diffusion.attention"),
+        ),
+        (
+            "vllm_omni.diffusion.attention.backends",
+            types.ModuleType("vllm_omni.diffusion.attention.backends"),
+        ),
+        ("vllm_omni.diffusion.attention.backends.abstract", abs_mod),
+        ("vllm_omni.diffusion.models", types.ModuleType("vllm_omni.diffusion.models")),
+        (
+            "vllm_omni.diffusion.models.wan2_2",
+            types.ModuleType("vllm_omni.diffusion.models.wan2_2"),
+        ),
+        ("vllm_omni.diffusion.models.wan2_2.wan2_2_transformer", wan_mod),
+    ):
+        monkeypatch.setitem(sys.modules, m_name, mod)
+
+    import vllm_omni_torchtpu
+
+    ru_mod = types.ModuleType("vllm_omni_torchtpu.ring_ulysses_bhsd")
+    ru_mod.ring_ulysses_layout = lambda attn, hs, meta: (2, 2, 2)  # type: ignore[attr-defined]
+    ru_mod._ring_padded_kv_seq_len = lambda s, ring_size, uly_size: s * uly_size  # type: ignore[attr-defined]
+    ru_mod.can_use_ring_ulysses_bhsd = lambda attn, hs, meta: True  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "vllm_omni_torchtpu.ring_ulysses_bhsd", ru_mod)
+    monkeypatch.setattr(vllm_omni_torchtpu, "ring_ulysses_bhsd", ru_mod, raising=False)
+
+    rope_mod = types.ModuleType("vllm_omni_torchtpu.rope")
+    rope_mod.can_fuse_qk_norm_rope = lambda attn, hs, rot: True  # type: ignore[attr-defined]
+    rope_mod._table_3d = lambda t, s, d: t  # type: ignore[attr-defined]
+    rope_mod._wan_prescale_qk_enabled = lambda: False  # type: ignore[attr-defined]
+    rope_mod._resolve_softmax_scale = lambda attn: 1.0  # type: ignore[attr-defined]
+    rope_mod._get_valid_local_len_tensor = (  # type: ignore[attr-defined]
+        lambda attn, s, dev: _FakeTpuTensor(torch.tensor([s], dtype=torch.int32))
+    )
+    rope_mod._qkv_norm_rope_bhsd_stats_op = (  # type: ignore[attr-defined]
+        lambda *a, **kw: lambda qkv, *rest: (
+            _FakeTpuTensor(
+                torch.zeros(1, num_heads, 1024, head_dim, dtype=torch.bfloat16)
+            ),
+            _FakeTpuTensor(
+                torch.zeros(1, num_heads, 1024, head_dim, dtype=torch.bfloat16)
+            ),
+            _FakeTpuTensor(
+                torch.zeros(1, num_heads, 1024, head_dim, dtype=torch.bfloat16)
+            ),
+            _FakeTpuTensor(
+                torch.zeros(1, num_heads, 2 * head_dim, dtype=torch.float32)
+            ),
+        )
+    )
+    rope_mod._wan_qkv_stats_block_rows = lambda: 512  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "vllm_omni_torchtpu.rope", rope_mod)
+    monkeypatch.setattr(vllm_omni_torchtpu, "rope", rope_mod, raising=False)
+
+    import vllm_omni_torchtpu.kernels.diffusion_attention as da_pkg
+
+    kern_mod = types.ModuleType("vllm_omni_torchtpu.kernels.diffusion_attention.kernel")
+    kern_mod._uly_split_plan = lambda *a: (1, 1)  # type: ignore[attr-defined]
+    kern_mod.LOG2_E = math.log2(math.e)  # type: ignore[attr-defined]
+    monkeypatch.setitem(
+        sys.modules, "vllm_omni_torchtpu.kernels.diffusion_attention.kernel", kern_mod
+    )
+    monkeypatch.setattr(da_pkg, "kernel", kern_mod, raising=False)
+
+    recorded_op_kw: list[dict[str, Any]] = []
+
+    def _fake_reva2a_op(*args: Any, **kwargs: Any) -> Any:
+        del args
+        recorded_op_kw.append(dict(kwargs))
+
+        def _call(q, k, v, stats, w_o1, b_o1, x_res, gate, scale):
+            del q, k, v, stats, w_o1, b_o1, gate, scale
+            if kwargs.get("fuse_ln2", False):
+                st_shape = (*x_res.shape[:-1], 1)
+                return (
+                    x_res,
+                    _FakeTpuTensor(torch.zeros(st_shape, dtype=torch.float32)),
+                    _FakeTpuTensor(torch.ones(st_shape, dtype=torch.float32)),
+                )
+            return x_res
+
+        return _call
+
+    monkeypatch.setattr(ox, "_oproj_xattn_ring_attn_reva2a_op", _fake_reva2a_op)
+    monkeypatch.setenv(ox.WAN_MK_OPROJ_REVA2A_ENV, "1")
+    monkeypatch.setenv(ox.WAN_OPROJ_KN_ENV, "1")
+    monkeypatch.setenv(ox.WAN_OPROJ_FAST_ENV, fast_env)
+    monkeypatch.setenv(ox.WAN_OPROJ_FUSE_LN2_ENV, fuse_ln2_env)
+    monkeypatch.setenv(cross_attn_subblock.WAN_MK_CROSS_ATTN_ENV, "1")
+    for env_name in (
+        ox.WAN_MK_OPROJ_XATTN_ENV,
+        ox.WAN_MK_XATTN_CHAIN_ENV,
+        ox.WAN_MK_TO_OUT_RES2_ENV,
+        "VLLM_OMNI_TPU_WAN_MK_QKV",
+    ):
+        monkeypatch.delenv(env_name, raising=False)
+
+    block = _FakeBlock()
+    hs = _FakeTpuTensor(torch.randn(1, 1024, dim, dtype=torch.bfloat16))
+    enc = _FakeTpuTensor(torch.zeros(1, 4, dim, dtype=torch.bfloat16))
+    temb = _FakeTpuTensor(torch.zeros(1, 6, dim, dtype=torch.bfloat16))
+    rot = (
+        _FakeTpuTensor(torch.ones(1, 1024, 1, head_dim)),
+        _FakeTpuTensor(torch.zeros(1, 1024, 1, head_dim)),
+    )
+
+    ox.patch_wan_mk_oproj_xattn()
+    with torch.no_grad():
+        out = block.forward(hs, enc, temb, rot)
+
+    assert out.shape == hs.shape
+    assert len(recorded_op_kw) == 1
+    assert recorded_op_kw[0].get("fast_oproj", False) is (fast_env == "1")
+    assert recorded_op_kw[0].get("fuse_ln2", False) is (fuse_ln2_env == "1")
+    if fuse_ln2_env == "1":
+        assert len(block.seen_pending_stats) == 1
+        assert block.seen_pending_stats[0] is not None
+        assert block.seen_pending_stats[0][0].shape == (1, 1024, 1)
+    else:
+        assert block.seen_pending_stats == [None]
+    assert not hasattr(block, cross_attn_subblock._PENDING_LN2_STATS_ATTR)

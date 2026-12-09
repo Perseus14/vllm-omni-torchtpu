@@ -35,6 +35,7 @@ import functools
 import logging
 import math
 import os
+import struct
 from typing import Any, cast
 
 try:
@@ -63,6 +64,7 @@ LN_SUB_ROWS = 64
 
 _TN_DIM_NUMBERS = (((0,), (0,)), ((), ()))
 _KN_T_DIM_NUMBERS = (((0,), (1,)), ((), ()))  # (K, M) x (N, K) -> (M, N)
+_NT_DIM_NUMBERS = (((1,), (1,)), ((), ()))  # (M, K) x (N, K) -> (M, N)
 
 WAN_MK_XATTN_CHAIN_ENV = "VLLM_OMNI_TPU_WAN_MK_XATTN_CHAIN"
 WAN_MK_TO_OUT_RES2_ENV = "VLLM_OMNI_TPU_WAN_MK_TO_OUT_RES2"
@@ -70,8 +72,14 @@ WAN_MK_OPROJ_REVA2A_ENV = "VLLM_OMNI_TPU_WAN_MK_OPROJ_REVA2A"
 WAN_MK_OPROJ_XATTN_ENV = "VLLM_OMNI_TPU_WAN_MK_OPROJ_XATTN"
 WAN_OPROJ_KN_ENV = "VLLM_OMNI_TPU_WAN_OPROJ_KN"
 WAN_OPROJ_KN_REPLACE_ENV = "VLLM_OMNI_TPU_WAN_OPROJ_KN_REPLACE_WEIGHTS"
+WAN_OPROJ_FAST_ENV = "VLLM_OMNI_TPU_WAN_OPROJ_FAST"
+WAN_OPROJ_FUSE_LN2_ENV = "VLLM_OMNI_TPU_WAN_OPROJ_FUSE_LN2"
 _BLOCK_PATCHED = "_tpu_wan_mk_oproj_xattn_patched"
 _KN_LINEAR_WRAPPED = "_tpu_wan_oproj_kn_wrapped"
+
+
+def _float_bits(val: float) -> int:
+    return int(struct.unpack("<I", struct.pack("<f", float(val)))[0])
 
 
 def _env_flag(name: str) -> bool:
@@ -101,6 +109,16 @@ def wan_mk_oproj_xattn_enabled() -> bool:
 def wan_oproj_kn_enabled() -> bool:
     """Whether opt-in ``(K, N)`` packing of ``attn1.to_out`` is enabled."""
     return _env_bool_flag(WAN_OPROJ_KN_ENV, False)
+
+
+def wan_oproj_fast_enabled() -> bool:
+    """Whether 1x hoisted XLU transpose + rolling-W pipeline is enabled."""
+    return _env_bool_flag(WAN_OPROJ_FAST_ENV, False)
+
+
+def wan_oproj_fuse_ln2_enabled() -> bool:
+    """Whether ``oproj_reva2a`` emits fused LN2 ``(mean, inv_std)`` stats."""
+    return _env_bool_flag(WAN_OPROJ_FUSE_LN2_ENV, False)
 
 
 def _resolve_vmem_limit_bytes(
@@ -154,6 +172,167 @@ def _core_barrier(bsem_ref: Any, peer_id: dict[str, Any]) -> None:
 # ==============================================================================
 
 
+def _step_mi(step: Any) -> Any:
+    return step[0] if isinstance(step, tuple) else step.index[0]
+
+
+def _emit_oproj_epilogue(
+    acc: jax.Array,
+    b_row_bf16: jax.Array,
+    g_row_bf16: jax.Array,
+    x_ref: Any,
+    out_ref: Any,
+    *,
+    sm: int,
+    sn: int,
+    sub_m: int,
+    sub_n: int,
+    sub_rows: int,
+    si: int,
+    n_s: int,
+    ci: Any,
+    mi: Any,
+    dim: int,
+    ln_eps: float,
+    stats_vmem: Any | None = None,
+    stats_out_vmem: Any | None = None,
+) -> None:
+    """Write ``x + gate * (o + b)`` to ``out_ref`` and optionally update LN2 stats."""
+    collect_stats = stats_vmem is not None
+    s1_chunks: list[jax.Array] = []
+    s2_chunks: list[jax.Array] = []
+    for r_off in range(0, sub_m, sub_rows):
+        r_acc = slice(r_off, r_off + sub_rows)
+        r_sl = slice(sm + r_off, sm + r_off + sub_rows)
+        o_bf16 = acc[r_acc, :].astype(jnp.bfloat16) + b_row_bf16
+        gated_bf16 = o_bf16 * g_row_bf16
+        x_out = x_ref[r_sl, sn : sn + sub_n] + gated_bf16
+        out_ref[r_sl, sn : sn + sub_n] = x_out
+        if collect_stats:
+            xf = x_out.astype(jnp.float32)
+            s1_chunks.append(jnp.sum(xf, axis=-1, keepdims=True))
+            s2_chunks.append(jnp.sum(xf * xf, axis=-1, keepdims=True))
+
+    if not collect_stats:
+        return
+
+    s1_sm = jnp.concatenate(s1_chunks, axis=0).reshape(1, sub_m)
+    s2_sm = jnp.concatenate(s2_chunks, axis=0).reshape(1, sub_m)
+    mi_sl = pl.ds(mi, 1)
+    sm_sl = slice(sm, sm + sub_m)
+
+    if isinstance(ci, int):
+        if ci == 0 and si == 0:
+            cur1, cur2 = s1_sm, s2_sm
+        else:
+            cur1 = stats_vmem[0, mi_sl, sm_sl] + s1_sm
+            cur2 = stats_vmem[1, mi_sl, sm_sl] + s2_sm
+        stats_vmem[0, mi_sl, sm_sl] = cur1
+        stats_vmem[1, mi_sl, sm_sl] = cur2
+        if ci == 1 and si == n_s - 1 and stats_out_vmem is not None:
+            st_slot = mi & 1
+            inv_d = jnp.float32(1.0 / dim)
+            mean = (cur1 * inv_d).reshape(sub_m, 1)
+            mean_x2 = (cur2 * inv_d).reshape(sub_m, 1)
+            var = jnp.maximum(mean_x2 - mean * mean, jnp.float32(0.0))
+            inv_std = lax.rsqrt(var + jnp.float32(ln_eps))
+            stats_out_vmem[st_slot, 0, sm : sm + sub_m, :] = mean
+            stats_out_vmem[st_slot, 1, sm : sm + sub_m, :] = inv_std
+        return
+
+    if si == 0:
+        cur1 = jnp.where(ci == 0, s1_sm, stats_vmem[0, mi_sl, sm_sl] + s1_sm)
+        cur2 = jnp.where(ci == 0, s2_sm, stats_vmem[1, mi_sl, sm_sl] + s2_sm)
+    else:
+        cur1 = stats_vmem[0, mi_sl, sm_sl] + s1_sm
+        cur2 = stats_vmem[1, mi_sl, sm_sl] + s2_sm
+    stats_vmem[0, mi_sl, sm_sl] = cur1
+    stats_vmem[1, mi_sl, sm_sl] = cur2
+
+    if si == n_s - 1 and stats_out_vmem is not None:
+        st_slot = mi & 1
+
+        @pl.when(ci == 1)
+        def _write_tile_stats() -> None:
+            inv_d = jnp.float32(1.0 / dim)
+            mean = (cur1 * inv_d).reshape(sub_m, 1)
+            mean_x2 = (cur2 * inv_d).reshape(sub_m, 1)
+            var = jnp.maximum(mean_x2 - mean * mean, jnp.float32(0.0))
+            inv_std = lax.rsqrt(var + jnp.float32(ln_eps))
+            stats_out_vmem[st_slot, 0, sm : sm + sub_m, :] = mean
+            stats_out_vmem[st_slot, 1, sm : sm + sub_m, :] = inv_std
+
+
+def _wait_prev_tile_stats(
+    mi: Any,
+    bm: int,
+    stats_out_vmem: Any,
+    mean_hbm: Any,
+    inv_std_hbm: Any,
+    stats_sems: Any,
+) -> None:
+    st_slot = mi & 1
+
+    @pl.when(mi >= 2)
+    def _wait() -> None:
+        prev_sl = pl.ds(pl.multiple_of((mi - 2) * bm, NUM_LANES), bm)
+        _dma_wait(
+            stats_out_vmem.at[st_slot, 0],
+            mean_hbm.at[prev_sl, :],
+            stats_sems.at[st_slot * 2],
+        )
+        _dma_wait(
+            stats_out_vmem.at[st_slot, 1],
+            inv_std_hbm.at[prev_sl, :],
+            stats_sems.at[st_slot * 2 + 1],
+        )
+
+
+def _start_cur_tile_stats(
+    mi: Any,
+    bm: int,
+    stats_out_vmem: Any,
+    mean_hbm: Any,
+    inv_std_hbm: Any,
+    stats_sems: Any,
+) -> None:
+    st_slot = mi & 1
+    cur_sl = pl.ds(pl.multiple_of(mi * bm, NUM_LANES), bm)
+    _dma_start(
+        stats_out_vmem.at[st_slot, 0],
+        mean_hbm.at[cur_sl, :],
+        stats_sems.at[st_slot * 2],
+    )
+    _dma_start(
+        stats_out_vmem.at[st_slot, 1],
+        inv_std_hbm.at[cur_sl, :],
+        stats_sems.at[st_slot * 2 + 1],
+    )
+
+
+def _wait_tail_stats(
+    n_m: int,
+    bm: int,
+    stats_out_vmem: Any,
+    mean_hbm: Any,
+    inv_std_hbm: Any,
+    stats_sems: Any,
+) -> None:
+    for tail_mi in range(max(0, n_m - 2), n_m):
+        t_slot = tail_mi & 1
+        t_sl = pl.ds(pl.multiple_of(tail_mi * bm, NUM_LANES), bm)
+        _dma_wait(
+            stats_out_vmem.at[t_slot, 0],
+            mean_hbm.at[t_sl, :],
+            stats_sems.at[t_slot * 2],
+        )
+        _dma_wait(
+            stats_out_vmem.at[t_slot, 1],
+            inv_std_hbm.at[t_sl, :],
+            stats_sems.at[t_slot * 2 + 1],
+        )
+
+
 def _oproj_reva2a_kernel(
     out_ring_hbm: jax.Ref,  # (2, K_u, S_local) BF16
     w_o_hbm: jax.Ref,  # (D, D) BF16 (K, N)
@@ -162,11 +341,7 @@ def _oproj_reva2a_kernel(
     gate_hbm: jax.Ref,  # (8, D) FP32
     out_hbm: jax.Ref,  # (S_local, D) BF16
     peer_recv_hbm: jax.Ref,  # (K_u, S_local) BF16 HBM scratch
-    send_sems: jax.Ref,  # DMA(n_m)
-    recv_sems: jax.Ref,  # DMA(n_m)
-    local_sems: jax.Ref,  # DMA(4)
-    bsem: jax.Ref,  # REGULAR(1)
-    *,
+    *rest: jax.Ref,
     seq_len: int,
     dim: int,
     k_u: int,
@@ -175,6 +350,9 @@ def _oproj_reva2a_kernel(
     bk: int,
     uly_axis: str,
     weights_kn: bool = True,
+    fuse_ln2: bool = False,
+    ln_eps: float = 1e-6,
+    interpret: bool = False,
 ) -> None:
     """Overlaps intra-chip D2D reverse-Ulysses A2A with ``to_out1 + gate1 * o + x``.
 
@@ -185,14 +363,24 @@ def _oproj_reva2a_kernel(
     accumulator spills).
     """
     del bn, bk  # Fixed N-half=dim//2 and VREG sub-tiles (256x256).
+    if fuse_ln2:
+        mean_hbm: Any = rest[0]
+        inv_std_hbm: Any = rest[1]
+        send_sems, recv_sems, local_sems, bsem, stats_sems = rest[2:]
+    else:
+        mean_hbm = inv_std_hbm = stats_sems = None
+        send_sems, recv_sems, local_sems, bsem = rest
+
     u = lax.axis_index(uly_axis)
     peer_u = 1 - u
     peer_id = {uly_axis: peer_u}
 
     n_half_dim = dim // 2
     n_m = seq_len // bm
+    n_m_pad8 = ((n_m + 7) // 8) * 8
     sub_m = 256 if bm >= 256 and bm % 256 == 0 else bm
     sub_n = 256
+    n_s = n_half_dim // sub_n
     sub_rows = min(LN_SUB_ROWS, sub_m)
     bk_step = 1280 if k_u % 1280 == 0 else (1024 if k_u % 1024 == 0 else 512)
     n_k_half = k_u // bk_step
@@ -225,7 +413,13 @@ def _oproj_reva2a_kernel(
         gate_vmem: Any,
         w_half_vmem: Any,
         peer_vmem: Any,
+        *opt_stats_vmem: Any,
     ) -> None:
+        if fuse_ln2:
+            stats_vmem, stats_out_vmem = opt_stats_vmem
+        else:
+            stats_vmem = stats_out_vmem = None
+
         _dma_start(b_o_hbm, b_o_vmem, local_sems.at[0])
         _dma_start(gate_hbm, gate_vmem, local_sems.at[0])
 
@@ -256,7 +450,7 @@ def _oproj_reva2a_kernel(
         )
 
         def _half0_body(step: Any, own_ref: Any, x_ref: Any, out_ref: Any) -> None:
-            mi = step.index[0]
+            mi = _step_mi(step)
             slot = mi & 1
 
             if prefetch_ahead < n_m:
@@ -282,7 +476,8 @@ def _oproj_reva2a_kernel(
 
             lax.cond(mi + 1 < n_m, _prefetch_peer_next, lambda: None)
 
-            for sn in range(0, n_half_dim, sub_n):
+            for si in range(n_s):
+                sn = si * sub_n
                 b_row_bf16 = b_o_vmem[0:1, sn : sn + sub_n].astype(jnp.bfloat16)
                 g_row_bf16 = gate_vmem[0:1, sn : sn + sub_n].astype(jnp.bfloat16)
                 for sm in range(0, bm, sub_m):
@@ -322,29 +517,58 @@ def _oproj_reva2a_kernel(
                                 _KN_T_DIM_NUMBERS,
                                 preferred_element_type=jnp.float32,
                             )
-                    for r_off in range(0, sub_m, sub_rows):
-                        r_acc = slice(r_off, r_off + sub_rows)
-                        r_sl = slice(sm + r_off, sm + r_off + sub_rows)
-                        o_bf16 = acc[r_acc, :].astype(jnp.bfloat16) + b_row_bf16
-                        gated_bf16 = o_bf16 * g_row_bf16
-                        out_ref[r_sl, sn : sn + sub_n] = (
-                            x_ref[r_sl, sn : sn + sub_n] + gated_bf16
-                        )
+                    _emit_oproj_epilogue(
+                        acc,
+                        b_row_bf16,
+                        g_row_bf16,
+                        x_ref,
+                        out_ref,
+                        sm=sm,
+                        sn=sn,
+                        sub_m=sub_m,
+                        sub_n=sub_n,
+                        sub_rows=sub_rows,
+                        si=si,
+                        n_s=n_s,
+                        ci=0,
+                        mi=mi,
+                        dim=dim,
+                        ln_eps=ln_eps,
+                        stats_vmem=stats_vmem,
+                        stats_out_vmem=stats_out_vmem,
+                    )
 
-        pltpu.emit_pipeline(
-            _half0_body,
-            grid=(n_m,),
-            in_specs=[
-                pl.BlockSpec((k_u, bm), lambda mi: (0, mi)),
-                pl.BlockSpec((bm, n_half_dim), lambda mi: (mi, 0)),
-            ],
-            out_specs=[pl.BlockSpec((bm, n_half_dim), lambda mi: (mi, 0))],
-            _explicit_indices=True,
-        )(
-            out_ring_hbm.at[u],
-            x_res_hbm,
-            out_hbm.at[:, pl.ds(0, n_half_dim)],
-        )
+        if not interpret:
+            pltpu.emit_pipeline(
+                _half0_body,
+                grid=(n_m,),
+                in_specs=[
+                    pl.BlockSpec((k_u, bm), lambda mi: (0, mi)),
+                    pl.BlockSpec((bm, n_half_dim), lambda mi: (mi, 0)),
+                ],
+                out_specs=[pl.BlockSpec((bm, n_half_dim), lambda mi: (mi, 0))],
+                _explicit_indices=True,
+            )(
+                out_ring_hbm.at[u],
+                x_res_hbm,
+                out_hbm.at[:, pl.ds(0, n_half_dim)],
+            )
+        else:
+
+            def _interp_h0(own_v: Any, x_v: Any, out_v: Any) -> None:
+                for mi_i in range(n_m):
+                    m_sl = pl.ds(mi_i * bm, bm)
+                    pltpu.sync_copy(out_ring_hbm.at[u, :, m_sl], own_v)
+                    pltpu.sync_copy(x_res_hbm.at[m_sl, pl.ds(0, n_half_dim)], x_v)
+                    _half0_body((jnp.int32(mi_i),), own_v, x_v, out_v)
+                    pltpu.sync_copy(out_v, out_hbm.at[m_sl, pl.ds(0, n_half_dim)])
+
+            pl.run_scoped(
+                _interp_h0,
+                pltpu.VMEM((k_u, bm), jnp.bfloat16),
+                pltpu.VMEM((bm, n_half_dim), jnp.bfloat16),
+                pltpu.VMEM((bm, n_half_dim), jnp.bfloat16),
+            )
 
         # Half 1: peer_recv_hbm is already 100% resident in local HBM!
         w1_hbm = (
@@ -358,14 +582,19 @@ def _oproj_reva2a_kernel(
         def _half1_body(
             step: Any, own_ref: Any, peer_ref: Any, x_ref: Any, out_ref: Any
         ) -> None:
-            del step
-            for sn in range(0, n_half_dim, sub_n):
+            mi = _step_mi(step)
+            for si in range(n_s):
+                sn = si * sub_n
                 b_row_bf16 = b_o_vmem[
                     0:1, n_half_dim + sn : n_half_dim + sn + sub_n
                 ].astype(jnp.bfloat16)
                 g_row_bf16 = gate_vmem[
                     0:1, n_half_dim + sn : n_half_dim + sn + sub_n
                 ].astype(jnp.bfloat16)
+                if fuse_ln2 and si == n_s - 1:
+                    _wait_prev_tile_stats(
+                        mi, bm, stats_out_vmem, mean_hbm, inv_std_hbm, stats_sems
+                    )
                 for sm in range(0, bm, sub_m):
                     acc = jnp.zeros((sub_m, sub_n), dtype=jnp.float32)
                     for ki in range(n_k_half):
@@ -403,40 +632,418 @@ def _oproj_reva2a_kernel(
                                 _KN_T_DIM_NUMBERS,
                                 preferred_element_type=jnp.float32,
                             )
-                    for r_off in range(0, sub_m, sub_rows):
-                        r_acc = slice(r_off, r_off + sub_rows)
-                        r_sl = slice(sm + r_off, sm + r_off + sub_rows)
-                        o_bf16 = acc[r_acc, :].astype(jnp.bfloat16) + b_row_bf16
-                        gated_bf16 = o_bf16 * g_row_bf16
-                        out_ref[r_sl, sn : sn + sub_n] = (
-                            x_ref[r_sl, sn : sn + sub_n] + gated_bf16
-                        )
+                    _emit_oproj_epilogue(
+                        acc,
+                        b_row_bf16,
+                        g_row_bf16,
+                        x_ref,
+                        out_ref,
+                        sm=sm,
+                        sn=sn,
+                        sub_m=sub_m,
+                        sub_n=sub_n,
+                        sub_rows=sub_rows,
+                        si=si,
+                        n_s=n_s,
+                        ci=1,
+                        mi=mi,
+                        dim=dim,
+                        ln_eps=ln_eps,
+                        stats_vmem=stats_vmem,
+                        stats_out_vmem=stats_out_vmem,
+                    )
+                if fuse_ln2 and si == n_s - 1:
+                    _start_cur_tile_stats(
+                        mi, bm, stats_out_vmem, mean_hbm, inv_std_hbm, stats_sems
+                    )
 
-        pltpu.emit_pipeline(
-            _half1_body,
-            grid=(n_m,),
-            in_specs=[
-                pl.BlockSpec((k_u, bm), lambda mi: (0, mi)),
-                pl.BlockSpec((k_u, bm), lambda mi: (0, mi)),
-                pl.BlockSpec((bm, n_half_dim), lambda mi: (mi, 1)),
-            ],
-            out_specs=[pl.BlockSpec((bm, n_half_dim), lambda mi: (mi, 0))],
-            _explicit_indices=True,
-        )(
-            out_ring_hbm.at[u],
-            peer_recv_hbm,
-            x_res_hbm,
-            out_hbm.at[:, pl.ds(n_half_dim, n_half_dim)],
-        )
+        if not interpret:
+            pltpu.emit_pipeline(
+                _half1_body,
+                grid=(n_m,),
+                in_specs=[
+                    pl.BlockSpec((k_u, bm), lambda mi: (0, mi)),
+                    pl.BlockSpec((k_u, bm), lambda mi: (0, mi)),
+                    pl.BlockSpec((bm, n_half_dim), lambda mi: (mi, 1)),
+                ],
+                out_specs=[pl.BlockSpec((bm, n_half_dim), lambda mi: (mi, 0))],
+                _explicit_indices=True,
+            )(
+                out_ring_hbm.at[u],
+                peer_recv_hbm,
+                x_res_hbm,
+                out_hbm.at[:, pl.ds(n_half_dim, n_half_dim)],
+            )
+        else:
+
+            def _interp_h1(own_v: Any, peer_v: Any, x_v: Any, out_v: Any) -> None:
+                for mi_i in range(n_m):
+                    m_sl = pl.ds(mi_i * bm, bm)
+                    pltpu.sync_copy(out_ring_hbm.at[u, :, m_sl], own_v)
+                    pltpu.sync_copy(peer_recv_hbm.at[:, m_sl], peer_v)
+                    pltpu.sync_copy(
+                        x_res_hbm.at[m_sl, pl.ds(n_half_dim, n_half_dim)], x_v
+                    )
+                    _half1_body((jnp.int32(mi_i),), own_v, peer_v, x_v, out_v)
+                    pltpu.sync_copy(
+                        out_v, out_hbm.at[m_sl, pl.ds(n_half_dim, n_half_dim)]
+                    )
+
+            pl.run_scoped(
+                _interp_h1,
+                pltpu.VMEM((k_u, bm), jnp.bfloat16),
+                pltpu.VMEM((k_u, bm), jnp.bfloat16),
+                pltpu.VMEM((bm, n_half_dim), jnp.bfloat16),
+                pltpu.VMEM((bm, n_half_dim), jnp.bfloat16),
+            )
+
+        if fuse_ln2:
+            _wait_tail_stats(n_m, bm, stats_out_vmem, mean_hbm, inv_std_hbm, stats_sems)
 
     w_vmem_shape = (dim, n_half_dim) if weights_kn else (n_half_dim, dim)
-    pl.run_scoped(
-        body,
+    scoped_shapes: list[Any] = [
         pltpu.VMEM((NUM_SUBLANES, dim), jnp.float32),
         pltpu.VMEM((NUM_SUBLANES, dim), jnp.float32),
         pltpu.VMEM(w_vmem_shape, jnp.bfloat16),
         pltpu.VMEM((2, k_u, bm), jnp.bfloat16),
-    )
+    ]
+    if fuse_ln2:
+        scoped_shapes.extend(
+            [
+                pltpu.VMEM((2, n_m_pad8, bm), jnp.float32),
+                pltpu.VMEM((2, 2, bm, 1), jnp.float32),
+            ]
+        )
+    pl.run_scoped(body, *scoped_shapes)
+    _core_barrier(bsem, peer_id)
+
+
+def _oproj_reva2a_kernel_fast(
+    out_ring_hbm: jax.Ref,  # (2, K_u, S_local) BF16
+    w_o_hbm: jax.Ref,  # (D, D) BF16
+    b_o_hbm: jax.Ref,  # (8, D) FP32
+    x_res_hbm: jax.Ref,  # (S_local, D) BF16
+    gate_hbm: jax.Ref,  # (8, D) FP32
+    out_hbm: jax.Ref,  # (S_local, D) BF16
+    peer_recv_hbm: jax.Ref,  # (K_u, S_local) BF16 HBM scratch
+    *rest: jax.Ref,
+    seq_len: int,
+    dim: int,
+    k_u: int,
+    bm: int,
+    bn: int,
+    bk: int,
+    uly_axis: str,
+    weights_kn: bool = True,
+    fuse_ln2: bool = False,
+    ln_eps: float = 1e-6,
+    interpret: bool = False,
+) -> None:
+    """Fast ``MK-OPROJ-REVA2A``: 1x hoisted ``.T`` + single ``(2, n_m)`` rolling-W."""
+    del bn, bk
+    if fuse_ln2:
+        mean_hbm: Any = rest[0]
+        inv_std_hbm: Any = rest[1]
+        send_sems, recv_sems, local_sems, bsem, w_sems, stats_sems = rest[2:]
+    else:
+        mean_hbm = inv_std_hbm = stats_sems = None
+        send_sems, recv_sems, local_sems, bsem, w_sems = rest
+
+    u = lax.axis_index(uly_axis)
+    peer_u = 1 - u
+    peer_id = {uly_axis: peer_u}
+
+    n_half_dim = dim // 2
+    n_m = seq_len // bm
+    n_m_pad8 = ((n_m + 7) // 8) * 8
+    sub_m = 256 if bm >= 256 and bm % 256 == 0 else bm
+    sub_n = 256
+    n_s = n_half_dim // sub_n
+    sub_rows = min(LN_SUB_ROWS, sub_m)
+    bk_step = 1280 if k_u % 1280 == 0 else (1024 if k_u % 1024 == 0 else 512)
+    n_k_half = k_u // bk_step
+    assert k_u * 2 == dim and k_u % bk_step == 0 and n_half_dim % sub_n == 0
+
+    _core_barrier(bsem, peer_id)
+
+    def _start_remote_tile(mi: Any) -> None:
+        s_sl = pl.ds(pl.multiple_of(mi * bm, NUM_LANES), bm)
+        pltpu.make_async_remote_copy(
+            src_ref=out_ring_hbm.at[peer_u, :, s_sl],
+            dst_ref=peer_recv_hbm.at[:, s_sl],
+            send_sem=send_sems.at[mi],
+            recv_sem=recv_sems.at[mi],
+            device_id=peer_id,
+        ).start()
+
+    def _wait_remote_tile(mi: Any) -> None:
+        s_sl = pl.ds(pl.multiple_of(mi * bm, NUM_LANES), bm)
+        pltpu.make_async_remote_copy(
+            src_ref=out_ring_hbm.at[peer_u, :, s_sl],
+            dst_ref=peer_recv_hbm.at[:, s_sl],
+            send_sem=send_sems.at[mi],
+            recv_sem=recv_sems.at[mi],
+            device_id=peer_id,
+        ).wait()
+
+    def _w_hbm_slice(c_idx: Any, si: int) -> Any:
+        off = c_idx * n_half_dim + si * sub_n
+        if weights_kn:
+            return w_o_hbm.at[:, pl.ds(pl.multiple_of(off, NUM_LANES), sub_n)]
+        return w_o_hbm.at[pl.ds(pl.multiple_of(off, NUM_SUBLANES), sub_n), :]
+
+    def body(
+        b_o_vmem: Any,
+        gate_vmem: Any,
+        w_vmem: Any,
+        peer_vmem: Any,
+        own_t_vmem: Any,
+        peer_t_vmem: Any,
+        *opt_stats_vmem: Any,
+    ) -> None:
+        if fuse_ln2:
+            stats_vmem, stats_out_vmem = opt_stats_vmem
+        else:
+            stats_vmem = stats_out_vmem = None
+
+        _dma_start(b_o_hbm, b_o_vmem, local_sems.at[0])
+        _dma_start(gate_hbm, gate_vmem, local_sems.at[0])
+
+        prefetch_ahead = min(4, n_m)
+        for p in range(prefetch_ahead):
+            _start_remote_tile(p)
+
+        # Start W0 slice DMAs early so they fly concurrently with b_o/gate/D2D tile 0.
+        for si in range(n_s):
+            _dma_start(_w_hbm_slice(0, si), w_vmem.at[si], w_sems.at[si])
+
+        _dma_wait(b_o_hbm, b_o_vmem, local_sems.at[0])
+        _dma_wait(gate_hbm, gate_vmem, local_sems.at[0])
+        _wait_remote_tile(0)
+        _dma_start(
+            peer_recv_hbm.at[:, pl.ds(0, bm)],
+            peer_vmem.at[0],
+            local_sems.at[1],
+        )
+
+        own_k_off = u * k_u
+        peer_k_off = peer_u * k_u
+
+        def _unified_body(
+            ci: Any, mi: Any, own_ref: Any, x_ref: Any, out_ref: Any
+        ) -> None:
+            t = ci * n_m + mi
+            slot = t & 1
+
+            if prefetch_ahead < n_m:
+
+                @pl.when((ci == 0) & (mi + prefetch_ahead < n_m))
+                def _kick_remote() -> None:
+                    _start_remote_tile(mi + prefetch_ahead)
+
+            s_sl = pl.ds(pl.multiple_of(mi * bm, NUM_LANES), bm)
+            _dma_wait(
+                peer_recv_hbm.at[:, s_sl], peer_vmem.at[slot], local_sems.at[1 + slot]
+            )
+
+            @pl.when(t + 1 < 2 * n_m)
+            def _prefetch_peer_next() -> None:
+                next_mi = jnp.where(mi + 1 < n_m, mi + 1, 0)
+
+                @pl.when((ci == 0) & (mi + 1 < n_m))
+                def _wait_next_remote() -> None:
+                    _wait_remote_tile(next_mi)
+
+                n_sl = pl.ds(pl.multiple_of(next_mi * bm, NUM_LANES), bm)
+                _dma_start(
+                    peer_recv_hbm.at[:, n_sl],
+                    peer_vmem.at[1 - slot],
+                    local_sems.at[1 + (1 - slot)],
+                )
+
+            # Hoist .T ONCE per tile into contiguous VMEM scratch (10x less XLU).
+            for sm in range(0, bm, sub_m):
+                for ki in range(n_k_half):
+                    k_sl = slice(ki * bk_step, (ki + 1) * bk_step)
+                    own_t_vmem[sm : sm + sub_m, k_sl] = own_ref[k_sl, sm : sm + sub_m].T
+                    peer_t_vmem[sm : sm + sub_m, k_sl] = peer_vmem[
+                        slot, k_sl, sm : sm + sub_m
+                    ].T
+
+            def _run_slice(si: int) -> None:
+                sn = si * sub_n
+                n_col = pl.ds(pl.multiple_of(ci * n_half_dim + sn, NUM_LANES), sub_n)
+                b_row_bf16 = b_o_vmem[0:1, n_col].astype(jnp.bfloat16)
+                g_row_bf16 = gate_vmem[0:1, n_col].astype(jnp.bfloat16)
+
+                if fuse_ln2 and si == n_s - 1:
+
+                    @pl.when(ci == 1)
+                    def _wait_st() -> None:
+                        _wait_prev_tile_stats(
+                            mi, bm, stats_out_vmem, mean_hbm, inv_std_hbm, stats_sems
+                        )
+
+                for sm in range(0, bm, sub_m):
+                    acc = jnp.zeros((sub_m, sub_n), dtype=jnp.float32)
+                    for ki in range(n_k_half):
+                        k_sl = slice(ki * bk_step, (ki + 1) * bk_step)
+                        k_own = pl.ds(
+                            pl.multiple_of(own_k_off + ki * bk_step, NUM_LANES), bk_step
+                        )
+                        k_peer = pl.ds(
+                            pl.multiple_of(peer_k_off + ki * bk_step, NUM_LANES),
+                            bk_step,
+                        )
+                        if weights_kn:
+                            acc = acc + lax.dot(
+                                own_t_vmem[sm : sm + sub_m, k_sl],
+                                w_vmem[si, k_own, :],
+                                preferred_element_type=jnp.float32,
+                            )
+                            acc = acc + lax.dot(
+                                peer_t_vmem[sm : sm + sub_m, k_sl],
+                                w_vmem[si, k_peer, :],
+                                preferred_element_type=jnp.float32,
+                            )
+                        else:
+                            acc = acc + lax.dot_general(
+                                own_t_vmem[sm : sm + sub_m, k_sl],
+                                w_vmem[si, :, k_own],
+                                _NT_DIM_NUMBERS,
+                                preferred_element_type=jnp.float32,
+                            )
+                            acc = acc + lax.dot_general(
+                                peer_t_vmem[sm : sm + sub_m, k_sl],
+                                w_vmem[si, :, k_peer],
+                                _NT_DIM_NUMBERS,
+                                preferred_element_type=jnp.float32,
+                            )
+                    _emit_oproj_epilogue(
+                        acc,
+                        b_row_bf16,
+                        g_row_bf16,
+                        x_ref,
+                        out_ref,
+                        sm=sm,
+                        sn=sn,
+                        sub_m=sub_m,
+                        sub_n=sub_n,
+                        sub_rows=sub_rows,
+                        si=si,
+                        n_s=n_s,
+                        ci=ci,
+                        mi=mi,
+                        dim=dim,
+                        ln_eps=ln_eps,
+                        stats_vmem=stats_vmem,
+                        stats_out_vmem=stats_out_vmem,
+                    )
+
+                if fuse_ln2 and si == n_s - 1:
+
+                    @pl.when(ci == 1)
+                    def _start_st() -> None:
+                        _start_cur_tile_stats(
+                            mi, bm, stats_out_vmem, mean_hbm, inv_std_hbm, stats_sems
+                        )
+
+            if n_m == 1:
+                for si in range(n_s):
+                    _dma_wait(_w_hbm_slice(ci, si), w_vmem.at[si], w_sems.at[si])
+                    _run_slice(si)
+
+                    @pl.when(ci == 0)
+                    def _pf_single(_si: int = si) -> None:
+                        _dma_start(_w_hbm_slice(1, _si), w_vmem.at[_si], w_sems.at[_si])
+
+                return
+
+            is_first = mi == 0
+            is_last = mi == n_m - 1
+            is_steady = (~is_first) & (~is_last)
+
+            @pl.when(is_steady)
+            def _steady() -> None:
+                for si in range(n_s):
+                    _run_slice(si)
+
+            @pl.when(is_first)
+            def _first() -> None:
+                for si in range(n_s):
+                    _dma_wait(_w_hbm_slice(ci, si), w_vmem.at[si], w_sems.at[si])
+                    _run_slice(si)
+
+            @pl.when(is_last)
+            def _last() -> None:
+                for si in range(n_s):
+                    _run_slice(si)
+
+                    @pl.when(ci == 0)
+                    def _pf(_si: int = si) -> None:
+                        _dma_start(_w_hbm_slice(1, _si), w_vmem.at[_si], w_sems.at[_si])
+
+        if not interpret:
+
+            def _ep_body(own_ref: Any, x_ref: Any, out_ref: Any) -> None:
+                _unified_body(
+                    pl.program_id(0), pl.program_id(1), own_ref, x_ref, out_ref
+                )
+
+            pltpu.emit_pipeline(
+                _ep_body,
+                grid=(2, n_m),
+                in_specs=[
+                    pl.BlockSpec((k_u, bm), lambda ci, mi: (0, mi)),
+                    pl.BlockSpec((bm, n_half_dim), lambda ci, mi: (mi, ci)),
+                ],
+                out_specs=[pl.BlockSpec((bm, n_half_dim), lambda ci, mi: (mi, ci))],
+            )(
+                out_ring_hbm.at[u],
+                x_res_hbm,
+                out_hbm,
+            )
+        else:
+
+            def _interp_2d(own_v: Any, x_v: Any, out_v: Any) -> None:
+                for ci_i in range(2):
+                    c_sl = pl.ds(ci_i * n_half_dim, n_half_dim)
+                    for mi_i in range(n_m):
+                        m_sl = pl.ds(mi_i * bm, bm)
+                        pltpu.sync_copy(out_ring_hbm.at[u, :, m_sl], own_v)
+                        pltpu.sync_copy(x_res_hbm.at[m_sl, c_sl], x_v)
+                        _unified_body(
+                            jnp.int32(ci_i), jnp.int32(mi_i), own_v, x_v, out_v
+                        )
+                        pltpu.sync_copy(out_v, out_hbm.at[m_sl, c_sl])
+
+            pl.run_scoped(
+                _interp_2d,
+                pltpu.VMEM((k_u, bm), jnp.bfloat16),
+                pltpu.VMEM((bm, n_half_dim), jnp.bfloat16),
+                pltpu.VMEM((bm, n_half_dim), jnp.bfloat16),
+            )
+
+        if fuse_ln2:
+            _wait_tail_stats(n_m, bm, stats_out_vmem, mean_hbm, inv_std_hbm, stats_sems)
+
+    w_vmem_shape = (n_s, dim, sub_n) if weights_kn else (n_s, sub_n, dim)
+    scoped_shapes: list[Any] = [
+        pltpu.VMEM((NUM_SUBLANES, dim), jnp.float32),
+        pltpu.VMEM((NUM_SUBLANES, dim), jnp.float32),
+        pltpu.VMEM(w_vmem_shape, jnp.bfloat16),
+        pltpu.VMEM((2, k_u, bm), jnp.bfloat16),
+        pltpu.VMEM((bm, k_u), jnp.bfloat16),
+        pltpu.VMEM((bm, k_u), jnp.bfloat16),
+    ]
+    if fuse_ln2:
+        scoped_shapes.extend(
+            [
+                pltpu.VMEM((2, n_m_pad8, bm), jnp.float32),
+                pltpu.VMEM((2, 2, bm, 1), jnp.float32),
+            ]
+        )
+    pl.run_scoped(body, *scoped_shapes)
     _core_barrier(bsem, peer_id)
 
 
@@ -454,8 +1061,11 @@ def oproj_reva2a_bhsd(
     bk: int = DEFAULT_BK,
     collective_id: int = 7,
     vmem_limit_bytes: int | None = None,
-    interpret: bool = False,
-) -> jax.Array:
+    interpret: bool | Any = False,
+    fast: bool | None = None,
+    fuse_ln2: bool | None = None,
+    ln2_eps: float = 1e-6,
+) -> jax.Array | tuple[jax.Array, jax.Array, jax.Array]:
     """Device-local (inside ``shard_map``) ``MK-OPROJ-REVA2A`` over ``uly=2``.
 
     Args:
@@ -464,6 +1074,10 @@ def oproj_reva2a_bhsd(
         b_o: ``(D,)`` bias.
         x_res: ``(S_local, D)`` BF16 residual input.
         gate: ``(D,)`` or ``(1, D)`` BF16/FP32 self-attention gate.
+        fast: Override ``VLLM_OMNI_TPU_WAN_OPROJ_FAST``.
+        fuse_ln2: Override ``VLLM_OMNI_TPU_WAN_OPROJ_FUSE_LN2``; when True,
+            returns ``(out, mean, inv_std)`` with ``(S_local, 1)`` FP32 stats.
+        ln2_eps: LayerNorm epsilon for ``inv_std`` when ``fuse_ln2=True``.
     """
     u_size, k_u, seq_len = out_ring.shape
     dim = x_res.shape[-1]
@@ -472,11 +1086,15 @@ def oproj_reva2a_bhsd(
             f"MK-OPROJ-REVA2A expects uly=2 with out_ring=(2, {dim // 2}, S), "
             f"got {out_ring.shape}"
         )
+    eff_fast = wan_oproj_fast_enabled() if fast is None else bool(fast)
+    eff_fuse_ln2 = wan_oproj_fuse_ln2_enabled() if fuse_ln2 is None else bool(fuse_ln2)
     eff_bm = _choose_bm(seq_len, bm)
     eff_bn = _choose_block_dim(dim, bn)
     eff_bk = _choose_block_dim(k_u, bk)
     n_m = seq_len // eff_bm
-    vmem_limit = _resolve_vmem_limit_bytes(vmem_limit_bytes, interpret)
+    n_s = (dim // 2) // 256
+    is_interp = bool(interpret)
+    vmem_limit = _resolve_vmem_limit_bytes(vmem_limit_bytes, is_interp)
 
     b_o_8 = jnp.broadcast_to(
         b_o.reshape(-1).astype(jnp.float32)[None, :], (NUM_SUBLANES, dim)
@@ -490,14 +1108,40 @@ def oproj_reva2a_bhsd(
         "vmem_limit_bytes": vmem_limit,
         "collective_id": collective_id,
     }
-    if not interpret:
+    if not is_interp:
         compiler_kwargs["flags"] = {"XLA_TPU_FORCE_LP_LLO_SCHEDULER": True}
         compiler_kwargs["disable_bounds_checks"] = True
         compiler_kwargs["skip_device_barrier"] = True
 
-    out, _ = pl.pallas_call(
+    out_shapes = [
+        jax.ShapeDtypeStruct((seq_len, dim), jnp.bfloat16),
+        jax.ShapeDtypeStruct((k_u, seq_len), jnp.bfloat16),
+    ]
+    out_specs = [hbm, hbm]
+    if eff_fuse_ln2:
+        out_shapes.extend(
+            [
+                jax.ShapeDtypeStruct((seq_len, 1), jnp.float32),
+                jax.ShapeDtypeStruct((seq_len, 1), jnp.float32),
+            ]
+        )
+        out_specs.extend([hbm, hbm])
+
+    scratch_shapes: list[Any] = [
+        pltpu.SemaphoreType.DMA((n_m,)),
+        pltpu.SemaphoreType.DMA((n_m,)),
+        pltpu.SemaphoreType.DMA((4,)),
+        pltpu.SemaphoreType.REGULAR((1,)),
+    ]
+    if eff_fast:
+        scratch_shapes.append(pltpu.SemaphoreType.DMA((n_s,)))
+    if eff_fuse_ln2:
+        scratch_shapes.append(pltpu.SemaphoreType.DMA((4,)))
+
+    kernel_fn = _oproj_reva2a_kernel_fast if eff_fast else _oproj_reva2a_kernel
+    res = pl.pallas_call(
         functools.partial(
-            _oproj_reva2a_kernel,
+            kernel_fn,
             seq_len=seq_len,
             dim=dim,
             k_u=k_u,
@@ -506,26 +1150,23 @@ def oproj_reva2a_bhsd(
             bk=eff_bk,
             uly_axis=uly_axis,
             weights_kn=weights_kn,
+            fuse_ln2=eff_fuse_ln2,
+            ln_eps=float(ln2_eps),
+            interpret=is_interp,
         ),
-        out_shape=[
-            jax.ShapeDtypeStruct((seq_len, dim), jnp.bfloat16),
-            jax.ShapeDtypeStruct((k_u, seq_len), jnp.bfloat16),
-        ],
+        out_shape=out_shapes,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=0,
             in_specs=[hbm] * 5,
-            out_specs=[hbm, hbm],
-            scratch_shapes=[
-                pltpu.SemaphoreType.DMA((n_m,)),
-                pltpu.SemaphoreType.DMA((n_m,)),
-                pltpu.SemaphoreType.DMA((4,)),
-                pltpu.SemaphoreType.REGULAR((1,)),
-            ],
+            out_specs=out_specs,
+            scratch_shapes=scratch_shapes,
         ),
         compiler_params=pltpu.CompilerParams(**compiler_kwargs),
         interpret=interpret,
     )(out_ring, w_o, b_o_8, x_res, gate_8)
-    return out
+    if eff_fuse_ln2:
+        return res[0], res[2], res[3]
+    return res[0]
 
 
 # ==============================================================================
@@ -584,6 +1225,9 @@ def _oproj_xattn_ring_attn_reva2a_op(
     has_precomputed_stats: bool,
     fuse_final_norm: bool,
     weights_kn: bool = True,
+    fast_oproj: bool = False,
+    fuse_ln2: bool = False,
+    ln2_eps_bits: int = 0x358637BD,  # 1e-6
 ) -> Any:
     """Single-``jax_op`` Track D: ring attention + ``MK-OPROJ-REVA2A``."""
     from torch_tpu._internal import pallas as torch_pallas
@@ -595,6 +1239,7 @@ def _oproj_xattn_ring_attn_reva2a_op(
     spec_qk = PartitionSpec("batch", "ring", "uly", None, None, None)
     spec_2d = PartitionSpec("batch", "ring", "uly", None, None)
     spec_rep = PartitionSpec()
+    ln2_eps = struct.unpack("<f", struct.pack("<I", ln2_eps_bits))[0]
 
     def _run(
         q: jax.Array,
@@ -606,7 +1251,7 @@ def _oproj_xattn_ring_attn_reva2a_op(
         x_res: jax.Array,
         gate1: jax.Array,
         scale: float,
-    ) -> jax.Array:
+    ) -> jax.Array | tuple[jax.Array, jax.Array, jax.Array]:
         q_u = lax.all_to_all(q, "uly", split_axis=0, concat_axis=0, tiled=True)
         k_u = lax.all_to_all(k, "uly", split_axis=0, concat_axis=0, tiled=True)
         v_u = lax.all_to_all(v, "uly", split_axis=0, concat_axis=0, tiled=True)
@@ -635,13 +1280,37 @@ def _oproj_xattn_ring_attn_reva2a_op(
             gate1,
             weights_kn=weights_kn,
             uly_axis="uly",
+            fast=fast_oproj,
+            fuse_ln2=fuse_ln2,
+            ln2_eps=ln2_eps,
         )
 
     tag = "_st" if has_precomputed_stats else ""
+    fast_tag = "_fast" if fast_oproj else ""
+    ln2_tag = f"_ln2_{ln2_eps_bits:08x}" if fuse_ln2 else ""
     op_name = (
         f"pallas::wan_mk_attn_reva2a_{outer_size}_{ring_size}_{uly_size}"
         f"_{heads}_{head_dim}_{kv_seq_len or 0}{tag}_{int(weights_kn)}"
+        f"{fast_tag}{ln2_tag}"
     )
+    out_spec = (spec_2d, spec_2d, spec_2d) if fuse_ln2 else spec_2d
+    out_part_specs = (spec_2d, spec_2d, spec_2d) if fuse_ln2 else (spec_2d,)
+
+    def _wrap_out(res: Any) -> Any:
+        if fuse_ln2:
+            out, m, inv_s = res
+            return out[None, None, None], m[None, None, None], inv_s[None, None, None]
+        return res[None, None, None]
+
+    def _fake_out(x_res: Any) -> Any:
+        if fuse_ln2:
+            st_shape = (*x_res.shape[:-1], 1)
+            return (
+                x_res.new_empty(x_res.shape),
+                x_res.new_empty(st_shape, dtype=torch.float32),
+                x_res.new_empty(st_shape, dtype=torch.float32),
+            )
+        return x_res.new_empty(x_res.shape)
 
     if has_precomputed_stats:
 
@@ -655,18 +1324,20 @@ def _oproj_xattn_ring_attn_reva2a_op(
             x_res: jax.Array,
             gate1: jax.Array,
             scale: float,
-        ) -> jax.Array:
-            return _run(
-                q[0, 0, 0],
-                k[0, 0, 0],
-                v[0, 0, 0],
-                stats[0, 0, 0],
-                w_o1,
-                b_o1,
-                x_res[0, 0, 0],
-                gate1,
-                scale,
-            )[None, None, None]
+        ) -> Any:
+            return _wrap_out(
+                _run(
+                    q[0, 0, 0],
+                    k[0, 0, 0],
+                    v[0, 0, 0],
+                    stats[0, 0, 0],
+                    w_o1,
+                    b_o1,
+                    x_res[0, 0, 0],
+                    gate1,
+                    scale,
+                )
+            )
 
         def _fn_st(
             q: jax.Array,
@@ -678,7 +1349,7 @@ def _oproj_xattn_ring_attn_reva2a_op(
             x_res: jax.Array,
             gate1: jax.Array,
             scale: float,
-        ) -> jax.Array:
+        ) -> Any:
             return jax.shard_map(
                 functools.partial(_body_st, scale=scale),
                 mesh=mesh,
@@ -692,7 +1363,7 @@ def _oproj_xattn_ring_attn_reva2a_op(
                     spec_2d,
                     spec_rep,
                 ),
-                out_specs=spec_2d,
+                out_specs=out_spec,
                 check_vma=False,
             )(q, k, v, stats, w_o1, b_o1, x_res, gate1)
 
@@ -711,12 +1382,10 @@ def _oproj_xattn_ring_attn_reva2a_op(
                 spec_rep,
                 None,
             ),
-            output_partition_specs=(spec_2d,),
+            output_partition_specs=out_part_specs,
         )
         op.register_fake(
-            lambda q, k, v, stats, w_o1, b_o1, x_res, gate1, scale: x_res.new_empty(
-                x_res.shape
-            )
+            lambda q, k, v, stats, w_o1, b_o1, x_res, gate1, scale: _fake_out(x_res)
         )
         return op
 
@@ -729,18 +1398,20 @@ def _oproj_xattn_ring_attn_reva2a_op(
         x_res: jax.Array,
         gate1: jax.Array,
         scale: float,
-    ) -> jax.Array:
-        return _run(
-            q[0, 0, 0],
-            k[0, 0, 0],
-            v[0, 0, 0],
-            None,
-            w_o1,
-            b_o1,
-            x_res[0, 0, 0],
-            gate1,
-            scale,
-        )[None, None, None]
+    ) -> Any:
+        return _wrap_out(
+            _run(
+                q[0, 0, 0],
+                k[0, 0, 0],
+                v[0, 0, 0],
+                None,
+                w_o1,
+                b_o1,
+                x_res[0, 0, 0],
+                gate1,
+                scale,
+            )
+        )
 
     def _fn(
         q: jax.Array,
@@ -751,7 +1422,7 @@ def _oproj_xattn_ring_attn_reva2a_op(
         x_res: jax.Array,
         gate1: jax.Array,
         scale: float,
-    ) -> jax.Array:
+    ) -> Any:
         return jax.shard_map(
             functools.partial(_body, scale=scale),
             mesh=mesh,
@@ -764,7 +1435,7 @@ def _oproj_xattn_ring_attn_reva2a_op(
                 spec_2d,
                 spec_rep,
             ),
-            out_specs=spec_2d,
+            out_specs=out_spec,
             check_vma=False,
         )(q, k, v, w_o1, b_o1, x_res, gate1)
 
@@ -782,11 +1453,9 @@ def _oproj_xattn_ring_attn_reva2a_op(
             spec_rep,
             None,
         ),
-        output_partition_specs=(spec_2d,),
+        output_partition_specs=out_part_specs,
     )
-    op.register_fake(
-        lambda q, k, v, w_o1, b_o1, x_res, gate1, scale: x_res.new_empty(x_res.shape)
-    )
+    op.register_fake(lambda q, k, v, w_o1, b_o1, x_res, gate1, scale: _fake_out(x_res))
     return op
 
 
@@ -807,6 +1476,9 @@ def _mk_qkv_attn_reva2a_op(
     weight_layout: str,
     qkv_weights_kn: bool,
     o1_weights_kn: bool,
+    fast_oproj: bool = False,
+    fuse_ln2: bool = False,
+    ln2_eps_bits: int = 0x358637BD,  # 1e-6
 ) -> Any:
     """Single-``jax_op`` Track C+A+D: ``qkv_rope_d2d`` + ``ring`` + ``oproj_reva2a``."""
     from torch_tpu._internal import pallas as torch_pallas
@@ -821,6 +1493,9 @@ def _mk_qkv_attn_reva2a_op(
     spec_1d = PartitionSpec("batch", "ring", "uly", None)
     spec_2d = PartitionSpec("batch", "ring", "uly", None, None)
     spec_rep = PartitionSpec()
+    ln2_eps = struct.unpack("<f", struct.pack("<I", ln2_eps_bits))[0]
+    out_spec = (spec_2d, spec_2d, spec_2d) if fuse_ln2 else spec_2d
+    out_part_specs = (spec_2d, spec_2d, spec_2d) if fuse_ln2 else (spec_2d,)
 
     def _fn(
         x: jax.Array,
@@ -840,7 +1515,7 @@ def _mk_qkv_attn_reva2a_op(
         eps_qk: float,
         q_scale: float,
         softmax_scale: float,
-    ) -> jax.Array:
+    ) -> Any:
         def _body(
             x_s: jax.Array,
             sc_s: jax.Array,
@@ -855,7 +1530,7 @@ def _mk_qkv_attn_reva2a_op(
             w_o1_s: jax.Array,
             b_o1_s: jax.Array,
             gate_s: jax.Array,
-        ) -> jax.Array:
+        ) -> Any:
             q_u, k_u, v_u, st_u = qkv_rope_d2d_jax(
                 x_s[0, 0, 0],
                 sc_s[0, 0, 0],
@@ -903,7 +1578,7 @@ def _mk_qkv_attn_reva2a_op(
                 v_bhsd[None],
                 **attn_kwargs,
             )[0].reshape(uly_size, (heads // uly_size) * head_dim, s_local)
-            out = oproj_reva2a_bhsd(
+            res = oproj_reva2a_bhsd(
                 out_ring,
                 w_o1_s,
                 b_o1_s,
@@ -911,8 +1586,18 @@ def _mk_qkv_attn_reva2a_op(
                 gate_s,
                 weights_kn=o1_weights_kn,
                 uly_axis="uly",
+                fast=fast_oproj,
+                fuse_ln2=fuse_ln2,
+                ln2_eps=ln2_eps,
             )
-            return out[None, None, None]
+            if fuse_ln2:
+                out, m, inv_s = cast(tuple[jax.Array, jax.Array, jax.Array], res)
+                return (
+                    out[None, None, None],
+                    m[None, None, None],
+                    inv_s[None, None, None],
+                )
+            return cast(jax.Array, res)[None, None, None]
 
         return jax.shard_map(
             _body,
@@ -932,7 +1617,7 @@ def _mk_qkv_attn_reva2a_op(
                 spec_rep,
                 spec_rep,
             ),
-            out_specs=spec_2d,
+            out_specs=out_spec,
             check_vma=False,
         )(
             x,
@@ -950,10 +1635,13 @@ def _mk_qkv_attn_reva2a_op(
             gate1,
         )
 
+    fast_tag = "_fast" if fast_oproj else ""
+    ln2_tag = f"_ln2_{ln2_eps_bits:08x}" if fuse_ln2 else ""
     op_name = (
         f"pallas::wan_mk_qkv_attn_reva2a_{outer_size}_{ring_size}_{uly_size}"
         f"_{heads}_{head_dim}_{kv_seq_len or 0}_{block_rows}_{m_sub}"
         f"_{int(qkv_weights_kn)}_{int(o1_weights_kn)}_{int(prescale)}"
+        f"{fast_tag}{ln2_tag}"
     )
     op = torch_pallas.jax_op(
         op_name,
@@ -978,27 +1666,57 @@ def _mk_qkv_attn_reva2a_op(
             None,
             None,
         ),
-        output_partition_specs=(spec_2d,),
+        output_partition_specs=out_part_specs,
     )
-    op.register_fake(
-        lambda x,
-        scale_msa,
-        shift_msa,
-        w_qkv,
-        b_qkv,
-        wq_norm,
-        wk_norm,
-        cos,
-        sin,
-        valid_local_len,
-        w_o1,
-        b_o1,
-        gate1,
-        eps_norm1,
-        eps_qk,
-        q_scale,
-        softmax_scale: x.new_empty((*x.shape[:3], x.shape[4], x.shape[5]))
-    )
+
+    def _fake_cd(
+        x: Any,
+        scale_msa: Any,
+        shift_msa: Any,
+        w_qkv: Any,
+        b_qkv: Any,
+        wq_norm: Any,
+        wk_norm: Any,
+        cos: Any,
+        sin: Any,
+        valid_local_len: Any,
+        w_o1: Any,
+        b_o1: Any,
+        gate1: Any,
+        eps_norm1: float,
+        eps_qk: float,
+        q_scale: float,
+        softmax_scale: float,
+    ) -> Any:
+        del (
+            scale_msa,
+            shift_msa,
+            w_qkv,
+            b_qkv,
+            wq_norm,
+            wk_norm,
+            cos,
+            sin,
+            valid_local_len,
+            w_o1,
+            b_o1,
+            gate1,
+            eps_norm1,
+            eps_qk,
+            q_scale,
+            softmax_scale,
+        )
+        out_f = x.new_empty((*x.shape[:3], x.shape[4], x.shape[5]))
+        if fuse_ln2:
+            st_shape = (*x.shape[:3], x.shape[4], 1)
+            return (
+                out_f,
+                x.new_empty(st_shape, dtype=torch.float32),
+                x.new_empty(st_shape, dtype=torch.float32),
+            )
+        return out_f
+
+    op.register_fake(_fake_cd)
     return op
 
 
@@ -1087,6 +1805,7 @@ def patch_wan_mk_oproj_xattn() -> None:
         return
     use_oproj_kn = wan_oproj_kn_enabled()
     replace_oproj_weights = _env_bool_flag(WAN_OPROJ_KN_REPLACE_ENV, True)
+    use_oproj_fast = wan_oproj_fast_enabled()
 
     from vllm_omni.diffusion.attention.backends.abstract import (
         AttentionMetadata,
@@ -1098,8 +1817,13 @@ def patch_wan_mk_oproj_xattn() -> None:
     from vllm_torchtpu.utils import synchronize_tensors
 
     from vllm_omni_torchtpu.kernels.megakernels.cross_attn_subblock import (
+        _clear_pending_ln2_stats,
         _PendingCrossAttn,
+        _set_pending_ln2_stats,
+        wan_mk_cross_attn_enabled,
     )
+
+    use_fuse_ln2 = wan_oproj_fuse_ln2_enabled() and wan_mk_cross_attn_enabled()
 
     current = WanTransformerBlock.forward
     if getattr(current, _BLOCK_PATCHED, False):
@@ -1182,6 +1906,8 @@ def patch_wan_mk_oproj_xattn() -> None:
 
         used_reva2a = False
         o1_kn: bool | None = None
+        ln2_mean: torch.Tensor | None = None
+        ln2_inv_std: torch.Tensor | None = None
         if (
             hidden_states.device.type == "tpu"
             and hidden_states.dtype == torch.bfloat16
@@ -1259,6 +1985,14 @@ def patch_wan_mk_oproj_xattn() -> None:
                     kv_seq_len = ru_mod._ring_padded_kv_seq_len(
                         s_local, ring_size=ring_size, uly_size=uly_size
                     )
+                    extra_op_kw: dict[str, Any] = {}
+                    if use_oproj_fast:
+                        extra_op_kw["fast_oproj"] = True
+                    if use_fuse_ln2:
+                        extra_op_kw["fuse_ln2"] = True
+                        extra_op_kw["ln2_eps_bits"] = _float_bits(
+                            float(getattr(getattr(self, "norm2", None), "eps", 1e-6))
+                        )
                     if use_mk_qkv:
                         block_rows, m_sub, k_chunk, n_sub, weight_layout = (
                             _mk_qkv_tiling()
@@ -1284,8 +2018,9 @@ def patch_wan_mk_oproj_xattn() -> None:
                             weight_layout,
                             qkv_weights_kn,
                             bool(o1_kn),
+                            **extra_op_kw,
                         )
-                        hidden_states = fused_cd_op(
+                        cd_res = fused_cd_op(
                             hidden_states.reshape(1, 1, 1, 1, s_local, 5120),
                             scale_msa.reshape(1, 1, 1, 1, 1, 5120),
                             shift_msa.reshape(1, 1, 1, 1, 1, 5120),
@@ -1307,7 +2042,14 @@ def patch_wan_mk_oproj_xattn() -> None:
                             float(self.attn1.norm_q.variance_epsilon),
                             float(q_scale),
                             float(softmax_scale),
-                        ).reshape(1, s_local, 5120)
+                        )
+                        if use_fuse_ln2:
+                            out_t, mean_t, inv_std_t = cd_res
+                            hidden_states = out_t.reshape(1, s_local, 5120)
+                            ln2_mean = mean_t.reshape(1, s_local, 1)
+                            ln2_inv_std = inv_std_t.reshape(1, s_local, 1)
+                        else:
+                            hidden_states = cd_res.reshape(1, s_local, 5120)
                     else:
                         qkv, _ = self.attn1.to_qkv(norm_hidden_states)
                         stats_op = rope_mod._qkv_norm_rope_bhsd_stats_op(
@@ -1348,8 +2090,9 @@ def patch_wan_mk_oproj_xattn() -> None:
                             True,
                             True,
                             weights_kn=bool(o1_kn),
+                            **extra_op_kw,
                         )
-                        hidden_states = fused_d_op(
+                        d_res = fused_d_op(
                             q_bhsd.reshape(
                                 1,
                                 1,
@@ -1382,7 +2125,14 @@ def patch_wan_mk_oproj_xattn() -> None:
                             hidden_states.reshape(1, 1, 1, s_local, 5120),
                             gate_msa,
                             float(softmax_scale),
-                        ).reshape(1, s_local, 5120)
+                        )
+                        if use_fuse_ln2:
+                            out_t, mean_t, inv_std_t = d_res
+                            hidden_states = out_t.reshape(1, s_local, 5120)
+                            ln2_mean = mean_t.reshape(1, s_local, 1)
+                            ln2_inv_std = inv_std_t.reshape(1, s_local, 1)
+                        else:
+                            hidden_states = d_res.reshape(1, s_local, 5120)
                     used_reva2a = True
 
         if not used_reva2a:
@@ -1406,8 +2156,15 @@ def patch_wan_mk_oproj_xattn() -> None:
                     * gate_msa
                 ).type_as(hidden_states)
 
-        norm_hidden_states = self.norm2(hidden_states).type_as(hidden_states)
-        attn2_out = self.attn2(norm_hidden_states, encoder_hidden_states, None)
+        if ln2_mean is not None and ln2_inv_std is not None:
+            _set_pending_ln2_stats(self, hidden_states, ln2_mean, ln2_inv_std)
+        try:
+            norm_hidden_states = self.norm2(hidden_states).type_as(hidden_states)
+            attn2_out = self.attn2(norm_hidden_states, encoder_hidden_states, None)
+        finally:
+            if ln2_mean is not None or ln2_inv_std is not None:
+                _clear_pending_ln2_stats(self)
+        del ln2_mean, ln2_inv_std
         used_mk_cross_attn = isinstance(attn2_out, _PendingCrossAttn)
         hidden_states = (hidden_states + attn2_out).type_as(hidden_states)
 
@@ -1523,6 +2280,8 @@ def patch_wan_mk_oproj_xattn() -> None:
     setattr(_mk_oproj_xattn_block_forward, _BLOCK_PATCHED, True)
     WanTransformerBlock.forward = _mk_oproj_xattn_block_forward
     logger.info(
-        "Applied TPU patch: Track D (reva2a=True, oproj_kn=%s).",
+        "Applied TPU patch: Track D (reva2a=True, oproj_kn=%s, fast=%s, fuse_ln2=%s).",
         use_oproj_kn,
+        use_oproj_fast,
+        use_fuse_ln2,
     )

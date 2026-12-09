@@ -1079,3 +1079,250 @@ def test_cross_attn_subblock_pack_kn_replace_and_inference_mode(
             atol=1e-2,
             rtol=1e-2,
         )
+
+
+@pytest.mark.parametrize("sq", [256, 600])
+@pytest.mark.parametrize("ln2_mode", ["pallas", "jax"])
+def test_cross_attn_subblock_precomputed_ln2_stats_parity(
+    sq: int, ln2_mode: str
+) -> None:
+    """Precomputed ``(mean, inv_std)`` matches standalone LN2 across modes and pad."""
+    torch.manual_seed(53)
+    batch, skv, nh, hd = 1, 32, 4, 128
+    dim = nh * hd
+    scale = 1.0 / math.sqrt(hd)
+    ln_eps = 1e-6
+
+    x = (torch.randn(batch, sq, dim) * 0.4 + 0.15).to(torch.bfloat16)
+    ln2_w = (torch.ones(dim) + torch.randn(dim) * 0.1).to(torch.bfloat16)
+    ln2_b = (torch.randn(dim) * 0.05).to(torch.bfloat16)
+    w_q_nk = (torch.randn(dim, dim) * (1.0 / math.sqrt(dim))).to(torch.bfloat16)
+    w_o2_nk = (torch.randn(dim, dim) * (1.0 / math.sqrt(dim))).to(torch.bfloat16)
+    b_q = (torch.randn(dim) * 0.05).to(torch.bfloat16)
+    b_o2 = (torch.randn(dim) * 0.05).to(torch.bfloat16)
+    k_hm = (torch.randn(batch, nh, skv, hd) * 0.4).to(torch.bfloat16)
+    v_hm = (torch.randn(batch, nh, skv, hd) * 0.4).to(torch.bfloat16)
+    norm_q_w = (torch.ones(dim) + torch.randn(dim) * 0.1).to(torch.bfloat16)
+
+    ref = _ref_cross_attn_subblock(
+        x,
+        ln2_w,
+        ln2_b,
+        w_q_nk,
+        b_q,
+        k_hm,
+        v_hm,
+        norm_q_w,
+        w_o2_nk,
+        b_o2,
+        ln_eps=ln_eps,
+        scale=scale,
+    )
+
+    def _to_jnp(t: torch.Tensor) -> jax.Array:
+        return jnp.asarray(t.float().numpy()).astype(jnp.bfloat16)
+
+    x_j = _to_jnp(x)
+    xf = x_j.astype(jnp.float32)
+    inv_d = jnp.float32(1.0 / dim)
+    pre_mean = jnp.sum(xf, axis=-1, keepdims=True) * inv_d
+    pre_ex2 = jnp.sum(xf * xf, axis=-1, keepdims=True) * inv_d
+    pre_inv_std = jax.lax.rsqrt(
+        jnp.maximum(pre_ex2 - pre_mean * pre_mean, jnp.float32(0.0))
+        + jnp.float32(ln_eps)
+    )
+
+    cand = cross_attn_subblock.cross_attn_subblock_bshd(
+        x_j,
+        _to_jnp(ln2_w),
+        _to_jnp(ln2_b),
+        _to_jnp(w_q_nk),
+        _to_jnp(b_q),
+        _to_jnp(k_hm),
+        _to_jnp(v_hm),
+        jnp.asarray(norm_q_w.float().numpy(), dtype=jnp.float32) * (scale * LOG2_E),
+        _to_jnp(w_o2_nk),
+        _to_jnp(b_o2),
+        pre_mean=pre_mean,
+        pre_inv_std=pre_inv_std,
+        ln_eps=ln_eps,
+        q_kn=False,
+        o2_kn=False,
+        kv_head_major=True,
+        ln2_mode=ln2_mode,
+        interpret=True,
+    )
+    plain = cross_attn_subblock.cross_attn_subblock_bshd(
+        x_j,
+        _to_jnp(ln2_w),
+        _to_jnp(ln2_b),
+        _to_jnp(w_q_nk),
+        _to_jnp(b_q),
+        _to_jnp(k_hm),
+        _to_jnp(v_hm),
+        jnp.asarray(norm_q_w.float().numpy(), dtype=jnp.float32) * (scale * LOG2_E),
+        _to_jnp(w_o2_nk),
+        _to_jnp(b_o2),
+        ln_eps=ln_eps,
+        q_kn=False,
+        o2_kn=False,
+        kv_head_major=True,
+        ln2_mode=ln2_mode,
+        interpret=True,
+    )
+    cand_np = np.asarray(cand, dtype=np.float32)
+    plain_np = np.asarray(plain, dtype=np.float32)
+    rel_vs_plain = float(np.linalg.norm(cand_np - plain_np) / np.linalg.norm(plain_np))
+    assert rel_vs_plain < 1e-4, f"rel_vs_plain={rel_vs_plain:.3e}"
+    diff = np.abs(cand_np - ref)
+    assert float(diff.max()) < 2.5e-2
+    assert float(diff.mean()) < 1.5e-3
+    cos = float(
+        np.dot(cand_np.ravel(), ref.ravel())
+        / (np.linalg.norm(cand_np.ravel()) * np.linalg.norm(ref.ravel()))
+    )
+    assert cos > 0.99995
+
+
+def test_cross_attn_subblock_pending_ln2_stats_hook_and_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pending LN2 stats are consumed once and cleared on both hit and fallback."""
+    torch.manual_seed(61)
+    batch, sq, skv, nh, hd = 1, 256, 32, 4, 128
+    dim = nh * hd
+    scale = 1.0 / math.sqrt(hd)
+
+    class _Norm2(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.weight = nn.Parameter(_tpu(torch.ones(dim, dtype=torch.bfloat16)))
+            self.bias = nn.Parameter(_tpu(torch.zeros(dim, dtype=torch.bfloat16)))
+            self.eps = 1e-6
+            self.elementwise_affine = True
+            self.calls = 0
+
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            self.calls += 1
+            return x
+
+    class _Linear(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.weight = nn.Parameter(
+                _tpu((torch.randn(dim, dim) * 0.05).to(torch.bfloat16))
+            )
+            self.bias = nn.Parameter(_tpu(torch.zeros(dim, dtype=torch.bfloat16)))
+            self.return_bias = False
+            self.tp_size = 1
+
+    class _CrossAttn(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.num_heads = nh
+            self.head_dim = hd
+            self.add_k_proj = None
+            self.to_q = _Linear()
+            self.to_k = _Linear()
+            self.to_v = _Linear()
+            self.to_out = _Linear()
+            self.norm_q = SimpleNamespace(
+                weight=_tpu(torch.ones(dim, dtype=torch.bfloat16)),
+                variance_epsilon=1e-6,
+            )
+            self.norm_k = lambda k: k
+            self.dropout = SimpleNamespace(p=0.0)
+            self.attn = SimpleNamespace(
+                causal=False,
+                use_ring=False,
+                _has_custom_attention=False,
+                _cross_head_limitation=None,
+                _cross_mask_limitation=None,
+                backend_pref=None,
+                softmax_scale=scale,
+                attention=None,
+                is_paged_kv_active=lambda: False,
+                _kv_cache_dtype="float",
+            )
+
+        def forward(
+            self, h: torch.Tensor, enc: torch.Tensor, meta: Any = None
+        ) -> torch.Tensor:
+            del enc, meta
+            return h
+
+    blk = SimpleNamespace(norm2=_Norm2(), attn2=_CrossAttn())
+    from vllm_omni_torchtpu import wan_cross_kv_cache
+
+    x = _tpu((torch.randn(batch, sq, dim) * 0.3).to(torch.bfloat16))
+    enc = _tpu((torch.randn(batch, skv, dim) * 0.3).to(torch.bfloat16))
+    k_hm = _tpu((torch.randn(batch, nh, skv, hd) * 0.3).to(torch.bfloat16))
+    v_hm = _tpu((torch.randn(batch, nh, skv, hd) * 0.3).to(torch.bfloat16))
+
+    xf = x.as_subclass(torch.Tensor).float()
+    mean_t = _tpu(xf.mean(dim=-1, keepdim=True))
+    inv_std_t = _tpu(torch.rsqrt(xf.var(dim=-1, keepdim=True, unbiased=False) + 1e-6))
+
+    seen_ops: list[str] = []
+
+    def _cpu_jax_op(name: str, fn: Any) -> Any:
+        def _runner(*args: Any) -> torch.Tensor:
+            seen_ops.append(name)
+            j_args = [
+                jnp.asarray(
+                    a.as_subclass(torch.Tensor).detach().float().numpy()
+                ).astype(jnp.bfloat16 if a.dtype == torch.bfloat16 else jnp.float32)
+                for a in args
+            ]
+            out_j = fn(*j_args)
+            return _tpu(
+                torch.from_numpy(np.asarray(out_j, dtype=np.float32)).to(torch.bfloat16)
+            )
+
+        _runner.register_fake = lambda f: f
+        return _runner
+
+    monkeypatch.setattr(
+        cross_attn_subblock,
+        "_get_torch_pallas",
+        lambda: SimpleNamespace(jax_op=_cpu_jax_op),
+    )
+    monkeypatch.setattr(
+        cross_attn_subblock, "_uses_tpu_flash_backend", lambda pref: True
+    )
+    orig_fc = cross_attn_subblock.fused_cross_attn_q_norm
+    monkeypatch.setattr(
+        cross_attn_subblock,
+        "fused_cross_attn_q_norm",
+        lambda *a, **kw: orig_fc(*a, **{**kw, "interpret": True}),
+    )
+    cross_attn_subblock._cross_attn_subblock_op.cache_clear()
+
+    ctx = SimpleNamespace(
+        text_embedder_id=1,
+        raw_text=enc,
+        embedded_text=enc,
+        kv_by_attn={},
+        kv_hm_by_attn={id(blk.attn2): (k_hm, v_hm)},
+    )
+    cross_attn_subblock._set_pending_ln2_stats(blk, x, mean_t, inv_std_t)
+    assert hasattr(blk, cross_attn_subblock._PENDING_LN2_STATS_ATTR)
+    with wan_cross_kv_cache._activate_cross_kv(ctx):  # type: ignore[arg-type]
+        out_fused = cross_attn_subblock.maybe_run_wan_cross_attn_subblock(blk, x, enc)
+    assert out_fused is not None
+    assert not hasattr(blk, cross_attn_subblock._PENDING_LN2_STATS_ATTR)
+    assert len(seen_ops) == 1 and seen_ops[0].endswith("_ln2st")
+
+    # Compare against standalone LN2 subblock without precomputed stats.
+    with wan_cross_kv_cache._activate_cross_kv(ctx):  # type: ignore[arg-type]
+        out_plain = cross_attn_subblock.maybe_run_wan_cross_attn_subblock(blk, x, enc)
+    assert out_plain is not None
+    assert len(seen_ops) == 2 and not seen_ops[1].endswith("_ln2st")
+    a = out_fused.as_subclass(torch.Tensor).float().numpy()
+    b = out_plain.as_subclass(torch.Tensor).float().numpy()
+    assert float(np.linalg.norm(a - b) / np.linalg.norm(b)) < 1e-4
+
+    # Mismatched x or fallback still clears pending attr cleanly.
+    cross_attn_subblock._set_pending_ln2_stats(blk, x, mean_t, inv_std_t)
+    assert cross_attn_subblock._pop_pending_ln2_stats(blk, x.clone()) is None
+    assert not hasattr(blk, cross_attn_subblock._PENDING_LN2_STATS_ATTR)

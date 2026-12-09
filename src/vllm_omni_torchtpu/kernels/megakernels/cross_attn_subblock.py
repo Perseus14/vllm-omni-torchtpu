@@ -119,6 +119,8 @@ def cross_attn_subblock_bshd(
     w_o2: jax.Array,
     b_o2: jax.Array | None,
     *,
+    pre_mean: jax.Array | None = None,
+    pre_inv_std: jax.Array | None = None,
     ln_eps: float = 1e-6,
     q_eps: float = 1e-6,
     q_kn: bool = False,
@@ -131,7 +133,10 @@ def cross_attn_subblock_bshd(
 
     Uses XLA ``dot_general`` with ``preferred_element_type=jnp.bfloat16`` and
     BF16 bias addition to match TorchTPU ``F.linear`` rounding, FP32
-    LayerNorm / Q-RMSNorm stats, and Pallas ``fused_cross_attn_q_norm``.
+    LayerNorm / Q-RMSNorm stats, and Pallas ``fused_cross_attn_q_norm``. When
+    ``pre_mean`` and ``pre_inv_std`` are supplied (from ``oproj_reva2a``),
+    skips the ``norm2`` reduction/Pallas call and applies pure elementwise
+    normalization so XLA fuses it directly into ``to_q``.
     """
     if ln2_mode not in _VALID_LN2_MODES:
         raise ValueError(f"Invalid ln2_mode={ln2_mode!r}")
@@ -141,7 +146,20 @@ def cross_attn_subblock_bshd(
     if pad_q:
         x = jnp.pad(x, ((0, 0), (0, pad_q), (0, 0)))
 
-    if ln2_mode == "pallas":
+    if pre_mean is not None and pre_inv_std is not None:
+        mean_f = pre_mean.astype(jnp.float32)
+        inv_std_f = pre_inv_std.astype(jnp.float32)
+        if pad_q:
+            mean_f = jnp.pad(mean_f, ((0, 0), (0, pad_q), (0, 0)))
+            inv_std_f = jnp.pad(
+                inv_std_f, ((0, 0), (0, pad_q), (0, 0)), constant_values=1.0
+            )
+        normed = (x.astype(jnp.float32) - mean_f) * inv_std_f
+        h_norm = (
+            normed * ln2_w.astype(jnp.float32)[None, None, :]
+            + ln2_b.astype(jnp.float32)[None, None, :]
+        ).astype(x.dtype)
+    elif ln2_mode == "pallas":
         from vllm_omni_torchtpu.kernels.wan_norm_adaln import wan_layer_norm_adaln
 
         h_norm = wan_layer_norm_adaln(
@@ -231,15 +249,17 @@ def _cross_attn_subblock_op(
     ln2_mode: str,
     ln_eps_bits: int,
     q_eps_bits: int,
+    has_ln2_stats: bool = False,
 ) -> Any:
     """Build cached ``pallas.jax_op`` with explicit typed args for ``infer_schema``."""
     pallas = _get_torch_pallas()
     ln_eps = struct.unpack("<f", struct.pack("<I", ln_eps_bits))[0]
     q_eps = struct.unpack("<f", struct.pack("<I", q_eps_bits))[0]
+    st_tag = "_ln2st" if has_ln2_stats else ""
     op_name = (
         f"pallas::wan_mk_xattn_sub_{int(q_kn)}{int(o2_kn)}_"
         f"{int(has_b_q)}{int(has_b_o2)}_{int(kv_head_major)}_"
-        f"{ln2_mode}_{ln_eps_bits:08x}_{q_eps_bits:08x}"
+        f"{ln2_mode}_{ln_eps_bits:08x}_{q_eps_bits:08x}{st_tag}"
     )
 
     def _run(
@@ -253,6 +273,8 @@ def _cross_attn_subblock_op(
         w_o2: jax.Array,
         b_q: jax.Array | None = None,
         b_o2: jax.Array | None = None,
+        pre_mean: jax.Array | None = None,
+        pre_inv_std: jax.Array | None = None,
     ) -> jax.Array:
         return cross_attn_subblock_bshd(
             x,
@@ -265,6 +287,8 @@ def _cross_attn_subblock_op(
             gamma_scale,
             w_o2,
             b_o2,
+            pre_mean=pre_mean,
+            pre_inv_std=pre_inv_std,
             ln_eps=ln_eps,
             q_eps=q_eps,
             q_kn=q_kn,
@@ -272,6 +296,189 @@ def _cross_attn_subblock_op(
             kv_head_major=kv_head_major,
             ln2_mode=ln2_mode,
         )
+
+    if has_ln2_stats:
+        if has_b_q and has_b_o2:
+
+            def _op(
+                x: jax.Array,
+                ln2_w: jax.Array,
+                ln2_b: jax.Array,
+                w_q: jax.Array,
+                b_q: jax.Array,
+                k: jax.Array,
+                v: jax.Array,
+                gamma_scale: jax.Array,
+                w_o2: jax.Array,
+                b_o2: jax.Array,
+                pre_mean: jax.Array,
+                pre_inv_std: jax.Array,
+            ) -> jax.Array:
+                return _run(
+                    x,
+                    ln2_w,
+                    ln2_b,
+                    w_q,
+                    k,
+                    v,
+                    gamma_scale,
+                    w_o2,
+                    b_q=b_q,
+                    b_o2=b_o2,
+                    pre_mean=pre_mean,
+                    pre_inv_std=pre_inv_std,
+                )
+
+            op = pallas.jax_op(op_name, _op)
+            op.register_fake(
+                lambda x,
+                ln2_w,
+                ln2_b,
+                w_q,
+                b_q,
+                k,
+                v,
+                gamma_scale,
+                w_o2,
+                b_o2,
+                pre_mean,
+                pre_inv_std: x.new_empty(x.shape)
+            )
+            return op
+
+        if has_b_q and not has_b_o2:
+
+            def _op(
+                x: jax.Array,
+                ln2_w: jax.Array,
+                ln2_b: jax.Array,
+                w_q: jax.Array,
+                b_q: jax.Array,
+                k: jax.Array,
+                v: jax.Array,
+                gamma_scale: jax.Array,
+                w_o2: jax.Array,
+                pre_mean: jax.Array,
+                pre_inv_std: jax.Array,
+            ) -> jax.Array:
+                return _run(
+                    x,
+                    ln2_w,
+                    ln2_b,
+                    w_q,
+                    k,
+                    v,
+                    gamma_scale,
+                    w_o2,
+                    b_q=b_q,
+                    b_o2=None,
+                    pre_mean=pre_mean,
+                    pre_inv_std=pre_inv_std,
+                )
+
+            op = pallas.jax_op(op_name, _op)
+            op.register_fake(
+                lambda x,
+                ln2_w,
+                ln2_b,
+                w_q,
+                b_q,
+                k,
+                v,
+                gamma_scale,
+                w_o2,
+                pre_mean,
+                pre_inv_std: x.new_empty(x.shape)
+            )
+            return op
+
+        if not has_b_q and has_b_o2:
+
+            def _op(
+                x: jax.Array,
+                ln2_w: jax.Array,
+                ln2_b: jax.Array,
+                w_q: jax.Array,
+                k: jax.Array,
+                v: jax.Array,
+                gamma_scale: jax.Array,
+                w_o2: jax.Array,
+                b_o2: jax.Array,
+                pre_mean: jax.Array,
+                pre_inv_std: jax.Array,
+            ) -> jax.Array:
+                return _run(
+                    x,
+                    ln2_w,
+                    ln2_b,
+                    w_q,
+                    k,
+                    v,
+                    gamma_scale,
+                    w_o2,
+                    b_q=None,
+                    b_o2=b_o2,
+                    pre_mean=pre_mean,
+                    pre_inv_std=pre_inv_std,
+                )
+
+            op = pallas.jax_op(op_name, _op)
+            op.register_fake(
+                lambda x,
+                ln2_w,
+                ln2_b,
+                w_q,
+                k,
+                v,
+                gamma_scale,
+                w_o2,
+                b_o2,
+                pre_mean,
+                pre_inv_std: x.new_empty(x.shape)
+            )
+            return op
+
+        def _op(
+            x: jax.Array,
+            ln2_w: jax.Array,
+            ln2_b: jax.Array,
+            w_q: jax.Array,
+            k: jax.Array,
+            v: jax.Array,
+            gamma_scale: jax.Array,
+            w_o2: jax.Array,
+            pre_mean: jax.Array,
+            pre_inv_std: jax.Array,
+        ) -> jax.Array:
+            return _run(
+                x,
+                ln2_w,
+                ln2_b,
+                w_q,
+                k,
+                v,
+                gamma_scale,
+                w_o2,
+                b_q=None,
+                b_o2=None,
+                pre_mean=pre_mean,
+                pre_inv_std=pre_inv_std,
+            )
+
+        op = pallas.jax_op(op_name, _op)
+        op.register_fake(
+            lambda x,
+            ln2_w,
+            ln2_b,
+            w_q,
+            k,
+            v,
+            gamma_scale,
+            w_o2,
+            pre_mean,
+            pre_inv_std: x.new_empty(x.shape)
+        )
+        return op
 
     if has_b_q and has_b_o2:
 
@@ -594,6 +801,53 @@ def _resolve_cross_kv(
     return k, v, False
 
 
+_PENDING_LN2_STATS_ATTR = "_tpu_pending_ln2_stats"
+
+
+def _set_pending_ln2_stats(
+    block: Any,
+    x: torch.Tensor,
+    mean: torch.Tensor,
+    inv_std: torch.Tensor,
+) -> None:
+    """Stash precomputed LN2 ``(mean, inv_std)`` for ``x`` on ``block``."""
+    setattr(block, _PENDING_LN2_STATS_ATTR, (x, mean, inv_std))
+
+
+def _clear_pending_ln2_stats(block: Any) -> None:
+    """Drop any stashed LN2 stats ref on ``block`` immediately."""
+    if hasattr(block, _PENDING_LN2_STATS_ATTR):
+        delattr(block, _PENDING_LN2_STATS_ATTR)
+
+
+def _pop_pending_ln2_stats(
+    block: Any, x: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Pop and validate precomputed LN2 ``(mean, inv_std)`` for ``x``."""
+    stashed = getattr(block, _PENDING_LN2_STATS_ATTR, None)
+    if stashed is None:
+        return None
+    _clear_pending_ln2_stats(block)
+    if not isinstance(stashed, tuple) or len(stashed) != 3:
+        return None
+    ref_x, mean, inv_std = stashed
+    if ref_x is not x:
+        return None
+    batch, q_len, _ = x.shape
+    if (
+        not isinstance(mean, torch.Tensor)
+        or not isinstance(inv_std, torch.Tensor)
+        or mean.device.type != "tpu"
+        or inv_std.device.type != "tpu"
+        or mean.dtype != torch.float32
+        or inv_std.dtype != torch.float32
+        or mean.shape != (batch, q_len, 1)
+        or inv_std.shape != (batch, q_len, 1)
+    ):
+        return None
+    return mean, inv_std
+
+
 def maybe_run_wan_cross_attn_subblock(
     block: Any,
     hidden_states: torch.Tensor,
@@ -601,6 +855,7 @@ def maybe_run_wan_cross_attn_subblock(
     attn_metadata: Any = None,
 ) -> torch.Tensor | None:
     """Run ``hidden_states + attn2(norm2(hidden_states))`` in one ``jax_op``."""
+    pre_ln2_stats = _pop_pending_ln2_stats(block, hidden_states)
     if (
         not isinstance(hidden_states, torch.Tensor)
         or hidden_states.device.type != "tpu"
@@ -679,16 +934,19 @@ def maybe_run_wan_cross_attn_subblock(
         getattr(attn2.attn, "softmax_scale", 1.0 / math.sqrt(attn2.head_dim))
     )
     gamma_scale = attn2.norm_q.weight.to(torch.float32) * (softmax_scale * LOG2_E)
-    op = _cross_attn_subblock_op(
-        q_kn=q_kn,
-        o2_kn=o2_kn,
-        has_b_q=b_q is not None,
-        has_b_o2=b_o2 is not None,
-        kv_head_major=kv_head_major,
-        ln2_mode=ln2_mode,
-        ln_eps_bits=_float_bits(float(norm2.eps)),
-        q_eps_bits=_float_bits(float(attn2.norm_q.variance_epsilon)),
-    )
+    op_kwargs: dict[str, Any] = {
+        "q_kn": q_kn,
+        "o2_kn": o2_kn,
+        "has_b_q": b_q is not None,
+        "has_b_o2": b_o2 is not None,
+        "kv_head_major": kv_head_major,
+        "ln2_mode": ln2_mode,
+        "ln_eps_bits": _float_bits(float(norm2.eps)),
+        "q_eps_bits": _float_bits(float(attn2.norm_q.variance_epsilon)),
+    }
+    if pre_ln2_stats is not None:
+        op_kwargs["has_ln2_stats"] = True
+    op = _cross_attn_subblock_op(**op_kwargs)
 
     args: list[Any] = [hidden_states, ln2_w, ln2_b, w_q]
     if b_q is not None:
@@ -696,6 +954,8 @@ def maybe_run_wan_cross_attn_subblock(
     args.extend([k, v, gamma_scale, w_o2])
     if b_o2 is not None:
         args.append(b_o2)
+    if pre_ln2_stats is not None:
+        args.extend(pre_ln2_stats)
     return op(*args)
 
 
