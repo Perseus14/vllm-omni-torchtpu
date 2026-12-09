@@ -696,12 +696,15 @@ def test_patch_wan_mk_oproj_xattn_o1_kn_gating_and_dummy_fallback(
     monkeypatch.setitem(sys.modules, "vllm_omni_torchtpu.rope", rope_mod)
     monkeypatch.setattr(vllm_omni_torchtpu, "rope", rope_mod, raising=False)
 
+    import vllm_omni_torchtpu.kernels.diffusion_attention as da_pkg
+
     kern_mod = types.ModuleType("vllm_omni_torchtpu.kernels.diffusion_attention.kernel")
     kern_mod._uly_split_plan = lambda *a: (1, 1)  # type: ignore[attr-defined]
     kern_mod.LOG2_E = math.log2(math.e)  # type: ignore[attr-defined]
     monkeypatch.setitem(
         sys.modules, "vllm_omni_torchtpu.kernels.diffusion_attention.kernel", kern_mod
     )
+    monkeypatch.setattr(da_pkg, "kernel", kern_mod, raising=False)
 
     block = _FakeBlock()
     block.attn1.to_qkv = lambda x: (x, None)
