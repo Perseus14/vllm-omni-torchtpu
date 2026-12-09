@@ -28,15 +28,26 @@ from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import Mesh
 from jax.sharding import PartitionSpec as P
 
-from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import BlockSizes
+from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
+    FIXED_M_RECENTER,
+    FIXED_M_SAFE_BOUND,
+    LOG2_E,
+    BlockSizes,
+    residual_flash_attention_uly_split_bhsd,
+)
 from vllm_omni_torchtpu.kernels.megakernels.attn_v4 import (
     ATTN_V4_BLOCK_KV_ENV,
+    _centered_mk_from_key_and_mean,
     _maybe_override_block_kv,
     _plan_inline_tail,
+    _resolve_hybrid_bkv_compute,
     _V4KernelConfig,
     attn_v4_enabled,
+    attn_v4_hybrid_fast_enabled,
+    attn_v4_virtual_center_k_enabled,
     compute_per_tile_mk_uly_split,
     ring_fixed_m_operands_from_stats,
+    ring_fixed_m_operands_uly_split,
     ring_flash_attention_uly_split_v4,
 )
 from vllm_omni_torchtpu.ring_ulysses_bhsd import (
@@ -1057,3 +1068,466 @@ def test_v4_branch0_non_persistent_fallback(monkeypatch):
     diff_pt = np.abs(np.asarray(ref, np.float32) - np.asarray(cand_pt, np.float32))
     assert float(diff_pt.mean()) < 1e-4
     assert float(diff_pt.max()) < 2e-2
+
+
+def _rel_l2(a: np.ndarray, b: np.ndarray) -> float:
+    denom = float(np.linalg.norm(b.reshape(-1)))
+    return float(np.linalg.norm((a - b).reshape(-1)) / max(denom, 1e-12))
+
+
+def test_virtual_center_k_math_and_huge_mean_keys(monkeypatch):
+    # 1. Pure f32 mathematical identity check with huge key mean (k_mean=50.0):
+    # uncentered ||q|| * ||k|| > 500 overflows fixed-m gate, whereas centered
+    # ||q|| * ||k - k_mean|| < 80 stays in fixed-m with zero overflow/underflow.
+    rng = np.random.default_rng(7)
+    sq, sk, d = 64, 512, 128
+    q_np = (rng.standard_normal((sq, d)) * 0.8).astype(np.float32)
+    k_delta = (rng.standard_normal((sk, d)) * 0.2).astype(np.float32)
+    k_np = (50.0 + k_delta).astype(np.float32)
+    scale = (1.0 / math.sqrt(d)) * LOG2_E
+    q_sc = q_np * scale
+    k_mean_np = k_np.mean(axis=0, keepdims=True)
+
+    qn_max = float(np.linalg.norm(q_sc, axis=-1).max())
+    kn_uncent_max = float(np.linalg.norm(k_np, axis=-1).max())
+    kn_cent_max = float(np.linalg.norm(k_np - k_mean_np, axis=-1).max())
+    assert qn_max * kn_uncent_max > 500.0
+    assert qn_max * kn_cent_max < 80.0
+
+    m_eff = math.ceil(qn_max * kn_cent_max)
+    q_shift = q_sc @ k_mean_np.T
+    logits = q_sc @ k_np.T
+    # Without centering shift, exp2(logits - (m_eff - C)) overflows/drifts; with
+    # exact virtual K centering, exp2(logits - (m_eff - C + q_shift)) is exact.
+    p_centered = np.exp2(logits - (m_eff - FIXED_M_RECENTER + q_shift))
+    p_centered = p_centered / p_centered.sum(axis=-1, keepdims=True)
+    logits_stable = logits - logits.max(axis=-1, keepdims=True)
+    p_ref = np.exp2(logits_stable)
+    p_ref = p_ref / p_ref.sum(axis=-1, keepdims=True)
+    np.testing.assert_allclose(p_centered, p_ref, atol=1e-6, rtol=1e-6)
+
+    # 2. 8-device Mosaic test: huge-mean keys (k_mean = 50.0 on uly=1 / head 1)
+    # fail the uncentered fixed-m gate (> 500) and are rescued into branch_1 by
+    # VIRTUAL_CENTER_K=1, matching float64 reference (< 5e-3 rel_l2).
+    assert attn_v4_virtual_center_k_enabled() is False
+    q, k, v = _make_qkv(heads=2, seed=53)
+    # In post-Ulysses layout (OUTER, RING, ULY, U*H_u, S_LOCAL, D), uly=1 owns
+    # head 1 across both uk=0 and uk=1. Add 50.0 to all tokens of head 1 (uly=1).
+    k = k.at[:, :, 1:2, :, :, :].add(jnp.asarray(50.0, dtype=jnp.bfloat16))
+    # Boost q slightly so ||q_sc|| * ||k|| > 500 while ||q_sc|| * ||k - k_mean|| < 80.
+    q = (q.astype(jnp.float32) * 28.0).astype(jnp.bfloat16)
+    q_sc_t = q * (1.0 / math.sqrt(D) * math.log2(math.e))
+
+    f64 = _f64_reference(
+        np.asarray(q),
+        np.asarray(k),
+        np.asarray(v),
+        heads=2,
+        kv_seq_len=KV_SEQ_LEN,
+        scale=1.0 / math.sqrt(D),
+    )
+
+    def _stats_local(qi, ki, vi):
+        pos = (
+            jnp.arange(ULY, dtype=jnp.int32)[:, None] * S_LOCAL
+            + jnp.arange(S_LOCAL, dtype=jnp.int32)[None, :]
+        )
+        vmask = (pos < KV_SEQ_LEN)[None, :, :]
+        # Local pre-Ulysses layout: head 0 -> u=0, head 1 -> u=1.
+        k32 = ki[0, 0, 0].astype(jnp.float32)
+        q32 = qi[0, 0, 0].astype(jnp.float32)
+        v32 = vi[0, 0, 0].astype(jnp.float32)
+        st = jnp.concatenate(
+            [
+                jnp.where(vmask[..., None], k32[None], 0.0)[0].sum(axis=1),
+                (q32**2).sum(axis=-1).max(axis=1, keepdims=True),
+                (k32**2).sum(axis=-1).max(axis=1, keepdims=True),
+                jnp.abs(v32).max(axis=(1, 2))[:, None],
+            ],
+            axis=-1,
+        )
+        return st[None, None, None]
+
+    # Build valid_mask-aware stats directly in uly-exchanged form matching
+    # qkv_rope_d2d_v6's per-head k_sum.
+    def _stats_exchanged(qi, ki, vi):
+        pos = (
+            jnp.arange(ULY, dtype=jnp.int32)[:, None] * S_LOCAL
+            + jnp.arange(S_LOCAL, dtype=jnp.int32)[None, :]
+        )
+        vmask = pos < KV_SEQ_LEN  # (U, S_LOCAL)
+        k_u = ki[0, 0, 0].reshape(ULY, 1, S_LOCAL, D).astype(jnp.float32)
+        q_u = qi[0, 0, 0].reshape(ULY, 1, S_LOCAL, D).astype(jnp.float32)
+        v_u = vi[0, 0, 0].reshape(ULY, 1, S_LOCAL, D).astype(jnp.float32)
+        km = jnp.where(vmask[:, None, :, None], k_u, 0.0)
+        qm = jnp.where(vmask[:, None, :, None], q_u, 0.0)
+        vm = jnp.where(vmask[:, None, :, None], v_u, 0.0)
+        st_u = jnp.concatenate(
+            [
+                km.sum(axis=2),
+                (qm**2).sum(axis=-1).max(axis=2, keepdims=True),
+                (km**2).sum(axis=-1).max(axis=2, keepdims=True),
+                jnp.abs(vm).max(axis=(2, 3))[:, :, None],
+            ],
+            axis=-1,
+        ).reshape(2, D + 3)
+        return st_u[None, None, None]
+
+    del _stats_local
+    stats_ex = _run_3d(_stats_exchanged, q_sc_t, k, v)
+
+    # Check gate verdict before vs after centering.
+    def _check_gates(qi, ki, vi, sti):
+        mk_u, af_u, kmg, qnm, v_ok = ring_fixed_m_operands_from_stats(
+            sti[0, 0],
+            head_dim=D,
+            score_scale=1.0,
+            ring_axis="ring",
+            uly_axis="uly",
+            kv_seq_len=KV_SEQ_LEN,
+            precomputed_stats_already_uly_exchanged=True,
+            return_details=True,
+        )
+        mk_c, af_c, _ = _centered_mk_from_key_and_mean(
+            ki[0, 0],
+            kmg,
+            qn_max=qnm,
+            v_ok=v_ok,
+            uly_size=ULY,
+            ring_axis="ring",
+            kv_seq_len=KV_SEQ_LEN,
+            gate=FIXED_M_SAFE_BOUND,
+            score_scale=1.0,
+        )
+        mk_d, af_d, _ = ring_fixed_m_operands_uly_split(
+            qi[0, 0],
+            ki[0, 0],
+            vi[0, 0],
+            uly_size=ULY,
+            score_scale=1.0,
+            ring_axis="ring",
+            kv_seq_len=KV_SEQ_LEN,
+            virtual_center_k=True,
+            return_k_mean=True,
+        )
+        out = jnp.stack(
+            [
+                mk_u[0],
+                mk_u[1],
+                mk_c[0],
+                mk_c[1],
+                mk_d[0],
+                mk_d[1],
+                jnp.broadcast_to(af_u.astype(jnp.float32), mk_u[0].shape),
+                jnp.broadcast_to(af_c.astype(jnp.float32), mk_u[0].shape),
+                jnp.broadcast_to(af_d.astype(jnp.float32), mk_u[0].shape),
+            ],
+            axis=0,
+        )
+        return out[None, None, None]
+
+    gate_info = np.asarray(_run_3d(_check_gates, q_sc_t, k, v, stats_ex))
+    # On uly=1 (head 1), uncentered fails (0.0) and centered passes (1.0)!
+    assert gate_info[0, 0, 1, 6, 0] == 0.0  # af_u == False on head 1
+    assert gate_info[0, 0, 1, 7, 0] == 1.0  # af_c == True on head 1
+    assert gate_info[0, 0, 1, 8, 0] == 1.0  # af_d == True on head 1
+    assert gate_info[0, 0, 1, 0, 0] > 500.0  # uncentered m_bound > 500
+    assert gate_info[0, 0, 1, 2, 0] < 80.0  # centered m_bound < 80
+
+    ip_fast = pltpu.InterpretParams(detect_races=False)
+    monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_V4_VIRTUAL_CENTER_K", "1")
+    assert attn_v4_virtual_center_k_enabled() is True
+
+    # Test with precomputed_stats=None AND precomputed_stats!=None (plus sub_q=256).
+    cand_direct = np.asarray(
+        _run_3d(
+            lambda qi, ki, vi: ring_flash_attention_uly_split_v4(
+                qi[0, 0],
+                ki[0, 0],
+                vi[0, 0],
+                uly_size=ULY,
+                ring_axis="ring",
+                uly_axis="uly",
+                kv_seq_len=KV_SEQ_LEN,
+                zero_q_pad=True,
+                block_q_override=512,
+                rev_d2d=False,
+                interpret=ip_fast,
+            )[None, None],
+            q,
+            k,
+            v,
+        ),
+        dtype=np.float32,
+    )
+    assert _rel_l2(cand_direct, f64) < 5e-3
+    assert float(np.abs(cand_direct - f64).mean()) < 1e-4
+
+    cand_stats = np.asarray(
+        _run_3d(
+            lambda qi, ki, vi, sti: ring_flash_attention_uly_split_v4(
+                qi[0, 0],
+                ki[0, 0],
+                vi[0, 0],
+                uly_size=ULY,
+                ring_axis="ring",
+                uly_axis="uly",
+                kv_seq_len=KV_SEQ_LEN,
+                qk_prescaled=True,
+                zero_q_pad=True,
+                block_q_override=512,
+                precomputed_stats=sti[0, 0],
+                precomputed_stats_already_uly_exchanged=True,
+                rev_d2d=False,
+                interpret=ip_fast,
+            )[None, None],
+            q_sc_t,
+            k,
+            v,
+            stats_ex,
+        ),
+        dtype=np.float32,
+    )
+    assert _rel_l2(cand_stats, f64) < 5e-3
+    assert float(np.abs(cand_stats - f64).mean()) < 1e-4
+
+    # Mixed hybrid check with sub_q=256 + VIRTUAL_CENTER_K=1 + HYBRID_FAST=1:
+    # heads=4 (H_u=2 per uly shard): h_u=0 has ortho spike (online), h_u=1 has
+    # huge k_mean=50.0 (rescued to fixed-m), so all 8 devices enter branch_0
+    # with both fixed and online heads active on every shard.
+    q_m, k_m, v_m = _make_qkv(heads=4, seed=59)
+    # In (OUTER, RING, ULY, U * H_u, S_LOCAL, D) with U=2, H_u=2:
+    # h_u=0 sits at indices (0, 2); h_u=1 sits at indices (1, 3).
+    q_mix = q_m.at[:, :, :, 0::2, :, : D // 2].set(25.0)
+    k_mix = k_m.at[:, :, :, 0::2, :16, D // 2 :].set(2.0)
+    k_mix = k_mix.at[:, :, :, 1::2, :, :].add(jnp.asarray(50.0, dtype=jnp.bfloat16))
+    q_mix = q_mix.at[:, :, :, 1::2, :, :].multiply(28.0)
+    f64_mix = _f64_reference(
+        np.asarray(q_mix),
+        np.asarray(k_mix),
+        np.asarray(v_m),
+        heads=4,
+        kv_seq_len=KV_SEQ_LEN,
+        scale=1.0 / math.sqrt(D),
+    )
+    monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_V4_HYBRID_FAST", "1")
+    cand_mix_fast = np.asarray(
+        _run_3d(
+            lambda qi, ki, vi: ring_flash_attention_uly_split_v4(
+                qi[0, 0],
+                ki[0, 0],
+                vi[0, 0],
+                uly_size=ULY,
+                ring_axis="ring",
+                uly_axis="uly",
+                kv_seq_len=KV_SEQ_LEN,
+                zero_q_pad=True,
+                block_q_override=512,
+                persistent_branch0=False,
+                rev_d2d=False,
+                interpret=ip_fast,
+            )[None, None],
+            q_mix,
+            k_mix,
+            v_m,
+        ),
+        dtype=np.float32,
+    )
+    assert _rel_l2(cand_mix_fast, f64_mix) < 5e-3
+    assert float(np.abs(cand_mix_fast - f64_mix).mean()) < 1e-4
+
+    # Persistent branch0 with sub_q=256 also handles virtual K centering cleanly.
+    cfg_sub = _V4KernelConfig(
+        inline_tail=True,
+        split_uk=True,
+        hoist_q=True,
+        roll_inner=True,
+        fixed_bkv_compute=512,
+        online_bkv_compute=256,
+        sub_q=256,
+        bkv_compute_in=0,
+        remote_chunks=1,
+        fast_barrier=True,
+        db_q_out=True,
+        rev_d2d_safe_barrier=True,
+    )
+    cand_sub = np.asarray(
+        _run_3d(
+            lambda qi, ki, vi: ring_flash_attention_uly_split_v4(
+                qi[0, 0],
+                ki[0, 0],
+                vi[0, 0],
+                uly_size=ULY,
+                ring_axis="ring",
+                uly_axis="uly",
+                kv_seq_len=KV_SEQ_LEN,
+                zero_q_pad=True,
+                block_q_override=512,
+                persistent_branch0=True,
+                rev_d2d=False,
+                interpret=ip_fast,
+                v4_config=cfg_sub,
+            )[None, None],
+            q_mix,
+            k_mix,
+            v_m,
+        ),
+        dtype=np.float32,
+    )
+    assert _rel_l2(cand_sub, f64_mix) < 5e-3
+    assert float(np.abs(cand_sub - f64_mix).mean()) < 1e-4
+
+
+def test_v4_hybrid_fast_bkv2304_and_fused_hop2(monkeypatch):
+    assert attn_v4_hybrid_fast_enabled() is False
+    # Auto bkv_compute picks 768/256 for bkv=2304 and 1024/256 for bkv=2048.
+    assert (
+        _resolve_hybrid_bkv_compute(
+            2304,
+            2304,
+            env_name="VLLM_OMNI_TPU_ATTN_V4_HYBRID_FIXED_BKV_COMPUTE",
+            candidates=(768, 1024, 512, 256),
+        )
+        == 768
+    )
+    assert (
+        _resolve_hybrid_bkv_compute(
+            2304,
+            2304,
+            env_name="VLLM_OMNI_TPU_ATTN_V4_HYBRID_ONLINE_BKV_COMPUTE",
+            candidates=(256, 512),
+        )
+        == 256
+    )
+    assert (
+        _resolve_hybrid_bkv_compute(
+            2048,
+            2048,
+            env_name="VLLM_OMNI_TPU_ATTN_V4_HYBRID_FIXED_BKV_COMPUTE",
+            candidates=(768, 1024, 512, 256),
+        )
+        == 1024
+    )
+
+    q, k, v = _make_qkv(heads=2, outlier_heads=(1,), partial_tile_only=True, seed=61)
+    f64 = _f64_reference(
+        np.asarray(q),
+        np.asarray(k),
+        np.asarray(v),
+        heads=2,
+        kv_seq_len=KV_SEQ_LEN,
+        scale=1.0 / math.sqrt(D),
+    )
+
+    # 1. Direct residual_flash_attention_uly_split_bhsd with bkv=2304,
+    # bkv_compute_fixed=768, bkv_compute_online=256, and fused hop-2 merge
+    # (in f32 to verify < 1e-4 rel_l2 free of bf16 output quantization).
+    def _hop2_bkv2304(qi, ki, vi):
+        mk_arr, _ = ring_fixed_m_operands_uly_split(
+            qi[0, 0],
+            ki[0, 0],
+            vi[0, 0],
+            uly_size=ULY,
+            score_scale=1.0 / math.sqrt(D) * LOG2_E,
+            ring_axis="ring",
+            kv_seq_len=KV_SEQ_LEN,
+        )
+        k_rem = lax.ppermute(ki[0, 0], axis_name="ring", perm=[(0, 1), (1, 0)])
+        v_rem = lax.ppermute(vi[0, 0], axis_name="ring", perm=[(0, 1), (1, 0)])
+        o0, m0, l0 = residual_flash_attention_uly_split_bhsd(
+            qi[0, 0],
+            ki[0, 0],
+            vi[0, 0],
+            uly_size=ULY,
+            mk=mk_arr,
+            kv_seq_len=KV_SEQ_LEN,
+            uniform_fixed_m=False,
+            qk_prescaled=False,
+            raw_l=True,
+            zero_q_pad=True,
+            block_q_override=512,
+            block_kv_override=2304,
+            bkv_compute_fixed=768,
+            bkv_compute_online=256,
+            interpret=True,
+        )
+        o_out, _, _ = residual_flash_attention_uly_split_bhsd(
+            qi[0, 0],
+            k_rem,
+            v_rem,
+            uly_size=ULY,
+            mk=mk_arr,
+            kv_seq_len=KV_SEQ_LEN,
+            uniform_fixed_m=False,
+            qk_prescaled=False,
+            o_init=o0,
+            m_init=m0,
+            l_init=l0,
+            emit_norm_dtype=jnp.float32,
+            zero_q_pad=True,
+            block_q_override=512,
+            block_kv_override=2304,
+            bkv_compute_fixed=768,
+            bkv_compute_online=256,
+            interpret=True,
+        )
+        return o_out[None, None]
+
+    cand_2304 = np.asarray(_run_3d(_hop2_bkv2304, q, k, v), dtype=np.float32)
+    # bf16 attention weight cast (s_curr.astype(bf16)) gives ~1.3e-3 rel_l2 vs f64.
+    assert _rel_l2(cand_2304, f64) < 5e-3
+    assert float(np.abs(cand_2304 - f64).mean()) < 1e-5
+
+    # 2. End-to-end ring_flash_attention_uly_split_v4 with HYBRID_FAST=1 (bf16)
+    # matches both float64 reference and HYBRID_FAST=0 baseline.
+    monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_V4_HYBRID_FAST", "0")
+    ip_fast = pltpu.InterpretParams(detect_races=False)
+    cand_base = np.asarray(
+        _run_3d(
+            lambda qi, ki, vi: ring_flash_attention_uly_split_v4(
+                qi[0, 0],
+                ki[0, 0],
+                vi[0, 0],
+                uly_size=ULY,
+                ring_axis="ring",
+                uly_axis="uly",
+                kv_seq_len=KV_SEQ_LEN,
+                zero_q_pad=True,
+                block_q_override=512,
+                persistent_branch0=False,
+                rev_d2d=False,
+                interpret=ip_fast,
+            )[None, None],
+            q,
+            k,
+            v,
+        ),
+        dtype=np.float32,
+    )
+    monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_V4_HYBRID_FAST", "1")
+    assert attn_v4_hybrid_fast_enabled() is True
+    cand_hf = np.asarray(
+        _run_3d(
+            lambda qi, ki, vi: ring_flash_attention_uly_split_v4(
+                qi[0, 0],
+                ki[0, 0],
+                vi[0, 0],
+                uly_size=ULY,
+                ring_axis="ring",
+                uly_axis="uly",
+                kv_seq_len=KV_SEQ_LEN,
+                zero_q_pad=True,
+                block_q_override=512,
+                persistent_branch0=False,
+                rev_d2d=False,
+                interpret=ip_fast,
+            )[None, None],
+            q,
+            k,
+            v,
+        ),
+        dtype=np.float32,
+    )
+    assert _rel_l2(cand_hf, f64) < 5e-3
+    assert _rel_l2(cand_hf, cand_base) < 5e-3
+    assert float(np.abs(cand_hf - f64).mean()) < 1e-5

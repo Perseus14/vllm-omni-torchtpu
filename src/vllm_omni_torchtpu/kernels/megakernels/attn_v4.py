@@ -64,6 +64,7 @@ from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
     NT_DIM_NUMBERS,
     NUM_SUBLANES,
     BlockSizes,
+    _encode_k_mean_hi_lo,
     _exp2,
     _lse_eps,
     _resolve_compiler_flags,
@@ -163,7 +164,8 @@ def ring_fixed_m_operands_from_stats(
     gate: float = FIXED_M_SAFE_BOUND,
     v_max_bound: float = RING_V_MAX_BOUND,
     precomputed_stats_already_uly_exchanged: bool = False,
-) -> tuple[jax.Array, jax.Array]:
+    return_details: bool = False,
+) -> Any:
     """Computes ring-global 1-pass fixed-m metadata from precomputed local QKV stats."""
     stats = stats_local.astype(jnp.float32)
     if stats.ndim == 2:
@@ -242,6 +244,8 @@ def ring_fixed_m_operands_from_stats(
         qn_max_global = jnp.maximum(qn_max, peer_qn)
         gate_bound_global = qn_max_global * (kn_max + kn_mean_norm)
         all_fixed_global = jnp.all((gate_bound_global <= gate) & v_ok)
+        if return_details:
+            return mk_arr, all_fixed_global, k_mean_global, qn_max, v_ok
         return mk_arr, all_fixed_global
 
     k_mean_global = lax.pmean(k_mean_local, axis_name=ring_axis)
@@ -260,7 +264,58 @@ def ring_fixed_m_operands_from_stats(
 
     all_fixed_local = jnp.all(head_ok).astype(jnp.int32)
     all_fixed_global = lax.pmin(all_fixed_local, axis_name=ring_axis) > 0
+    if return_details:
+        return mk_arr, all_fixed_global, k_mean_global, qn_max, v_ok
     return mk_arr, all_fixed_global
+
+
+def _centered_mk_from_key_and_mean(
+    key: jax.Array,
+    k_mean_global: jax.Array,
+    *,
+    qn_max: jax.Array,
+    v_ok: jax.Array,
+    uly_size: int,
+    ring_axis: str,
+    kv_seq_len: int | None,
+    gate: float,
+    score_scale: float,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Computes centered ``(mk_arr, all_fixed_global, k_mean_scaled)``."""
+    b, uh_kv, s_local, d_qk = key.shape
+    h_kv = uh_kv // uly_size
+    s_total = uly_size * s_local
+    eff_kv = s_total if kv_seq_len is None else kv_seq_len
+
+    k5 = key.reshape(b, uly_size, h_kv, s_local, d_qk).astype(jnp.float32)
+    k_diff = k5 - k_mean_global[:, None, :, None, :]
+    k_cent_sq = (k_diff * k_diff).sum(axis=-1)
+    if eff_kv < s_total:
+        pos = (
+            jnp.arange(uly_size, dtype=jnp.int32)[:, None] * s_local
+            + jnp.arange(s_local, dtype=jnp.int32)[None, :]
+        )
+        valid_mask = (pos < eff_kv)[None, :, None, :]
+        k_cent_sq = jnp.where(valid_mask, k_cent_sq, 0.0)
+    kn_cent_max = jnp.sqrt(lax.pmax(k_cent_sq.max(axis=(0, 1, 3)), axis_name=ring_axis))
+
+    h_q = qn_max.shape[0]
+    rep = h_q // h_kv
+    k_mean_q = k_mean_global[0]
+    if rep > 1:
+        kn_cent_max = jnp.repeat(kn_cent_max, rep)
+        k_mean_q = jnp.repeat(k_mean_q, rep, axis=0)
+
+    # For centered keys K_c = K - k_mean, mean_j(q . K_c) == 0, so
+    # max_j(q . K_c) >= 0 and m_bound - max_j(q . K_c) <= m_bound.
+    m_bound = qn_max * kn_cent_max
+    gate_bound = m_bound
+    head_ok = (gate_bound <= gate) & v_ok
+    mk_arr = jnp.stack([jnp.ceil(m_bound), head_ok.astype(jnp.float32)])
+    all_fixed_local = jnp.all(head_ok).astype(jnp.int32)
+    all_fixed_global = lax.pmin(all_fixed_local, axis_name=ring_axis) > 0
+    k_mean_scaled = jnp.tile(k_mean_q, (uly_size, 1)) * score_scale
+    return mk_arr, all_fixed_global, k_mean_scaled
 
 
 def ring_fixed_m_operands_uly_split(
@@ -276,10 +331,14 @@ def ring_fixed_m_operands_uly_split(
     v_ok: jax.Array | None = None,
     kv_seq_len: int | None = None,
     one_pass: bool | None = None,
-) -> tuple[jax.Array, jax.Array]:
+    virtual_center_k: bool = False,
+    return_k_mean: bool = False,
+) -> Any:
     """Ring-global fixed-m metadata directly over ``(B, U * H_u, S_local, D)``."""
     eff_one_pass = (
-        _env_flag(RING_FIXED_M_1PASS_ENV) if one_pass is None else bool(one_pass)
+        False
+        if virtual_center_k
+        else (_env_flag(RING_FIXED_M_1PASS_ENV) if one_pass is None else bool(one_pass))
     )
     b, uh_q, s_local, d_qk = query.shape
     _, uh_kv, _, d_v = value.shape
@@ -341,7 +400,13 @@ def ring_fixed_m_operands_uly_split(
             kn_cent_max = jnp.repeat(kn_cent_max, rep)
             kn_mean_norm = jnp.repeat(kn_mean_norm, rep)
         m_bound = qn_max * (kn_cent_max + kn_mean_norm)
-        gate_bound = qn_max * (kn_cent_max + 2.0 * kn_mean_norm)
+        gate_bound = (
+            qn_max * kn_cent_max
+            if virtual_center_k
+            else qn_max * (kn_cent_max + 2.0 * kn_mean_norm)
+        )
+        if virtual_center_k:
+            m_bound = qn_max * kn_cent_max
 
     if v_ok is None:
         v_abs = jnp.abs(v5)
@@ -357,6 +422,13 @@ def ring_fixed_m_operands_uly_split(
     mk_arr = jnp.stack([jnp.ceil(m_bound), head_ok.astype(jnp.float32)])
     all_fixed_local = jnp.all(head_ok).astype(jnp.int32)
     all_fixed_global = lax.pmin(all_fixed_local, axis_name=ring_axis) > 0
+    if return_k_mean:
+        k_mean_q = k_mean_global[0, 0, :, 0, :]
+        rep_km = qn_max.shape[0] // k_mean_q.shape[0]
+        if rep_km > 1:
+            k_mean_q = jnp.repeat(k_mean_q, rep_km, axis=0)
+        k_mean_scaled = jnp.tile(k_mean_q, (uly_size, 1)) * score_scale
+        return mk_arr, all_fixed_global, k_mean_scaled
     return mk_arr, all_fixed_global
 
 
@@ -381,6 +453,12 @@ ATTN_V4_REV_D2D_T_ENV = "VLLM_OMNI_TPU_ATTN_V4_REV_D2D_T"
 ATTN_V4_REV_D2D_SAFE_BARRIER_ENV = "VLLM_OMNI_TPU_ATTN_V4_REV_D2D_SAFE_BARRIER"
 ATTN_V4_DB_Q_OUT_ENV = "VLLM_OMNI_TPU_ATTN_V4_DB_Q_OUT"
 ATTN_V4_BLOCK_KV_ENV = "VLLM_OMNI_TPU_ATTN_V4_BLOCK_KV"
+ATTN_V4_HYBRID_FAST_ENV = "VLLM_OMNI_TPU_ATTN_V4_HYBRID_FAST"
+ATTN_V4_HYBRID_FIXED_BKV_COMPUTE_ENV = "VLLM_OMNI_TPU_ATTN_V4_HYBRID_FIXED_BKV_COMPUTE"
+ATTN_V4_HYBRID_ONLINE_BKV_COMPUTE_ENV = (
+    "VLLM_OMNI_TPU_ATTN_V4_HYBRID_ONLINE_BKV_COMPUTE"
+)
+ATTN_V4_VIRTUAL_CENTER_K_ENV = "VLLM_OMNI_TPU_ATTN_V4_VIRTUAL_CENTER_K"
 
 # 8 x 2304 = 18432 = 9 x 2048: WAN 2.2 720p (s_local=18944) keeps the exact same
 # main/tail split with one fewer KV block per Ulysses shard, which removes one
@@ -392,6 +470,14 @@ _MAX_V4_SCORE_TILE = 4736 * 2304
 
 def attn_v4_enabled() -> bool:
     return _env_flag(ATTN_V4_ENV, False)
+
+
+def attn_v4_hybrid_fast_enabled() -> bool:
+    return _env_flag(ATTN_V4_HYBRID_FAST_ENV, False)
+
+
+def attn_v4_virtual_center_k_enabled() -> bool:
+    return _env_flag(ATTN_V4_VIRTUAL_CENTER_K_ENV, False)
 
 
 def attn_v4_rev_d2d_enabled() -> bool:
@@ -846,6 +932,12 @@ def _write_sc(ref: Any, si: int, val: jax.Array, use_2d: bool) -> None:
         ref[si] = val
 
 
+def _slice_m_fixed(m_fixed: Any, si: int, eff_sq: int, use_2d: bool) -> Any:
+    if use_2d or jnp.ndim(m_fixed) == 0:
+        return m_fixed
+    return m_fixed[:, si * eff_sq : (si + 1) * eff_sq]
+
+
 def _compute_kv_block(
     q_buf: Any,
     k_buf: Any,
@@ -873,6 +965,7 @@ def _compute_kv_block(
         return q_buf[...] if use_2d else q_buf[pl.ds(si * eff_sq, eff_sq), :]
 
     def _run_sub_fixed(si: int) -> None:
+        m_sub = _slice_m_fixed(m_fixed, si, eff_sq, use_2d)
         q_hoisted = _q_slice(si) if cfg.hoist_q else None
         n_sub = bkv // bkv_fixed
         if n_sub == 1:
@@ -883,7 +976,7 @@ def _compute_kv_block(
                 v_buf[...],
                 _read_sc(o_sc, si, use_2d),
                 _read_sc(l_sc, si, use_2d),
-                m_fixed,
+                m_sub,
                 score_scale=score_scale,
                 valid_len=None,
                 bkv_compute_in=cfg.bkv_compute_in,
@@ -904,7 +997,7 @@ def _compute_kv_block(
                     v_buf[sk, :],
                     o_acc,
                     l_acc,
-                    m_fixed,
+                    m_sub,
                     score_scale=score_scale,
                     valid_len=None,
                     bkv_compute_in=cfg.bkv_compute_in,
@@ -930,7 +1023,7 @@ def _compute_kv_block(
                 v_buf[sk, :],
                 _read_sc(o_sc, si, use_2d),
                 _read_sc(l_sc, si, use_2d),
-                m_fixed,
+                m_sub,
                 score_scale=score_scale,
                 valid_len=None,
                 bkv_compute_in=cfg.bkv_compute_in,
@@ -1068,6 +1161,7 @@ def _compute_tail_block(
             else 0
         )
         for si in range(num_sq):
+            m_sub = _slice_m_fixed(m_fixed, si, eff_sq, use_2d)
             q_sub = q_buf[...] if use_2d else q_buf[pl.ds(si * eff_sq, eff_sq), :]
             o_acc = _read_sc(o_sc, si, use_2d)
             l_acc = _read_sc(l_sc, si, use_2d)
@@ -1082,7 +1176,7 @@ def _compute_tail_block(
                         vt_buf[sk, :],
                         o_acc,
                         l_acc,
-                        m_fixed,
+                        m_sub,
                         score_scale=score_scale,
                         valid_len=None,
                         bkv_compute_in=cfg.bkv_compute_in,
@@ -1108,6 +1202,7 @@ def _compute_tail_block(
                             t_idx: Any,
                             carry: tuple[jax.Array, jax.Array],
                             _q: jax.Array = q_sub,
+                            _m: Any = m_sub,
                         ):
                             sk = pl.ds(t_idx * bkv_c, bkv_c)
                             return _fixed_inner_step(
@@ -1116,7 +1211,7 @@ def _compute_tail_block(
                                 vt_buf[sk, :],
                                 carry[0],
                                 carry[1],
-                                m_fixed,
+                                _m,
                                 score_scale=score_scale,
                                 valid_len=None,
                                 bkv_compute_in=cfg.bkv_compute_in,
@@ -1167,7 +1262,7 @@ def _compute_tail_block(
                                 vt_buf[sk, :],
                                 o_acc,
                                 l_acc,
-                                m_fixed,
+                                m_sub,
                                 score_scale=score_scale,
                                 valid_len=None,
                                 bkv_compute_in=cfg.bkv_compute_in,
@@ -1197,7 +1292,7 @@ def _compute_tail_block(
                         vt_buf[sk, :],
                         o_acc,
                         l_acc,
-                        m_fixed,
+                        m_sub,
                         score_scale=score_scale,
                         valid_len=valid_len,
                         bkv_compute_in=0,
@@ -1287,6 +1382,7 @@ def persistent_ring_flash_attention_uly_split_v4(
     rev_d2d_t: bool = False,
     fixed_mode: bool | str = True,
     out_dtype: Any | None = None,
+    k_mean: jax.Array | None = None,
     disable_bounds_checks: bool | None = None,
     skip_device_barrier: bool | None = None,
     interpret: Any = False,
@@ -1317,6 +1413,22 @@ def persistent_ring_flash_attention_uly_split_v4(
     s_main = full_tiles * bkv
     tot_tail = sum(tail_lens)
     has_tail = tot_tail > 0
+
+    has_k_mean = k_mean is not None
+    if k_mean is not None:
+        km_norm = (
+            jnp.tile(k_mean, (uly_size, 1))
+            if k_mean.shape[0] == num_q_heads
+            else k_mean
+        )
+        if km_norm.shape != (total_q_heads, head_dim_qk):
+            raise ValueError(
+                f"k_mean must have shape {(total_q_heads, head_dim_qk)} or "
+                f"{(num_q_heads, head_dim_qk)}, got {k_mean.shape}"
+            )
+        km_hbm_arr: jax.Array | None = _encode_k_mean_hi_lo(km_norm)
+    else:
+        km_hbm_arr = None
 
     cfg = _resolve_v4_config(bsizes) if v4_config is None else v4_config
     num_sq, eff_sq = _q_subtile_config(bq, cfg.sub_q)
@@ -1402,6 +1514,11 @@ def persistent_ring_flash_attention_uly_split_v4(
             idx += 2
         else:
             kt_hbm = vt_hbm = None
+        if has_k_mean:
+            km_hbm = refs[idx]
+            idx += 1
+        else:
+            km_hbm = None
 
         out_hbm = refs[idx]
         idx += 1
@@ -1427,6 +1544,11 @@ def persistent_ring_flash_attention_uly_split_v4(
         else:
             m_sc = refs[idx]
             idx += 1
+        if has_k_mean:
+            km_vmem = refs[idx]
+            idx += 1
+        else:
+            km_vmem = None
         k_vmem, v_vmem = refs[idx], refs[idx + 1]
         idx += 2
         if legacy_tail:
@@ -1442,6 +1564,11 @@ def persistent_ring_flash_attention_uly_split_v4(
         sem_q = refs[idx + 2]
         sem_out = refs[idx + 3]
         idx += 4
+        if has_k_mean:
+            sem_km = refs[idx]
+            idx += 1
+        else:
+            sem_km = None
         if legacy_tail:
             sem_kt, sem_vt = refs[idx], refs[idx + 1]
             idx += 2
@@ -1598,7 +1725,14 @@ def persistent_ring_flash_attention_uly_split_v4(
                 sem_q.at[slot],
             )
             cp.start()
-            return cp
+            km_cp = None
+            if has_k_mean:
+                assert km_hbm is not None and km_vmem is not None and sem_km is not None
+                km_cp = pltpu.make_async_copy(
+                    km_hbm.at[h_q], km_vmem.at[slot], sem_km.at[slot]
+                )
+                km_cp.start()
+            return cp, km_cp
 
         def _wait_q_dma(h_q: Any, qi: Any, slot: Any) -> None:
             q_off = pl.multiple_of(qi * bq, bq)
@@ -1607,6 +1741,11 @@ def persistent_ring_flash_attention_uly_split_v4(
                 q_vmem.at[slot],
                 sem_q.at[slot],
             ).wait()
+            if has_k_mean:
+                assert km_hbm is not None and km_vmem is not None and sem_km is not None
+                pltpu.make_async_copy(
+                    km_hbm.at[h_q], km_vmem.at[slot], sem_km.at[slot]
+                ).wait()
 
         def _start_kv_dma(src_k: Any, src_v: Any, kvh: Any, uk: Any, j: Any, slot: Any):
             kv_idx = uk * num_kv_heads + kvh
@@ -1898,7 +2037,7 @@ def persistent_ring_flash_attention_uly_split_v4(
 
         # Prolog: prefetch first Q tile and first Hop-0 K/V block.
         h0, qi0 = _decode_step(0)
-        q0_cp = _start_q_dma(h0, qi0, 0)
+        q0_cp, km0_cp = _start_q_dma(h0, qi0, 0)
         if not cfg.split_uk:
             _start_kv_dma(k_hbm, v_hbm, 0, 0, 0, hop0_start)
 
@@ -1913,6 +2052,8 @@ def persistent_ring_flash_attention_uly_split_v4(
             @pl.when(step == 0)
             def _wait_q0():
                 q0_cp.wait()
+                if km0_cp is not None:
+                    km0_cp.wait()
 
             @pl.when(step > 0)
             def _wait_qn():
@@ -1926,8 +2067,29 @@ def persistent_ring_flash_attention_uly_split_v4(
                     _start_q_dma(hn, qin, nxt_q)
 
             mk_idx = h_q * q_tiles + qi if has_per_tile_mk else h_q
-            m_fixed = mk_ref[0, mk_idx] - FIXED_M_RECENTER
+            m_scalar = mk_ref[0, mk_idx] - FIXED_M_RECENTER
             is_fixed = True if uniform_fixed else (mk_ref[1, mk_idx] > 0.5)
+            if km_vmem is not None:
+                k_hi = km_vmem[cur_q, :NUM_SUBLANES, :]
+                k_lo = km_vmem[cur_q, NUM_SUBLANES : 2 * NUM_SUBLANES, :]
+                q_tile_full = q_vmem[cur_q]
+                q_shift = (
+                    lax.dot_general(
+                        k_hi,
+                        q_tile_full,
+                        NT_DIM_NUMBERS,
+                        preferred_element_type=jnp.float32,
+                    )
+                    + lax.dot_general(
+                        k_lo,
+                        q_tile_full,
+                        NT_DIM_NUMBERS,
+                        preferred_element_type=jnp.float32,
+                    )
+                )[0:1, :]
+                m_fixed: Any = m_scalar + q_shift
+            else:
+                m_fixed = m_scalar
 
             if use_2d:
                 o_sc[...] = jnp.zeros_like(o_sc)
@@ -1936,7 +2098,7 @@ def persistent_ring_flash_attention_uly_split_v4(
 
                     @pl.when(is_fixed)
                     def _init_fix_2d():
-                        m_sc[...] = jnp.full_like(m_sc, m_fixed)
+                        m_sc[...] = jnp.full_like(m_sc, m_scalar)
 
                     @pl.when(jnp.logical_not(is_fixed))
                     def _init_onl_2d():
@@ -1949,7 +2111,7 @@ def persistent_ring_flash_attention_uly_split_v4(
 
                         @pl.when(is_fixed)
                         def _init_fix(_si: int = si):
-                            m_sc[_si] = jnp.full_like(m_sc[_si], m_fixed)
+                            m_sc[_si] = jnp.full_like(m_sc[_si], m_scalar)
 
                         @pl.when(jnp.logical_not(is_fixed))
                         def _init_onl(_si: int = si):
@@ -2207,6 +2369,9 @@ def persistent_ring_flash_attention_uly_split_v4(
     if legacy_tail:
         in_specs.extend([hbm_spec, hbm_spec])
         call_args.extend([k_tail, v_tail])
+    if km_hbm_arr is not None:
+        in_specs.append(hbm_spec)
+        call_args.append(km_hbm_arr)
 
     out_shapes: list[jax.ShapeDtypeStruct] = [
         jax.ShapeDtypeStruct((total_q_heads, head_dim_v, s_local), eff_out_dtype),
@@ -2242,6 +2407,12 @@ def persistent_ring_flash_attention_uly_split_v4(
         scratch_shapes.append(
             pltpu.VMEM(lm_sc_shape, jnp.float32)  # m_sc
         )
+    if has_k_mean:
+        scratch_shapes.append(
+            pltpu.VMEM(
+                (n_slots, 2 * NUM_SUBLANES, head_dim_qk), jnp.bfloat16
+            )  # km_vmem
+        )
     scratch_shapes.extend(
         [
             pltpu.VMEM((2, bkv, head_dim_qk), jnp.bfloat16),  # k_vmem
@@ -2264,6 +2435,8 @@ def persistent_ring_flash_attention_uly_split_v4(
             pltpu.SemaphoreType.DMA((n_slots,)),  # sem_out
         ]
     )
+    if has_k_mean:
+        scratch_shapes.append(pltpu.SemaphoreType.DMA((n_slots,)))  # sem_km
     if legacy_tail:
         scratch_shapes.extend(
             [
@@ -2353,6 +2526,24 @@ def persistent_ring_flash_attention_uly_split_v4(
     return _reassemble(rev_my_uly)[None]
 
 
+def _resolve_hybrid_bkv_compute(
+    bkv: int,
+    default_bkv_compute: int,
+    *,
+    env_name: str,
+    candidates: tuple[int, ...],
+) -> int:
+    req = _env_int(env_name, 0)
+    if req > 0:
+        if bkv % req != 0:
+            raise ValueError(f"bkv={bkv} must be divisible by {env_name}={req}")
+        return req
+    for cand in candidates:
+        if bkv % cand == 0:
+            return cand
+    return default_bkv_compute
+
+
 def ring_flash_attention_uly_split_v4(
     q: jax.Array,
     k: jax.Array,
@@ -2375,7 +2566,10 @@ def ring_flash_attention_uly_split_v4(
     precomputed_stats_already_uly_exchanged: bool = False,
     fuse_final_norm: bool | None = None,
     per_tile_mk: jax.Array | None = None,
+    k_mean: jax.Array | None = None,
     persistent_branch0: bool | None = None,
+    hybrid_fast: bool | None = None,
+    virtual_center_k: bool | None = None,
     rev_d2d: bool | None = None,
     interpret: Any = False,
     v4_config: _V4KernelConfig | None = None,
@@ -2416,6 +2610,13 @@ def ring_flash_attention_uly_split_v4(
             uly_size=uly_size,
         )
 
+    eff_virtual_center_k = (
+        attn_v4_virtual_center_k_enabled()
+        if virtual_center_k is None
+        else bool(virtual_center_k)
+    )
+    k_mean_arg: jax.Array | None = k_mean
+
     if per_tile_mk is not None:
         mk_arr = per_tile_mk
         all_fixed_global = (
@@ -2426,18 +2627,77 @@ def ring_flash_attention_uly_split_v4(
         )
     elif precomputed_stats is not None:
         kv_orig_len = uly_size * s_local if kv_seq_len is None else kv_seq_len
-        mk_arr, all_fixed_global = ring_fixed_m_operands_from_stats(
-            precomputed_stats,
-            head_dim=head_dim,
+        if eff_virtual_center_k and k_mean is None:
+            mk_unc, af_unc, k_mean_global, qn_max, v_ok_val = (
+                ring_fixed_m_operands_from_stats(
+                    precomputed_stats,
+                    head_dim=head_dim,
+                    score_scale=score_scale,
+                    ring_axis=ring_axis,
+                    uly_axis=uly_axis,
+                    kv_seq_len=kv_orig_len,
+                    gate=gate,
+                    v_max_bound=v_max_bound,
+                    precomputed_stats_already_uly_exchanged=(
+                        precomputed_stats_already_uly_exchanged
+                    ),
+                    return_details=True,
+                )
+            )
+            zeros_km = jnp.zeros(
+                (uly_size * qn_max.shape[0], head_dim), dtype=jnp.float32
+            )
+
+            def _no_center(_: None) -> tuple[jax.Array, jax.Array, jax.Array]:
+                return mk_unc, af_unc, zeros_km
+
+            def _with_center(_: None) -> tuple[jax.Array, jax.Array, jax.Array]:
+                return _centered_mk_from_key_and_mean(
+                    k,
+                    k_mean_global,
+                    qn_max=qn_max,
+                    v_ok=v_ok_val,
+                    uly_size=uly_size,
+                    ring_axis=ring_axis,
+                    kv_seq_len=kv_seq_len,
+                    gate=gate,
+                    score_scale=score_scale,
+                )
+
+            mk_arr, all_fixed_global, k_mean_arg = lax.cond(
+                af_unc | jnp.logical_not(jnp.all(v_ok_val)),
+                _no_center,
+                _with_center,
+                None,
+            )
+        else:
+            mk_arr, all_fixed_global = ring_fixed_m_operands_from_stats(
+                precomputed_stats,
+                head_dim=head_dim,
+                score_scale=score_scale,
+                ring_axis=ring_axis,
+                uly_axis=uly_axis,
+                kv_seq_len=kv_orig_len,
+                gate=gate,
+                v_max_bound=v_max_bound,
+                precomputed_stats_already_uly_exchanged=(
+                    precomputed_stats_already_uly_exchanged
+                ),
+            )
+    elif eff_virtual_center_k and k_mean is None:
+        mk_arr, all_fixed_global, k_mean_arg = ring_fixed_m_operands_uly_split(
+            q,
+            k,
+            v,
+            uly_size=uly_size,
             score_scale=score_scale,
             ring_axis=ring_axis,
-            uly_axis=uly_axis,
-            kv_seq_len=kv_orig_len,
             gate=gate,
             v_max_bound=v_max_bound,
-            precomputed_stats_already_uly_exchanged=(
-                precomputed_stats_already_uly_exchanged
-            ),
+            v_ok=v_ok,
+            kv_seq_len=kv_seq_len,
+            virtual_center_k=True,
+            return_k_mean=True,
         )
     else:
         mk_arr, all_fixed_global = ring_fixed_m_operands_uly_split(
@@ -2458,6 +2718,9 @@ def ring_flash_attention_uly_split_v4(
         _env_flag(ATTN_V4_PERSISTENT_BRANCH0_ENV, False)
         if persistent_branch0 is None
         else bool(persistent_branch0)
+    )
+    eff_hybrid_fast = (
+        attn_v4_hybrid_fast_enabled() if hybrid_fast is None else bool(hybrid_fast)
     )
     cfg = _resolve_v4_config(bsizes) if v4_config is None else v4_config
 
@@ -2491,6 +2754,7 @@ def ring_flash_attention_uly_split_v4(
                 rev_d2d_t=eff_rev_d2d_t,
                 fixed_mode=True,
                 out_dtype=q.dtype,
+                k_mean=k_mean_arg,
                 disable_bounds_checks=disable_bounds_checks,
                 skip_device_barrier=skip_device_barrier,
                 interpret=interpret,
@@ -2529,6 +2793,7 @@ def ring_flash_attention_uly_split_v4(
                 rev_d2d=False,
                 fixed_mode="hybrid",
                 out_dtype=q.dtype,
+                k_mean=k_mean_arg,
                 disable_bounds_checks=disable_bounds_checks,
                 skip_device_barrier=skip_device_barrier,
                 interpret=interpret,
@@ -2545,8 +2810,6 @@ def ring_flash_attention_uly_split_v4(
 
             perm = [(i, (i + 1) % ring_size) for i in range(ring_size)]
             k_cur, v_cur = k_bf16, v_bf16
-            o_acc: jax.Array | None = None
-            lse_acc: jax.Array | None = None
             mk_2d = (
                 jnp.stack(
                     [jnp.max(mk_arr[0], axis=-1), jnp.min(mk_arr[1], axis=-1)],
@@ -2555,6 +2818,64 @@ def ring_flash_attention_uly_split_v4(
                 if mk_arr.ndim == 3
                 else mk_arr
             )
+            if eff_hybrid_fast:
+                hyb_bkv = bsizes.block_kv
+                hyb_fixed_bkv = _resolve_hybrid_bkv_compute(
+                    hyb_bkv,
+                    bsizes.block_kv_compute,
+                    env_name=ATTN_V4_HYBRID_FIXED_BKV_COMPUTE_ENV,
+                    candidates=(768, 1024, 512, 256),
+                )
+                hyb_online_bkv = _resolve_hybrid_bkv_compute(
+                    hyb_bkv,
+                    bsizes.block_kv_compute,
+                    env_name=ATTN_V4_HYBRID_ONLINE_BKV_COMPUTE_ENV,
+                    candidates=(256, 512),
+                )
+                o_init: jax.Array | None = None
+                m_init: jax.Array | None = None
+                l_init: jax.Array | None = None
+                out_final: jax.Array | None = None
+                for hop in range(ring_size):
+                    is_last = hop == ring_size - 1
+                    if not is_last:
+                        k_next = lax.ppermute(k_cur, axis_name=ring_axis, perm=perm)
+                        v_next = lax.ppermute(v_cur, axis_name=ring_axis, perm=perm)
+                    o_curr, m_curr, l_curr = residual_flash_attention_uly_split_bhsd(
+                        q_bf16,
+                        k_cur,
+                        v_cur,
+                        uly_size=uly_size,
+                        mk=mk_2d,
+                        scale=scale,
+                        kv_seq_len=kv_seq_len,
+                        uniform_fixed_m=False,
+                        qk_prescaled=use_prescale,
+                        o_init=o_init,
+                        m_init=m_init,
+                        l_init=l_init,
+                        emit_norm_dtype=q.dtype if is_last else None,
+                        raw_l=not is_last,
+                        disable_bounds_checks=disable_bounds_checks,
+                        skip_device_barrier=skip_device_barrier,
+                        zero_q_pad=zero_q_pad,
+                        block_q_override=block_q_override,
+                        block_kv_override=hyb_bkv,
+                        bkv_compute_fixed=hyb_fixed_bkv,
+                        bkv_compute_online=hyb_online_bkv,
+                        k_mean=k_mean_arg,
+                        interpret=bool(interpret),
+                    )
+                    if is_last:
+                        out_final = o_curr
+                    else:
+                        o_init, m_init, l_init = o_curr, m_curr, l_curr
+                        k_cur, v_cur = k_next, v_next
+                assert out_final is not None
+                return _maybe_rev_d2d(out_final)
+
+            o_acc: jax.Array | None = None
+            lse_acc: jax.Array | None = None
             for hop in range(ring_size):
                 is_last = hop == ring_size - 1
                 if not is_last:
@@ -2574,6 +2895,7 @@ def ring_flash_attention_uly_split_v4(
                     skip_device_barrier=skip_device_barrier,
                     zero_q_pad=zero_q_pad,
                     block_q_override=block_q_override,
+                    k_mean=k_mean_arg,
                     interpret=bool(interpret),
                 )
                 o_part, lse_part = partial_to_lse(o_curr, m_curr, l_curr)
