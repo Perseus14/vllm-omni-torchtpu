@@ -49,6 +49,7 @@ collectives around it.
 
 import functools
 import math
+import os
 from collections.abc import Callable
 from typing import Any
 
@@ -664,7 +665,21 @@ def flash_attention_bshd(
 
 
 RING_LSE_INIT = -1e30
-LSE_EPS = 1e-20
+ATTN_LSE_EPS_ENV = "VLLM_OMNI_TPU_ATTN_LSE_EPS"
+# Floor of the fixed-m / LSE normalizer ``o / max(l, LSE_EPS)``. The fixed-m gate
+# (FIXED_M_SAFE_BOUND) only guarantees ``l >= 2^-112``, so with the 1e-20
+# (2^-66.4) default, rows whose ``l`` lands in between are divided by the floor
+# instead of by ``l`` and come out too small. ``VLLM_OMNI_TPU_ATTN_LSE_EPS=1e-37``
+# (2^-122.9, below the gate's guarantee) makes the normalization exact for every
+# gate-passing row. The default stays 1e-20 so existing outputs are unchanged.
+LSE_EPS = float(os.environ.get(ATTN_LSE_EPS_ENV, "1e-20"))
+
+
+def _lse_eps() -> float:
+    raw = os.environ.get(ATTN_LSE_EPS_ENV)
+    if raw is not None and raw.strip() != "":
+        return float(raw)
+    return LSE_EPS
 
 
 def partial_to_lse(
@@ -673,7 +688,7 @@ def partial_to_lse(
     l: jax.Array,
 ) -> tuple[jax.Array, jax.Array]:
     """Converts splash residuals (o_unnorm, m, l) to (o_norm, lse) in log2 space."""
-    l_safe = jnp.maximum(l, LSE_EPS)
+    l_safe = jnp.maximum(l, _lse_eps())
     o_norm = jnp.where(l > 0.0, o_unnorm / l_safe, 0.0)
     lse = jnp.where(l > 0.0, m + jnp.log2(l_safe), RING_LSE_INIT)
     return o_norm, lse
@@ -689,7 +704,7 @@ def merge_partials(
     lse_max = jnp.maximum(lse_a, lse_b)
     w_a = jnp.exp2(lse_a - lse_max)
     w_b = jnp.exp2(lse_b - lse_max)
-    w_sum = jnp.maximum(w_a + w_b, LSE_EPS)
+    w_sum = jnp.maximum(w_a + w_b, _lse_eps())
     lse_new = lse_max + jnp.log2(w_sum)
     o_new = (w_a * o_a + w_b * o_b) / w_sum
     return o_new, lse_new
@@ -916,6 +931,7 @@ ATTN_UNIFORM_FIXED_M_ENV = "VLLM_OMNI_TPU_ATTN_UNIFORM_FIXED_M"
 ATTN_DISABLE_BOUNDS_CHECKS_ENV = "VLLM_OMNI_TPU_ATTN_DISABLE_BOUNDS_CHECKS"
 ATTN_SKIP_DEVICE_BARRIER_ENV = "VLLM_OMNI_TPU_ATTN_SKIP_DEVICE_BARRIER"
 ATTN_COST_ESTIMATE_ENV = "VLLM_OMNI_TPU_ATTN_COST_ESTIMATE"
+ATTN_PRESCALE_ENV = "VLLM_OMNI_TPU_ATTN_PRESCALE"
 
 
 def _resolve_compiler_flags(
@@ -1031,3 +1047,497 @@ def can_use_uly_split_residual(
         )
         is not None
     )
+
+
+def _splash_attention_uly_split_forward(
+    q: jax.Array,
+    k: jax.Array,
+    v: jax.Array,
+    mk: jax.Array,
+    bsizes: BlockSizes,
+    *,
+    uly_size: int,
+    full_tiles: int,
+    tail_lens: tuple[int, ...],
+    score_scale: float,
+    uniform_fixed_m: bool,
+    o_init: jax.Array | None = None,
+    l_init: jax.Array | None = None,
+    emit_norm_dtype: Any | None = None,
+    disable_bounds_checks: bool | None = None,
+    skip_device_barrier: bool | None = None,
+    interpret: Any = False,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """5D-grid native Ulysses-split splash kernel over ``(U * H_u, S_local, D)``."""
+    if (o_init is None) != (l_init is None):
+        raise ValueError("o_init and l_init must either both be set or both be None")
+    has_init = o_init is not None and l_init is not None
+    emit_norm = emit_norm_dtype is not None
+    if (has_init or emit_norm) and not uniform_fixed_m:
+        raise ValueError("o_init and emit_norm_dtype require uniform_fixed_m=True")
+
+    total_q_heads, s_local, head_dim_qk = q.shape
+    total_kv_heads, _, head_dim_v = v.shape
+    num_q_heads = total_q_heads // uly_size
+    num_kv_heads = total_kv_heads // uly_size
+    q_heads_per_kv_head = num_q_heads // num_kv_heads
+    bq, bkv, bkv_compute = bsizes.block_q, bsizes.block_kv, bsizes.block_kv_compute
+    q_tiles = s_local // bq
+    s_main = full_tiles * bkv
+    tot_tail = sum(tail_lens)
+
+    _, eff_disable_bc, eff_skip_barrier, _ = _resolve_compiler_flags(
+        uniform_fixed_m=uniform_fixed_m,
+        disable_bounds_checks=disable_bounds_checks,
+        skip_device_barrier=skip_device_barrier,
+        cost_estimate=False,
+    )
+
+    has_tail = tot_tail > 0
+    pad_tail = (
+        ((tot_tail + NUM_SUBLANES - 1) // NUM_SUBLANES) * NUM_SUBLANES
+        if has_tail
+        else 0
+    )
+    if has_tail:
+        k_tail_parts = [
+            k[u * num_kv_heads : (u + 1) * num_kv_heads, s_main : s_main + tl, :]
+            for u, tl in enumerate(tail_lens)
+            if tl > 0
+        ]
+        v_tail_parts = [
+            v[u * num_kv_heads : (u + 1) * num_kv_heads, s_main : s_main + tl, :]
+            for u, tl in enumerate(tail_lens)
+            if tl > 0
+        ]
+        k_tail = jnp.concatenate(k_tail_parts, axis=1)
+        v_tail = jnp.concatenate(v_tail_parts, axis=1)
+        if pad_tail > tot_tail:
+            k_tail = jnp.pad(k_tail, ((0, 0), (0, pad_tail - tot_tail), (0, 0)))
+            v_tail = jnp.pad(v_tail, ((0, 0), (0, pad_tail - tot_tail), (0, 0)))
+    else:
+        k_tail = None
+        v_tail = None
+
+    skip_m = uniform_fixed_m
+
+    def _kern(mk_ref, q_ref, k_ref, v_ref, *refs):
+        float32 = jnp.float32
+        sv_dims = (((0,), (0,)), ((), ()))
+        idx = 0
+        if has_tail:
+            kt_ref, vt_ref = refs[idx], refs[idx + 1]
+            idx += 2
+        else:
+            kt_ref = vt_ref = None
+        if has_init:
+            oi_ref, li_ref = refs[idx], refs[idx + 1]
+            idx += 2
+        else:
+            oi_ref = li_ref = None
+        if emit_norm:
+            m_sc = None
+            l_sc, o_sc, o_out = refs[idx : idx + 3]
+            m_out = None
+            l_out = None
+        elif skip_m:
+            m_sc = None
+            l_sc, o_sc, o_out, l_out = refs[idx : idx + 4]
+            m_out = None
+        else:
+            m_sc, l_sc, o_sc, o_out, m_out, l_out = refs[idx : idx + 6]
+
+        h = pl.program_id(0)
+        uk = pl.program_id(3)
+        j = pl.program_id(4)
+        is_fixed = True if uniform_fixed_m else (mk_ref[1, h] > 0.5)
+
+        @pl.when((uk == 0) & (j == 0))
+        def init():
+            o_sc[...] = jnp.zeros_like(o_sc)
+            l_sc[...] = jnp.zeros_like(l_sc)
+            if m_sc is not None:
+
+                @pl.when(is_fixed)
+                def init_fixed():
+                    m_sc[...] = jnp.full_like(m_sc, mk_ref[0, h] - FIXED_M_RECENTER)
+
+                @pl.when(jnp.logical_not(is_fixed))
+                def init_online():
+                    m_sc[...] = jnp.full_like(m_sc, DEFAULT_MASK_VALUE)
+
+        def _upd(k_chunk, v_chunk, *, fixed: bool, valid_len: int | None = None):
+            q_tile = q_ref[...]
+            if valid_len is not None:
+                v_mask = lax.broadcasted_iota(jnp.int32, v_chunk.shape, 0) < valid_len
+                v_chunk = jnp.where(v_mask, v_chunk, 0)
+            qk = lax.dot_general(
+                k_chunk, q_tile, NT_DIM_NUMBERS, preferred_element_type=float32
+            )
+            qk_scaled = qk if score_scale == 1.0 else qk * score_scale
+            if fixed:
+                logits = qk_scaled - (mk_ref[0, h] - FIXED_M_RECENTER)
+                if valid_len is not None:
+                    qk_mask = (
+                        lax.broadcasted_iota(jnp.int32, logits.shape, 0) < valid_len
+                    )
+                    logits = jnp.where(qk_mask, logits, DEFAULT_MASK_VALUE)
+                s_curr = _exp2(logits)
+                s_cast = s_curr.astype(jnp.bfloat16)
+                l_sc[...] = l_sc[...] + s_curr.sum(axis=0, keepdims=True).astype(
+                    float32
+                )
+                o_sc[:] = o_sc[:] + lax.dot_general(
+                    v_chunk, s_cast, sv_dims, preferred_element_type=float32
+                )
+                return
+            assert m_sc is not None
+            if valid_len is not None:
+                qk_mask = (
+                    lax.broadcasted_iota(jnp.int32, qk_scaled.shape, 0) < valid_len
+                )
+                qk_scaled = jnp.where(qk_mask, qk_scaled, DEFAULT_MASK_VALUE)
+            m_prev, l_prev = m_sc[...], l_sc[...]
+            m_next = jnp.maximum(m_prev, qk_scaled.max(axis=0)[None, :])
+            s_curr = _exp2(qk_scaled - m_next[0:1])
+            s_cast = s_curr.astype(jnp.bfloat16)
+            l_curr = s_curr.sum(axis=0, keepdims=True)
+            alpha = jnp.exp2(m_prev - m_next)
+            o_curr = lax.dot_general(
+                v_chunk, s_cast, sv_dims, preferred_element_type=float32
+            )
+            o_sc[:] = alpha[0:1, ...] * o_sc[:] + o_curr
+            m_sc[...], l_sc[...] = m_next, l_curr + alpha * l_prev
+
+        def _run_main(fixed: bool):
+            for k_idx in range(bkv // bkv_compute):
+                sk = pl.ds(k_idx * bkv_compute, bkv_compute)
+                _upd(k_ref[sk, :], v_ref[sk, :], fixed=fixed)
+
+        if uniform_fixed_m:
+            _run_main(True)
+        else:
+
+            @pl.when(is_fixed)
+            def body_fixed():
+                _run_main(True)
+
+            @pl.when(jnp.logical_not(is_fixed))
+            def body_online():
+                _run_main(False)
+
+        def _run_tail(fixed: bool):
+            assert kt_ref is not None and vt_ref is not None
+            full_t = tot_tail // bkv_compute
+            rem_t = tot_tail % bkv_compute
+            for t_idx in range(full_t):
+                sk = pl.ds(t_idx * bkv_compute, bkv_compute)
+                _upd(kt_ref[sk, :], vt_ref[sk, :], fixed=fixed)
+            if rem_t > 0:
+                start = full_t * bkv_compute
+                if rem_t % NUM_SUBLANES == 0:
+                    sk = pl.ds(start, rem_t)
+                    _upd(kt_ref[sk, :], vt_ref[sk, :], fixed=fixed)
+                else:
+                    aligned_rem = pad_tail - start
+                    sk = pl.ds(start, aligned_rem)
+                    _upd(
+                        kt_ref[sk, :],
+                        vt_ref[sk, :],
+                        fixed=fixed,
+                        valid_len=rem_t,
+                    )
+
+        @pl.when((uk == uly_size - 1) & (j == full_tiles - 1))
+        def end():
+            if has_tail:
+                if uniform_fixed_m:
+                    _run_tail(True)
+                else:
+
+                    @pl.when(is_fixed)
+                    def tail_fixed():
+                        _run_tail(True)
+
+                    @pl.when(jnp.logical_not(is_fixed))
+                    def tail_online():
+                        _run_tail(False)
+
+            if emit_norm:
+                if has_init:
+                    assert oi_ref is not None and li_ref is not None
+                    o_tot = o_sc[...] + oi_ref[...]
+                    l_tot = l_sc[...] + li_ref[...]
+                else:
+                    o_tot = o_sc[...]
+                    l_tot = l_sc[...]
+                l_safe = jnp.maximum(l_tot, _lse_eps())
+                inv_l = 1.0 / l_safe
+                o_norm = jnp.where(l_tot[0:1, :] > 0.0, o_tot * inv_l[0:1, :], 0.0)
+                o_out[...] = o_norm.astype(emit_norm_dtype)
+            else:
+                if has_init:
+                    assert oi_ref is not None and li_ref is not None
+                    o_out[...] = o_sc[...] + oi_ref[...]
+                    assert l_out is not None
+                    l_out[...] = l_sc[...] + li_ref[...]
+                else:
+                    o_out[...] = o_sc[...]
+                    if m_out is not None and m_sc is not None:
+                        m_out[...] = m_sc[...]
+                    assert l_out is not None
+                    l_out[...] = l_sc[...]
+
+    in_specs = [
+        pl.BlockSpec(
+            (None, bq, head_dim_qk),
+            lambda h, uq, i, uk, j, *_: (uq * num_q_heads + h, i, 0),
+        ),
+        pl.BlockSpec(
+            (None, bkv, head_dim_qk),
+            lambda h, uq, i, uk, j, *_: (
+                uk * num_kv_heads + (h // q_heads_per_kv_head),
+                j,
+                0,
+            ),
+        ),
+        pl.BlockSpec(
+            (None, bkv, head_dim_v),
+            lambda h, uq, i, uk, j, *_: (
+                uk * num_kv_heads + (h // q_heads_per_kv_head),
+                j,
+                0,
+            ),
+        ),
+    ]
+    call_args: list[Any] = [mk, q, k, v]
+    if has_tail:
+        in_specs.extend(
+            [
+                pl.BlockSpec(
+                    (None, pad_tail, head_dim_qk),
+                    lambda h, uq, i, uk, j, *_: (h // q_heads_per_kv_head, 0, 0),
+                ),
+                pl.BlockSpec(
+                    (None, pad_tail, head_dim_v),
+                    lambda h, uq, i, uk, j, *_: (h // q_heads_per_kv_head, 0, 0),
+                ),
+            ]
+        )
+        call_args.extend([k_tail, v_tail])
+
+    def out_map(h, uq, i, uk, j, *_):
+        return (uq * num_q_heads + h, 0, i)
+
+    if has_init:
+        in_specs.extend(
+            [
+                pl.BlockSpec((None, head_dim_v, bq), out_map),
+                pl.BlockSpec((None, NUM_SUBLANES, bq), out_map),
+            ]
+        )
+        call_args.extend([o_init, l_init])
+
+    if emit_norm:
+        out_shapes = [
+            jax.ShapeDtypeStruct((NUM_SUBLANES, bq), jnp.float32),
+            jax.ShapeDtypeStruct((head_dim_v, bq), jnp.float32),
+            jax.ShapeDtypeStruct((total_q_heads, head_dim_v, s_local), emit_norm_dtype),
+        ]
+        out_specs = [
+            pl.BlockSpec((NUM_SUBLANES, bq), lambda *_: (0, 0)),
+            pl.BlockSpec((head_dim_v, bq), lambda *_: (0, 0)),
+            pl.BlockSpec((None, head_dim_v, bq), out_map),
+        ]
+    elif skip_m:
+        out_shapes = [
+            jax.ShapeDtypeStruct((NUM_SUBLANES, bq), jnp.float32),
+            jax.ShapeDtypeStruct((head_dim_v, bq), jnp.float32),
+            jax.ShapeDtypeStruct((total_q_heads, head_dim_v, s_local), jnp.float32),
+            jax.ShapeDtypeStruct((total_q_heads, NUM_SUBLANES, s_local), jnp.float32),
+        ]
+        out_specs = [
+            pl.BlockSpec((NUM_SUBLANES, bq), lambda *_: (0, 0)),
+            pl.BlockSpec((head_dim_v, bq), lambda *_: (0, 0)),
+            pl.BlockSpec((None, head_dim_v, bq), out_map),
+            pl.BlockSpec((None, NUM_SUBLANES, bq), out_map),
+        ]
+    else:
+        out_shapes = [
+            jax.ShapeDtypeStruct((NUM_SUBLANES, bq), jnp.float32),
+            jax.ShapeDtypeStruct((NUM_SUBLANES, bq), jnp.float32),
+            jax.ShapeDtypeStruct((head_dim_v, bq), jnp.float32),
+            jax.ShapeDtypeStruct((total_q_heads, head_dim_v, s_local), jnp.float32),
+            jax.ShapeDtypeStruct((total_q_heads, NUM_SUBLANES, s_local), jnp.float32),
+            jax.ShapeDtypeStruct((total_q_heads, NUM_SUBLANES, s_local), jnp.float32),
+        ]
+        out_specs = [
+            pl.BlockSpec((NUM_SUBLANES, bq), lambda *_: (0, 0)),
+            pl.BlockSpec((NUM_SUBLANES, bq), lambda *_: (0, 0)),
+            pl.BlockSpec((head_dim_v, bq), lambda *_: (0, 0)),
+            pl.BlockSpec((None, head_dim_v, bq), out_map),
+            pl.BlockSpec((None, NUM_SUBLANES, bq), out_map),
+            pl.BlockSpec((None, NUM_SUBLANES, bq), out_map),
+        ]
+
+    compiler_kwargs: dict[str, Any] = {
+        "dimension_semantics": (
+            "parallel",
+            "arbitrary",
+            "arbitrary",
+            "arbitrary",
+            "arbitrary",
+        ),
+        "flags": {"XLA_TPU_FORCE_LP_LLO_SCHEDULER": True},
+        "vmem_limit_bytes": _splash_vmem_limit_bytes(),
+    }
+    if eff_disable_bc and s_local % NUM_SUBLANES == 0:
+        compiler_kwargs["disable_bounds_checks"] = True
+    if eff_skip_barrier:
+        compiler_kwargs["skip_device_barrier"] = True
+
+    pallas_kwargs: dict[str, Any] = {
+        "grid_spec": pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            in_specs=in_specs,
+            out_specs=out_specs,
+            grid=(num_q_heads, uly_size, q_tiles, uly_size, full_tiles),
+        ),
+        "compiler_params": pltpu.CompilerParams(**compiler_kwargs),
+        "out_shape": out_shapes,
+    }
+    if interpret:
+        pallas_kwargs["interpret"] = interpret
+
+    all_out = pl.pallas_call(_kern, **pallas_kwargs)(*call_args)
+    if emit_norm:
+        o_raw = all_out[2]
+        return o_raw, o_raw, o_raw
+    if skip_m:
+        o_raw, l_raw = all_out[2], all_out[3]
+        return o_raw, l_raw, l_raw
+    return all_out[3], all_out[4], all_out[5]
+
+
+def residual_flash_attention_uly_split_bhsd(
+    query: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    *,
+    uly_size: int,
+    mk: jax.Array,
+    scale: float | None = None,
+    kv_seq_len: int | None = None,
+    uniform_fixed_m: bool = True,
+    qk_prescaled: bool | None = None,
+    o_init: jax.Array | None = None,
+    l_init: jax.Array | None = None,
+    emit_norm_dtype: Any | None = None,
+    raw_l: bool = False,
+    disable_bounds_checks: bool | None = None,
+    skip_device_barrier: bool | None = None,
+    zero_q_pad: bool | None = None,
+    block_q_override: int | None = None,
+    interpret: Any = False,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """Device-local native Ulysses-split splash attention.
+
+    Consumes ``(B, U * H_u, S_local, D)`` directly from ``all_to_all(split=0,
+    concat=0)`` and returns ``(o_un, m, l)`` in ``(B, U * H_u, D|1, S_local)``
+    with ``S_local`` minor for zero-transpose reverse ``all_to_all``.
+
+    When ``emit_norm_dtype`` is provided (requiring ``uniform_fixed_m=True``),
+    optional ``(o_init, l_init)`` from prior ring hops are added and normalized
+    in VMEM, emitting ``o`` directly in ``emit_norm_dtype`` with no extra HBM
+    pass. When ``raw_l=True`` (and ``emit_norm_dtype is None``), ``l`` keeps
+    its un-sliced ``(B, U * H_u, NUM_SUBLANES, S_local)`` shape for direct
+    handoff as ``l_init`` to the next ring hop.
+    """
+    _, _, s_local, head_dim = query.shape
+    plan = _uly_split_plan(
+        s_local,
+        kv_seq_len,
+        uly_size,
+        head_dim,
+        zero_q_pad=zero_q_pad,
+        block_q_override=block_q_override,
+    )
+    if plan is None:
+        raise ValueError(
+            f"residual_flash_attention_uly_split_bhsd unsupported for "
+            f"s_local={s_local}, kv_seq_len={kv_seq_len}, uly_size={uly_size}, "
+            f"head_dim={head_dim}"
+        )
+    bsizes, full_tiles, tail_lens = plan
+
+    use_prescale = (
+        bool(env_bool(ATTN_PRESCALE_ENV, False)())
+        if qk_prescaled is None
+        else bool(qk_prescaled)
+    )
+    if use_prescale:
+        score_scale = 1.0
+    else:
+        scale_factor = 1.0 / math.sqrt(head_dim) if scale is None else scale
+        score_scale = scale_factor * LOG2_E
+
+    q = query.astype(jnp.bfloat16)
+    k = key.astype(jnp.bfloat16)
+    v = value.astype(jnp.bfloat16)
+
+    if o_init is not None or l_init is not None:
+        if o_init is None or l_init is None:
+            raise ValueError("o_init and l_init must either both be set or both None")
+
+        def _kernel_3d_init(q_3d, k_3d, v_3d, oi_3d, li_3d):
+            return _splash_attention_uly_split_forward(
+                q_3d,
+                k_3d,
+                v_3d,
+                mk,
+                bsizes,
+                uly_size=uly_size,
+                full_tiles=full_tiles,
+                tail_lens=tail_lens,
+                score_scale=score_scale,
+                uniform_fixed_m=uniform_fixed_m,
+                o_init=oi_3d,
+                l_init=li_3d,
+                emit_norm_dtype=emit_norm_dtype,
+                disable_bounds_checks=disable_bounds_checks,
+                skip_device_barrier=skip_device_barrier,
+                interpret=interpret,
+            )
+
+        o_raw, m_raw, l_raw = jax.vmap(
+            _kernel_3d_init, in_axes=(0, 0, 0, 0, 0), out_axes=0
+        )(q, k, v, o_init, l_init)
+    else:
+
+        def _kernel_3d(q_3d, k_3d, v_3d):
+            return _splash_attention_uly_split_forward(
+                q_3d,
+                k_3d,
+                v_3d,
+                mk,
+                bsizes,
+                uly_size=uly_size,
+                full_tiles=full_tiles,
+                tail_lens=tail_lens,
+                score_scale=score_scale,
+                uniform_fixed_m=uniform_fixed_m,
+                emit_norm_dtype=emit_norm_dtype,
+                disable_bounds_checks=disable_bounds_checks,
+                skip_device_barrier=skip_device_barrier,
+                interpret=interpret,
+            )
+
+        o_raw, m_raw, l_raw = jax.vmap(_kernel_3d, in_axes=(0, 0, 0), out_axes=0)(
+            q, k, v
+        )
+
+    if emit_norm_dtype is not None:
+        return o_raw, m_raw, l_raw
+    if raw_l:
+        return o_raw, m_raw, l_raw
+    return o_raw, m_raw[:, :, 0:1, :], l_raw[:, :, 0:1, :]

@@ -1212,12 +1212,7 @@ def _ring_flash_attention_uly_split_v4_or_raise(
 ) -> jax.Array:
     from vllm_omni_torchtpu.kernels.megakernels import attn_v4 as _attn_v4
 
-    if (
-        _attn_v4.attn_v4_enabled()
-        and _attn_v4.attn_v4_rev_d2d_enabled()
-        and uly_size == 2
-        and lax.axis_size(ring_axis) == 2
-    ):
+    if _attn_v4.attn_v4_enabled() and uly_size == 2 and lax.axis_size(ring_axis) == 2:
         return _attn_v4.ring_flash_attention_uly_split_v4(
             q,
             k,
@@ -1235,7 +1230,7 @@ def _ring_flash_attention_uly_split_v4_or_raise(
         )
     raise NotImplementedError(
         "Non-v4 uly_split_bhsd is not ported in this branch; enable "
-        "VLLM_OMNI_TPU_ATTN_V4=1 and VLLM_OMNI_TPU_ATTN_V4_REV_D2D=1."
+        "VLLM_OMNI_TPU_ATTN_V4=1."
     )
 
 

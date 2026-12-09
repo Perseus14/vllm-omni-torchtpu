@@ -60,22 +60,35 @@ from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
     FIXED_M_RECENTER,
     FIXED_M_SAFE_BOUND,
     LOG2_E,
-    LSE_EPS,
+    LSE_EPS,  # noqa: F401
     NT_DIM_NUMBERS,
     NUM_SUBLANES,
     BlockSizes,
     _exp2,
+    _lse_eps,
     _resolve_compiler_flags,
     _splash_vmem_limit_bytes,
     _uly_split_plan,
 )
 
 RING_FIXED_M_1PASS_ENV = "VLLM_OMNI_TPU_RING_FIXED_M_1PASS"
+RING_PACKED_STATS_AR_ENV = "VLLM_OMNI_TPU_RING_PACKED_STATS_AR"
+WAN_RING_PACKED_STATS_AR_ENV = "VLLM_OMNI_TPU_WAN_RING_PACKED_STATS_AR"
+WAN_HLO_GLUE_ENV = "VLLM_OMNI_TPU_WAN_HLO_GLUE"
 RING_V_MAX_BOUND = 256.0
 
 
 def _env_flag(name: str, default: bool = False) -> bool:
     return bool(env_bool(name, default)())
+
+
+def ring_packed_stats_ar_enabled() -> bool:
+    """Return whether packed ring-stats all-reduce is enabled."""
+    for env_name in (RING_PACKED_STATS_AR_ENV, WAN_RING_PACKED_STATS_AR_ENV):
+        raw = os.environ.get(env_name)
+        if raw is not None and raw.strip() != "":
+            return bool(env_bool(env_name, False)())
+    return _env_flag(WAN_HLO_GLUE_ENV, False)
 
 
 def _make_persistent_step_fn(run_one_q_tile_fn: Any) -> Any:
@@ -206,10 +219,7 @@ def ring_fixed_m_operands_from_stats(
     k_sq_max_local = gathered[:, :, :, head_dim + 1].max(axis=(0, 1))
     v_abs_max_local = gathered[:, :, :, head_dim + 2].max(axis=(0, 1))
 
-    if (
-        _env_flag("VLLM_OMNI_TPU_WAN_RING_PACKED_STATS_AR")
-        and lax.axis_size(ring_axis) == 2
-    ):
+    if ring_packed_stats_ar_enabled() and lax.axis_size(ring_axis) == 2:
         k_flat = k_mean_local.reshape(-1)
         n_k = k_flat.shape[0]
         n_u = qn_max.shape[0]
@@ -2122,9 +2132,10 @@ def persistent_ring_flash_attention_uly_split_v4(
                     ).wait()
 
             # Normalize into out_vmem[cur_o].
+            lse_eps = _lse_eps()
             if use_2d:
                 l_tot = l_sc[...]
-                l_safe = jnp.maximum(l_tot, LSE_EPS)
+                l_safe = jnp.maximum(l_tot, lse_eps)
                 inv_l = 1.0 / l_safe
                 out_vmem.at[cur_o][...] = jnp.where(
                     l_tot[0:1, :] > 0.0, o_sc[...] * inv_l[0:1, :], 0.0
@@ -2133,7 +2144,7 @@ def persistent_ring_flash_attention_uly_split_v4(
                 parts = []
                 for si in range(num_sq):
                     l_cur = l_sc[si]
-                    l_safe = jnp.maximum(l_cur, LSE_EPS)
+                    l_safe = jnp.maximum(l_cur, lse_eps)
                     inv_l = 1.0 / l_safe
                     norm = jnp.where(
                         l_cur[0:1, :] > 0.0, o_sc[si] * inv_l[0:1, :], 0.0
@@ -2526,10 +2537,54 @@ def ring_flash_attention_uly_split_v4(
             return _maybe_rev_d2d(out_ring)
 
         def _direct_hybrid_lse_scan(_: None) -> jax.Array:
-            raise NotImplementedError(
-                "Non-persistent branch-0 fallback is not ported; enable "
-                "VLLM_OMNI_TPU_ATTN_V4_PERSISTENT_BRANCH0=1."
+            from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
+                merge_partials,
+                partial_to_lse,
+                residual_flash_attention_uly_split_bhsd,
             )
+
+            perm = [(i, (i + 1) % ring_size) for i in range(ring_size)]
+            k_cur, v_cur = k_bf16, v_bf16
+            o_acc: jax.Array | None = None
+            lse_acc: jax.Array | None = None
+            mk_2d = (
+                jnp.stack(
+                    [jnp.max(mk_arr[0], axis=-1), jnp.min(mk_arr[1], axis=-1)],
+                    axis=0,
+                )
+                if mk_arr.ndim == 3
+                else mk_arr
+            )
+            for hop in range(ring_size):
+                is_last = hop == ring_size - 1
+                if not is_last:
+                    k_next = lax.ppermute(k_cur, axis_name=ring_axis, perm=perm)
+                    v_next = lax.ppermute(v_cur, axis_name=ring_axis, perm=perm)
+                o_curr, m_curr, l_curr = residual_flash_attention_uly_split_bhsd(
+                    q_bf16,
+                    k_cur,
+                    v_cur,
+                    uly_size=uly_size,
+                    mk=mk_2d,
+                    scale=scale,
+                    kv_seq_len=kv_seq_len,
+                    uniform_fixed_m=False,
+                    qk_prescaled=use_prescale,
+                    disable_bounds_checks=disable_bounds_checks,
+                    skip_device_barrier=skip_device_barrier,
+                    zero_q_pad=zero_q_pad,
+                    block_q_override=block_q_override,
+                    interpret=bool(interpret),
+                )
+                o_part, lse_part = partial_to_lse(o_curr, m_curr, l_curr)
+                if o_acc is None or lse_acc is None:
+                    o_acc, lse_acc = o_part, lse_part
+                else:
+                    o_acc, lse_acc = merge_partials(o_acc, lse_acc, o_part, lse_part)
+                if not is_last:
+                    k_cur, v_cur = k_next, v_next
+            assert o_acc is not None
+            return _maybe_rev_d2d(o_acc.astype(q.dtype))
 
         branch_0 = _pers_hybrid if eff_branch0_pers else _direct_hybrid_lse_scan
         return lax.cond(all_fixed_global, _pers_fixed, branch_0, None)

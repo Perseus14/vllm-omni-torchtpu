@@ -646,3 +646,361 @@ def test_precomputed_stats_and_ring_attention_dispatch(monkeypatch):
             k,
             v,
         )
+
+
+def test_lse_eps_floor_normalizes_small_l(monkeypatch):
+    # Rows with l in (2^-112, 2^-66) clip under default 1e-20 but normalize
+    # accurately under VLLM_OMNI_TPU_ATTN_LSE_EPS=1e-37.
+    from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import partial_to_lse
+
+    l_small = jnp.asarray([[[[2.0**-80]]]], dtype=jnp.float32)
+    m_val = jnp.asarray([[[[0.0]]]], dtype=jnp.float32)
+    o_unnorm = l_small * 1.0
+
+    monkeypatch.delenv("VLLM_OMNI_TPU_ATTN_LSE_EPS", raising=False)
+    o_legacy, _ = partial_to_lse(o_unnorm, m_val, l_small)
+    assert float(o_legacy[0, 0, 0, 0]) < 1e-3
+
+    monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_LSE_EPS", "1e-37")
+    o_fixed, _ = partial_to_lse(o_unnorm, m_val, l_small)
+    assert abs(float(o_fixed[0, 0, 0, 0]) - 1.0) < 1e-6
+
+    # End-to-end fixed-m attn_v4 kernel: qn=17, kn=10 -> m=170 <= 200 (fixed-m),
+    # q·k = 0 -> logits = 0 - (170 - 88) = -82 -> l = 2*5032 * 2^-82 ~= 2^-68.7,
+    # strictly in (2^-112, 2^-66). With v=1 everywhere, exact output is 1.0.
+    shape = (OUTER, RING, ULY, 2, S_LOCAL, D)
+    q = jnp.zeros(shape, dtype=jnp.bfloat16).at[..., 1].set(17.0)
+    k = jnp.zeros(shape, dtype=jnp.bfloat16)
+    k = k.at[:, :, :, :, 0, 0].set(10.0)
+    k = k.at[:, :, :, :, 1, 0].set(-10.0)
+    v = jnp.ones(shape, dtype=jnp.bfloat16)
+
+    ip_fast = pltpu.InterpretParams(detect_races=False)
+
+    def _run_v4(qi, ki, vi):
+        return ring_flash_attention_uly_split_v4(
+            qi[0, 0],
+            ki[0, 0],
+            vi[0, 0],
+            uly_size=ULY,
+            ring_axis="ring",
+            uly_axis="uly",
+            kv_seq_len=KV_SEQ_LEN,
+            qk_prescaled=True,
+            zero_q_pad=True,
+            block_q_override=512,
+            rev_d2d=False,
+            interpret=ip_fast,
+        )[None, None]
+
+    monkeypatch.delenv("VLLM_OMNI_TPU_ATTN_LSE_EPS", raising=False)
+    out_default = np.asarray(_run_3d(_run_v4, q, k, v), dtype=np.float32)
+    assert float(out_default.max()) < 0.3
+
+    monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_LSE_EPS", "1e-37")
+    out_eps37 = np.asarray(_run_3d(_run_v4, q, k, v), dtype=np.float32)
+    assert float(np.abs(out_eps37 - 1.0).max()) < 2e-2
+
+
+def test_v4_routing_without_rev_d2d_and_packed_stats_envs(monkeypatch):
+    from types import SimpleNamespace
+
+    import torch
+
+    from vllm_omni_torchtpu.kernels.megakernels.attn_v4 import (
+        ring_packed_stats_ar_enabled,
+    )
+    from vllm_omni_torchtpu.kernels.megakernels.oproj_xattn import (
+        _ring_flash_attention_uly_split_v4_or_raise,
+    )
+    from vllm_omni_torchtpu.ring_ulysses_bhsd import ring_ulysses_layout
+
+    # 1. Packed stats env precedence: both env names + WAN_HLO_GLUE fallback.
+    for env_name in (
+        "VLLM_OMNI_TPU_RING_PACKED_STATS_AR",
+        "VLLM_OMNI_TPU_WAN_RING_PACKED_STATS_AR",
+        "VLLM_OMNI_TPU_WAN_HLO_GLUE",
+    ):
+        monkeypatch.delenv(env_name, raising=False)
+    assert ring_packed_stats_ar_enabled() is False
+
+    monkeypatch.setenv("VLLM_OMNI_TPU_RING_PACKED_STATS_AR", "1")
+    assert ring_packed_stats_ar_enabled() is True
+    monkeypatch.delenv("VLLM_OMNI_TPU_RING_PACKED_STATS_AR")
+
+    monkeypatch.setenv("VLLM_OMNI_TPU_WAN_RING_PACKED_STATS_AR", "1")
+    assert ring_packed_stats_ar_enabled() is True
+    monkeypatch.delenv("VLLM_OMNI_TPU_WAN_RING_PACKED_STATS_AR")
+
+    monkeypatch.setenv("VLLM_OMNI_TPU_WAN_HLO_GLUE", "1")
+    assert ring_packed_stats_ar_enabled() is True
+    monkeypatch.setenv("VLLM_OMNI_TPU_RING_PACKED_STATS_AR", "0")
+    assert ring_packed_stats_ar_enabled() is False
+    monkeypatch.delenv("VLLM_OMNI_TPU_RING_PACKED_STATS_AR")
+    monkeypatch.setenv("VLLM_OMNI_TPU_WAN_RING_PACKED_STATS_AR", "0")
+    assert ring_packed_stats_ar_enabled() is False
+    monkeypatch.delenv("VLLM_OMNI_TPU_WAN_RING_PACKED_STATS_AR")
+    monkeypatch.delenv("VLLM_OMNI_TPU_WAN_HLO_GLUE")
+
+    # Verify packed stats ppermute matches unpacked pmean/pmax.
+    q_s, k_s, v_s = _make_qkv(heads=2, seed=43)
+    st_s = _run_3d(
+        lambda qi, ki, vi: jnp.concatenate(
+            [
+                ki[0, 0, 0].astype(jnp.float32).sum(axis=1),
+                (qi[0, 0, 0].astype(jnp.float32) ** 2)
+                .sum(axis=-1)
+                .max(axis=1, keepdims=True),
+                (ki[0, 0, 0].astype(jnp.float32) ** 2)
+                .sum(axis=-1)
+                .max(axis=1, keepdims=True),
+                jnp.abs(vi[0, 0, 0].astype(jnp.float32)).max(axis=(1, 2))[:, None],
+            ],
+            axis=-1,
+        )[None, None, None],
+        q_s,
+        k_s,
+        v_s,
+    )
+
+    def _run_stats(sti):
+        mk, af = ring_fixed_m_operands_from_stats(
+            sti[0, 0],
+            head_dim=D,
+            score_scale=1.0 / math.sqrt(D) * math.log2(math.e),
+            ring_axis="ring",
+            uly_axis="uly",
+            kv_seq_len=KV_SEQ_LEN,
+        )
+        return jnp.concatenate(
+            [
+                mk[None, None, None],
+                jnp.broadcast_to(af.astype(jnp.float32), (1, 1, 1, 1, 1)),
+            ],
+            axis=3,
+        )
+
+    monkeypatch.delenv("VLLM_OMNI_TPU_RING_PACKED_STATS_AR", raising=False)
+    stats_unpacked = np.asarray(_run_3d(_run_stats, st_s), dtype=np.float32)
+    monkeypatch.setenv("VLLM_OMNI_TPU_RING_PACKED_STATS_AR", "1")
+    stats_packed = np.asarray(_run_3d(_run_stats, st_s), dtype=np.float32)
+    np.testing.assert_allclose(stats_packed, stats_unpacked, atol=1e-5, rtol=1e-5)
+    monkeypatch.delenv("VLLM_OMNI_TPU_RING_PACKED_STATS_AR")
+
+    # 2. ring_ulysses_layout + _ring_ulysses_attention_body + oproj_xattn route
+    # to attn_v4 with ATTN_V4=1 and ATTN_V4_REV_D2D=0.
+    monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_V4", "1")
+    monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_V4_REV_D2D", "0")
+    monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_ZERO_Q_PAD", "1")
+    monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_V4_PERSISTENT_BRANCH0", "1")
+    monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_V4_BLOCK_KV", "2048")
+    monkeypatch.setenv("VLLM_OMNI_TPU_RING_FIXED_M", "1")
+
+    import importlib.util
+    import sys
+
+    if importlib.util.find_spec("vllm_omni") is None:
+        monkeypatch.setitem(
+            sys.modules,
+            "vllm_omni_torchtpu.attention",
+            SimpleNamespace(uses_tpu_flash_diffusion_backend=lambda *_: True),
+        )
+    else:
+        monkeypatch.setattr(
+            "vllm_omni_torchtpu.attention.uses_tpu_flash_diffusion_backend",
+            lambda *_: True,
+        )
+    sp_group = SimpleNamespace(ring_world_size=2, ulysses_world_size=2, ring_group=None)
+    ring_runner = SimpleNamespace(_sp_group=sp_group, attn_backend_pref="tpu")
+    attn_layer = SimpleNamespace(
+        use_ring=True,
+        causal=False,
+        _explicit_cross_contract=False,
+        is_paged_kv_active=lambda: False,
+        _uses_hsdp_compile_boundary=lambda: False,
+        ring_runner=ring_runner,
+        _no_parallel_strategy=object(),
+        _get_active_parallel_strategy=lambda: SimpleNamespace(name="ring"),
+    )
+    attn = SimpleNamespace(num_heads=2, num_kv_heads=2, head_dim=D, attn=attn_layer)
+    assert ring_ulysses_layout(
+        attn, torch.empty((1, S_LOCAL, D), dtype=torch.bfloat16)
+    ) == (
+        1,
+        2,
+        2,
+    )
+    assert (
+        ring_ulysses_layout(attn, torch.empty((1, 192, D), dtype=torch.bfloat16))
+        is None
+    )
+
+    # Verify _ring_flash_attention_uly_split_v4_or_raise and
+    # _ring_ulysses_attention_body both accept ATTN_V4_REV_D2D=0.
+    q, k, v = _make_qkv(heads=2, seed=47)
+    ref = _baseline_3d(q, k, v)
+    ip_fast = pltpu.InterpretParams(detect_races=False)
+
+    monkeypatch.setattr(
+        "vllm_omni_torchtpu.kernels.megakernels.attn_v4.ring_flash_attention_uly_split_v4",
+        functools.partial(
+            ring_flash_attention_uly_split_v4,
+            zero_q_pad=True,
+            block_q_override=512,
+            interpret=ip_fast,
+        ),
+    )
+    out_oproj = _run_3d(
+        lambda qi, ki, vi: _ring_flash_attention_uly_split_v4_or_raise(
+            qi[0, 0],
+            ki[0, 0],
+            vi[0, 0],
+            uly_size=ULY,
+            ring_axis="ring",
+            uly_axis="uly",
+            kv_seq_len=KV_SEQ_LEN,
+        )[None, None],
+        q,
+        k,
+        v,
+    )
+    assert (
+        float(
+            np.abs(
+                np.asarray(ref, np.float32) - np.asarray(out_oproj, np.float32)
+            ).mean()
+        )
+        < 1e-4
+    )
+
+    # Test _ring_ulysses_attention_body with ATTN_V4_REV_D2D=0 and packed stats on.
+    monkeypatch.setenv("VLLM_OMNI_TPU_RING_PACKED_STATS_AR", "1")
+
+    def _body_v4(qi, ki, vi):
+        out_bshd = _ring_ulysses_attention_body(
+            qi[0, 0, 0],
+            ki[0, 0, 0],
+            vi[0, 0, 0],
+            heads=2,
+            head_dim=D,
+            scale=1.0 / math.sqrt(D),
+            qk_head_major=True,
+            v_head_major=True,
+            qk_prescaled=False,
+            kv_seq_len=KV_SEQ_LEN,
+            native_uly_split=True,
+            fuse_final_norm=True,
+        )
+        return out_bshd[None, None, None]
+
+    # Convert reference from (B, U*H_u, D, S_local) post-Uly-A2A to (S_local, H*D).
+    def _ref_body(qi, ki, vi):
+        out_ring = ring_flash_attention_uly_split_v4(
+            lax.all_to_all(qi[0, 0, 0], "uly", split_axis=0, concat_axis=0, tiled=True)[
+                None
+            ],
+            lax.all_to_all(ki[0, 0, 0], "uly", split_axis=0, concat_axis=0, tiled=True)[
+                None
+            ],
+            lax.all_to_all(vi[0, 0, 0], "uly", split_axis=0, concat_axis=0, tiled=True)[
+                None
+            ],
+            uly_size=ULY,
+            ring_axis="ring",
+            uly_axis="uly",
+            kv_seq_len=KV_SEQ_LEN,
+            zero_q_pad=True,
+            block_q_override=512,
+            rev_d2d=False,
+            interpret=ip_fast,
+        )[0]
+        out_u = lax.all_to_all(
+            out_ring.reshape(ULY, 1, D, S_LOCAL),
+            "uly",
+            split_axis=0,
+            concat_axis=0,
+            tiled=True,
+        )
+        return out_u.transpose(3, 0, 1, 2).reshape(S_LOCAL, 2 * D)[None, None, None]
+
+    cand_body = _run_3d(_body_v4, q, k, v)
+    ref_body = _run_3d(_ref_body, q, k, v)
+    assert (
+        float(
+            np.abs(
+                np.asarray(ref_body, np.float32) - np.asarray(cand_body, np.float32)
+            ).max()
+        )
+        == 0.0
+    )
+
+
+def test_v4_branch0_non_persistent_fallback(monkeypatch):
+    # Verify PERSISTENT_BRANCH0=0 (and unset) executes the non-persistent 2-pass
+    # hybrid fallback without raising NotImplementedError.
+    q, k, v = _make_qkv(heads=2, outlier_heads=(1,), partial_tile_only=True, seed=23)
+    ref = _baseline_3d(q, k, v)
+    ip_fast = pltpu.InterpretParams(detect_races=False)
+
+    for val in (None, "0"):
+        if val is None:
+            monkeypatch.delenv(
+                "VLLM_OMNI_TPU_ATTN_V4_PERSISTENT_BRANCH0", raising=False
+            )
+        else:
+            monkeypatch.setenv("VLLM_OMNI_TPU_ATTN_V4_PERSISTENT_BRANCH0", val)
+
+        cand = _run_3d(
+            lambda qi, ki, vi: ring_flash_attention_uly_split_v4(
+                qi[0, 0],
+                ki[0, 0],
+                vi[0, 0],
+                uly_size=ULY,
+                ring_axis="ring",
+                uly_axis="uly",
+                kv_seq_len=KV_SEQ_LEN,
+                zero_q_pad=True,
+                block_q_override=512,
+                rev_d2d=False,
+                interpret=ip_fast,
+            )[None, None],
+            q,
+            k,
+            v,
+        )
+        diff = np.abs(np.asarray(ref, np.float32) - np.asarray(cand, np.float32))
+        assert float(diff.mean()) < 1e-4
+        assert float(diff.max()) < 2e-2
+
+    # Also verify 3D per_tile_mk reduction inside _direct_hybrid_lse_scan.
+    def _cand_per_tile(qi, ki, vi):
+        mk_tiles, _ = compute_per_tile_mk_uly_split(
+            qi[0, 0],
+            ki[0, 0],
+            vi[0, 0],
+            bq=512,
+            uly_size=ULY,
+            score_scale=1.0 / math.sqrt(D) * math.log2(math.e),
+            ring_axis="ring",
+            kv_seq_len=KV_SEQ_LEN,
+        )
+        return ring_flash_attention_uly_split_v4(
+            qi[0, 0],
+            ki[0, 0],
+            vi[0, 0],
+            uly_size=ULY,
+            ring_axis="ring",
+            uly_axis="uly",
+            kv_seq_len=KV_SEQ_LEN,
+            zero_q_pad=True,
+            block_q_override=512,
+            per_tile_mk=mk_tiles,
+            persistent_branch0=False,
+            rev_d2d=False,
+            interpret=ip_fast,
+        )[None, None]
+
+    cand_pt = _run_3d(_cand_per_tile, q, k, v)
+    diff_pt = np.abs(np.asarray(ref, np.float32) - np.asarray(cand_pt, np.float32))
+    assert float(diff_pt.mean()) < 1e-4
+    assert float(diff_pt.max()) < 2e-2
