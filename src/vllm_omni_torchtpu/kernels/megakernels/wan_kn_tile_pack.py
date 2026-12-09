@@ -31,8 +31,28 @@ _PACKED_SUB_ATTR = "_tpu_weight_kn_sub"
 _PACKED_2D_ATTR = "_tpu_weight_kn_2d"
 
 
-def has_packed_weight(linear: Any, *, subchunks: bool = False) -> bool:
+def get_cached_kn_2d(linear: Any) -> Any | None:
+    """Return the cached 2D ``(K, N)`` pack for ``linear`` if still valid."""
+    weight = getattr(linear, "weight", None)
+    if weight is None:
+        return None
+    cached = getattr(linear, _PACKED_2D_ATTR, None)
+    if (
+        isinstance(cached, tuple)
+        and len(cached) >= 3
+        and cached[0] is weight
+        and cached[2] == getattr(weight, "_version", None)
+    ):
+        return cached[1]
+    return None
+
+
+def has_packed_weight(
+    linear: Any, *, subchunks: bool = False, flat_2d: bool = False
+) -> bool:
     """Return True if ``linear`` already caches a packed weight tensor."""
+    if flat_2d:
+        return get_cached_kn_2d(linear) is not None
     attr = _PACKED_SUB_ATTR if subchunks else _PACKED_ATTR
     return getattr(linear, attr, None) is not None
 
@@ -92,23 +112,21 @@ def pack_kn(weight: Any, *, is_flipped: bool = False) -> Any:
 def packed_kn_2d(linear: Any, *, replace: bool = False) -> Any:
     """Return the cached 2D ``(K, N)`` pack of ``linear.weight``, packing once.
 
-    Stores ``(key_weight, packed, key_version)`` on ``linear._tpu_weight_kn_2d``
-    so callers reading index ``1`` get the ``(K, N)`` tensor while weight
-    replacement or in-place mutation invalidates the cache.
+    The cache is keyed on ``(weight, packed, weight._version)``, so swapping
+    ``linear.weight`` or mutating it in place (e.g. ``load_state_dict`` or
+    LoRA merge) repacks. With ``replace=True``, synchronizes the packed TPU
+    tensor and frees the original HBM storage to avoid duplicating weights in
+    HBM.
     """
+    cached = get_cached_kn_2d(linear)
+    if cached is not None:
+        return cached
     weight = linear.weight
-    version = getattr(weight, "_version", None)
-    cached = getattr(linear, _PACKED_2D_ATTR, None)
-    if (
-        cached is not None
-        and len(cached) >= 3
-        and cached[0] is weight
-        and cached[2] == version
-    ):
-        return cached[1]
-    packed = pack_kn(weight, is_flipped=_is_weight_flipped(linear))
+    is_flipped = _is_weight_flipped(linear)
+    packed = pack_kn(weight, is_flipped=is_flipped)
     key_weight = _maybe_sync_and_release(linear, weight, packed, replace)
     key_version = getattr(key_weight, "_version", None)
+    # Plain attribute, not a buffer: it must not show up in state_dict.
     object.__setattr__(linear, _PACKED_2D_ATTR, (key_weight, packed, key_version))
     return packed
 

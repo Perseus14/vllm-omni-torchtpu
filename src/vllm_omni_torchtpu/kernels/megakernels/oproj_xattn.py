@@ -82,11 +82,26 @@ WAN_MK_TO_OUT_RES2_ENV = "VLLM_OMNI_TPU_WAN_MK_TO_OUT_RES2"
 WAN_MK_OPROJ_REVA2A_ENV = "VLLM_OMNI_TPU_WAN_MK_OPROJ_REVA2A"
 WAN_MK_OPROJ_XATTN_ENV = "VLLM_OMNI_TPU_WAN_MK_OPROJ_XATTN"
 WAN_MK_OPROJ_SPLIT_ENV = "VLLM_OMNI_TPU_WAN_MK_OPROJ_SPLIT"
+WAN_OPROJ_KN_ENV = "VLLM_OMNI_TPU_WAN_OPROJ_KN"
+WAN_OPROJ_KN_REPLACE_ENV = "VLLM_OMNI_TPU_WAN_OPROJ_KN_REPLACE_WEIGHTS"
 _BLOCK_PATCHED = "_tpu_wan_mk_oproj_xattn_patched"
+_KN_LINEAR_WRAPPED = "_tpu_wan_oproj_kn_wrapped"
 
 
 def _env_flag(name: str) -> bool:
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _env_bool_flag(name: str, default: bool = False) -> bool:
+    try:
+        from vllm_torchtpu.envs import env_bool
+
+        return bool(env_bool(name, default)())
+    except ImportError:
+        raw = os.environ.get(name)
+        if raw is None:
+            return default
+        return raw.strip().lower() in ("1", "true", "yes", "on")
 
 
 def wan_mk_xattn_chain_enabled() -> bool:
@@ -103,6 +118,11 @@ def wan_mk_oproj_reva2a_enabled() -> bool:
 
 def wan_mk_oproj_xattn_enabled() -> bool:
     return _env_flag(WAN_MK_OPROJ_XATTN_ENV)
+
+
+def wan_oproj_kn_enabled() -> bool:
+    """Whether opt-in ``(K, N)`` packing of ``attn1.to_out`` is enabled."""
+    return _env_bool_flag(WAN_OPROJ_KN_ENV, False)
 
 
 def _resolve_vmem_limit_bytes(
@@ -1858,11 +1878,22 @@ def _get_linear_weight_and_bias(
         WEIGHT_FLIPPED_ATTR,
     )
 
-    w = getattr(linear, "weight", None)
+    from vllm_omni_torchtpu.kernels.megakernels import wan_kn_tile_pack
+
     b = getattr(linear, "bias", None)
+    if not isinstance(b, torch.Tensor):
+        return None
+    cached_kn = wan_kn_tile_pack.get_cached_kn_2d(linear)
+    if (
+        isinstance(cached_kn, torch.Tensor)
+        and cached_kn.device.type == "tpu"
+        and cached_kn.dtype == torch.bfloat16
+        and cached_kn.ndim == 2
+    ):
+        return cached_kn, b, True
+    w = getattr(linear, "weight", None)
     if (
         not isinstance(w, torch.Tensor)
-        or not isinstance(b, torch.Tensor)
         or w.device.type != "tpu"
         or w.dtype != torch.bfloat16
         or w.ndim != 2
@@ -1873,6 +1904,87 @@ def _get_linear_weight_and_bias(
         and not getattr(linear, KEEP_VLLM_LAYOUT_ATTR, False)
     )
     return w, b, weights_kn
+
+
+def _is_oproj_kn_eligible(linear: Any) -> bool:
+    """Return True if ``linear`` can be safely packed to ``(K, N)``."""
+    from vllm_torchtpu.layers.adapter.linear_common import (
+        KEEP_VLLM_LAYOUT_ATTR,
+        WEIGHT_FLIPPED_ATTR,
+    )
+
+    if getattr(linear, KEEP_VLLM_LAYOUT_ATTR, False):
+        return False
+    if getattr(linear, WEIGHT_FLIPPED_ATTR, False):
+        return False
+    if getattr(linear, "tp_size", 1) != 1:
+        return False
+    qm = getattr(linear, "quant_method", None)
+    return qm is None or "Unquantized" in qm.__class__.__name__
+
+
+def _wrap_oproj_kn_linear(linear: Any) -> None:
+    """Wrap ``linear.forward`` so fallback calls remain exact after ``(K, N)`` pack."""
+    if getattr(linear.forward, _KN_LINEAR_WRAPPED, False):
+        return
+
+    from vllm_omni_torchtpu.kernels.megakernels import wan_kn_tile_pack
+
+    orig_forward = linear.forward
+    return_bias = bool(getattr(linear, "return_bias", False))
+    skip_bias_add = bool(getattr(linear, "skip_bias_add", False))
+
+    def _kn_forward(x: torch.Tensor) -> Any:
+        w_kn = wan_kn_tile_pack.get_cached_kn_2d(linear)
+        if w_kn is None or not isinstance(x, torch.Tensor) or torch.is_grad_enabled():
+            weight = getattr(linear, "weight", None)
+            if weight is not None and weight.numel() == 0:
+                raise RuntimeError(
+                    f"{WAN_OPROJ_KN_ENV}: cannot run fallback on "
+                    f"{type(linear).__name__} after weights were released without "
+                    "a valid cached (K, N) weight."
+                )
+            return orig_forward(x)
+        bias = getattr(linear, "bias", None)
+        lin_bias = None if skip_bias_add else bias
+        if (
+            x.ndim >= 2
+            and x.dtype == w_kn.dtype
+            and x.device == w_kn.device
+            and (
+                lin_bias is None
+                or (lin_bias.dtype == x.dtype and lin_bias.device == x.device)
+            )
+        ):
+            if lin_bias is None:
+                out = torch.matmul(x, w_kn)
+            else:
+                orig_out_shape = (*x.shape[:-1], w_kn.shape[-1])
+                out = torch.addmm(lin_bias, x.reshape(-1, x.shape[-1]), w_kn).reshape(
+                    orig_out_shape
+                )
+        else:
+            out = torch.nn.functional.linear(x, w_kn.t(), lin_bias)
+        if return_bias:
+            return out, (bias if skip_bias_add else None)
+        return out
+
+    setattr(_kn_forward, _KN_LINEAR_WRAPPED, True)
+    linear._tpu_orig_oproj_kn_forward = orig_forward
+    linear.forward = _kn_forward
+
+
+def _maybe_pack_oproj_kn(
+    linear: Any, w_cur: torch.Tensor, *, replace: bool
+) -> tuple[torch.Tensor, bool]:
+    """Lazily pack ``linear.weight`` to ``(K, N)`` when eligible."""
+    from vllm_omni_torchtpu.kernels.megakernels import wan_kn_tile_pack
+
+    if not _is_oproj_kn_eligible(linear):
+        return w_cur, False
+    _wrap_oproj_kn_linear(linear)
+    w_kn = wan_kn_tile_pack.packed_kn_2d(linear, replace=replace)
+    return w_kn, True
 
 
 def _can_use_xattn_chain(
@@ -1943,6 +2055,8 @@ def patch_wan_mk_oproj_xattn() -> None:
     use_full = wan_mk_oproj_xattn_enabled()
     if not (use_chain or use_to_out_res2 or use_reva2a or use_full):
         return
+    use_oproj_kn = wan_oproj_kn_enabled()
+    replace_oproj_weights = _env_bool_flag(WAN_OPROJ_KN_REPLACE_ENV, True)
 
     from vllm_omni.diffusion.attention.backends.abstract import (
         AttentionMetadata,
@@ -2108,6 +2222,12 @@ def patch_wan_mk_oproj_xattn() -> None:
                     is not None
                 ):
                     w_o1, b_o1, o1_kn = o1_wb
+                    if use_oproj_kn and not o1_kn:
+                        w_o1, o1_kn = _maybe_pack_oproj_kn(
+                            self.attn1.to_out,
+                            w_o1,
+                            replace=replace_oproj_weights,
+                        )
                     outer, ring_size, uly_size = layout
                     cos, sin = rotary_emb
                     cos_3d = rope_mod._table_3d(cos, s_local, self.attn1.head_dim)
@@ -2448,8 +2568,10 @@ def patch_wan_mk_oproj_xattn() -> None:
     setattr(_mk_oproj_xattn_block_forward, _BLOCK_PATCHED, True)
     WanTransformerBlock.forward = _mk_oproj_xattn_block_forward
     logger.info(
-        "Applied TPU patch: Track D (reva2a=%s, to_out_res2=%s, xattn_chain=%s).",
+        "Applied TPU patch: Track D "
+        "(reva2a=%s, oproj_kn=%s, to_out_res2=%s, xattn_chain=%s).",
         use_reva2a or use_full,
+        use_oproj_kn,
         use_to_out_res2,
         use_chain,
     )
