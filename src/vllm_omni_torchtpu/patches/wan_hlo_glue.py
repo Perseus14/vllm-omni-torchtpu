@@ -44,6 +44,7 @@ from vllm_torchtpu.utils import synchronize_tensors
 logger = init_logger(__name__)
 
 WAN_HLO_GLUE_ENV = "VLLM_OMNI_TPU_WAN_HLO_GLUE"
+WAN_PERSISTENT_ROPE_CACHE_ENV = "VLLM_OMNI_TPU_WAN_PERSISTENT_ROPE_CACHE"
 _PATCHED = "_tpu_wan_hlo_glue_patched"
 _SP_SHARD_PATCHED = "_tpu_wan_hlo_glue_sp_shard_patched"
 _ROPE_META_ATTR = "_tpu_rope_cache_meta"
@@ -69,6 +70,12 @@ _PENDING_PATCH_EMBED: contextvars.ContextVar[_PendingPatchEmbed | None] = (
 
 def wan_hlo_glue_enabled() -> bool:
     return env_bool(WAN_HLO_GLUE_ENV, False)()
+
+
+def wan_persistent_rope_cache_enabled() -> bool:
+    from vllm_omni_torchtpu.patches.wan_nondit_dispatch import wan_nondit_slim_enabled
+
+    return bool(env_bool(WAN_PERSISTENT_ROPE_CACHE_ENV, wan_nondit_slim_enabled())())
 
 
 def _clear_rope_cache(model: Any) -> None:
@@ -321,9 +328,56 @@ def _rope_resolution(model: Any, hidden_states: Any) -> tuple[int, int, int] | N
     )
 
 
+def _can_preexpand_rope(model: Any, hidden_states: torch.Tensor) -> bool:
+    if hidden_states.dtype != torch.bfloat16:
+        return False
+    blocks = getattr(model, "blocks", None)
+    start_layer = int(getattr(model, "start_layer", 0))
+    if blocks is not None and 0 <= start_layer < len(blocks):
+        attn1 = getattr(blocks[start_layer], "attn1", None)
+        if attn1 is not None:
+            from vllm_omni_torchtpu.rope import can_fuse_qk_norm_rope
+
+            if not can_fuse_qk_norm_rope(attn1, hidden_states, (1, 1)):
+                return False
+    return True
+
+
+def _maybe_preexpand_rope(
+    model: Any,
+    hidden_states: torch.Tensor,
+    res: tuple[int, int, int],
+    rope_meta: tuple[Any, ...],
+) -> bool:
+    rope_mod = getattr(model, "rope", None)
+    if rope_mod is None:
+        return False
+    from vllm_omni_torchtpu.rope import _repeat_pairs
+
+    freqs_cos, freqs_sin = rope_mod(hidden_states)
+    cos_half = freqs_cos[..., 0::2].to(hidden_states.dtype)
+    sin_half = freqs_sin[..., 1::2].to(hidden_states.dtype)
+    s_local = cos_half.shape[1]
+    cos_3d = _repeat_pairs(
+        cos_half.reshape(cos_half.shape[0], s_local, -1)
+    ).contiguous()
+    sin_3d = _repeat_pairs(
+        sin_half.reshape(sin_half.shape[0], s_local, -1)
+    ).contiguous()
+    if hidden_states.device.type == "tpu":
+        synchronize_tensors([cos_3d, sin_3d], wait=False)
+    model._cached_rope_resolution = res
+    model._hidden_states_shape = hidden_states.shape
+    model._cached_rope_emb = (cos_3d, sin_3d)
+    setattr(model, _ROPE_META_ATTR, rope_meta)
+    return True
+
+
 def patch_wan_hlo_glue() -> None:
     """Install opt-in Wan2.2 sharded patch_embedding and RoPE cache fix."""
-    if not wan_hlo_glue_enabled():
+    use_hlo_glue = wan_hlo_glue_enabled()
+    use_persistent_rope = wan_persistent_rope_cache_enabled()
+    if not (use_hlo_glue or use_persistent_rope):
         return
 
     from vllm_omni.diffusion.models.wan2_2.pipeline_wan2_2 import Wan22Pipeline
@@ -331,7 +385,8 @@ def patch_wan_hlo_glue() -> None:
         WanTransformer3DModel,
     )
 
-    _patch_sp_split_hook()
+    if use_hlo_glue:
+        _patch_sp_split_hook()
 
     if not getattr(WanTransformer3DModel.forward, _PATCHED, False):
         orig_model_forward = WanTransformer3DModel.forward
@@ -342,16 +397,32 @@ def patch_wan_hlo_glue() -> None:
             defer = False
             rope_meta: tuple[Any, ...] | None = None
             rope_hit = False
+            hlo_glue_active = wan_hlo_glue_enabled()
+            persistent_rope = wan_persistent_rope_cache_enabled()
             if (
                 type(self) is WanTransformer3DModel
                 and not self.training
                 and not torch.compiler.is_compiling()
+                and (hlo_glue_active or persistent_rope)
             ):
-                _maybe_wrap_patch_embedding(self)
-                defer = True
+                if hlo_glue_active:
+                    _maybe_wrap_patch_embedding(self)
+                    defer = True
                 res = _rope_resolution(self, hidden_states)
                 if res is not None:
-                    rope_meta = (res, hidden_states.dtype, str(hidden_states.device))
+                    preexpand = persistent_rope and _can_preexpand_rope(
+                        self, hidden_states
+                    )
+                    rope_meta = (
+                        (
+                            res,
+                            hidden_states.dtype,
+                            str(hidden_states.device),
+                            preexpand,
+                        )
+                        if persistent_rope
+                        else (res, hidden_states.dtype, str(hidden_states.device))
+                    )
                     prev_meta = getattr(self, _ROPE_META_ATTR, None)
                     if prev_meta is not None and prev_meta != rope_meta:
                         self._cached_rope_resolution = None
@@ -360,6 +431,10 @@ def patch_wan_hlo_glue() -> None:
                         getattr(self, "_cached_rope_resolution", None) == res
                         and getattr(self, "_cached_rope_emb", None) is not None
                     )
+                    if not rope_hit and preexpand:
+                        rope_hit = _maybe_preexpand_rope(
+                            self, hidden_states, res, rope_meta
+                        )
 
             if not defer:
                 out = orig_model_forward(self, *args, **kwargs)
@@ -410,13 +485,15 @@ def patch_wan_hlo_glue() -> None:
             try:
                 return orig_diffuse(self, *args, **kwargs)
             finally:
-                _clear_rope_cache(getattr(self, "transformer", None))
-                _clear_rope_cache(getattr(self, "transformer_2", None))
+                if not wan_persistent_rope_cache_enabled():
+                    _clear_rope_cache(getattr(self, "transformer", None))
+                    _clear_rope_cache(getattr(self, "transformer_2", None))
 
         setattr(_clearing_diffuse, _PATCHED, True)
         Wan22Pipeline.diffuse = _clearing_diffuse  # type: ignore[method-assign]
 
     logger.info(
-        "Applied TPU patch: %s (sharded patch_embedding + RoPE resolution cache).",
-        WAN_HLO_GLUE_ENV,
+        "Applied TPU patch: Wan2.2 HLO glue (patch_embed=%s, persistent_rope=%s).",
+        use_hlo_glue,
+        use_persistent_rope,
     )

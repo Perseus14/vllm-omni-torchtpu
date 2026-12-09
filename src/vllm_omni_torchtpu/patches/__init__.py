@@ -50,6 +50,7 @@ from vllm_omni_torchtpu.patches.wan_host_schedule import (
 from vllm_omni_torchtpu.patches.wan_host_schedule import (
     apply_wan_host_schedule_patch,
 )
+from vllm_omni_torchtpu.patches.wan_nondit_dispatch import patch_wan_nondit_dispatch
 from vllm_omni_torchtpu.patches.wan_output_path import (
     apply_wan_output_path_engine_patch,
     apply_wan_output_path_patch,
@@ -156,6 +157,7 @@ def apply_omni_model_specific_patches() -> None:
     patch_wan_ring_ulysses_bhsd()
     patch_wan_lane_pad()
     patch_wan_hlo_glue()
+    patch_wan_nondit_dispatch()
     apply_wan_vae_whole_patches()
 
 
