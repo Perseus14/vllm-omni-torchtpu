@@ -61,6 +61,32 @@ def test_worker_base_refuses_unimplemented_orchestrator_hooks(worker_cls, method
         getattr(worker, method)(*args)
 
 
+@pytest.mark.parametrize(
+    ("rank", "model", "expected"),
+    [
+        (1, None, None),
+        (0, SimpleNamespace(), None),
+        (0, SimpleNamespace(get_stage_post_warmup_memory_stats=lambda: None), None),
+        (
+            0,
+            SimpleNamespace(
+                get_stage_post_warmup_memory_stats=lambda: SimpleNamespace(
+                    allocated_bytes=1234, reserved_bytes=5678
+                )
+            ),
+            {"allocated_bytes": 1234, "reserved_bytes": 5678},
+        ),
+    ],
+    ids=["non_rank_zero", "no_model_hook", "hook_returns_none", "hook_returns_stats"],
+)
+def test_get_stage_post_warmup_memory_stats(rank, model, expected):
+    worker = TPUARWorker.__new__(TPUARWorker)
+    worker.rank = rank
+    if model is not None:
+        worker.model_runner = SimpleNamespace(get_model=lambda: model)
+    assert worker.get_stage_post_warmup_memory_stats() == expected
+
+
 def _fake_worker_base_init(
     self,
     vllm_config,
