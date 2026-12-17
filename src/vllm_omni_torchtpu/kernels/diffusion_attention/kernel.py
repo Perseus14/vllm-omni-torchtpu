@@ -31,6 +31,9 @@
 #   neither q nor k is rounded to bf16 a second time.
 # - fixed_m_operands() repeats the key norms over GQA query heads.
 # - end() broadcasts 1 / l by slicing: pltpu.repeat is not in JAX 0.11.
+# - The cross-j (m, l, o) accumulators are pltpu.VMEM scratch_shapes, not
+#   outputs; the normalized output is written as (H, S, D); the Q grid axis
+#   is parallel.
 # - Lowered FIXED_M_SAFE_BOUND from 213.0 to 200.0 so low-norm query rows
 #   stay at least 13 log2 units above the f32 flush threshold.
 # - Set _splash_vmem_limit_bytes() to 1x physical VMEM and check
@@ -196,7 +199,7 @@ def _flash_attention_kernel(
     q_ref: Any,  # (bq, head_dim_qk) bf16
     k_ref: Any,  # (bkv, head_dim_qk) bf16
     v_ref: Any,  # (bkv, head_dim_v) bf16
-    *refs: Any,  # (m, l, o) cross-j scratch, real outputs
+    *refs: Any,  # real outputs, then (m, l, o) VMEM cross-j scratch
     mask_value: float,
     grid_width: int,
     bkv: int,
@@ -215,11 +218,9 @@ def _flash_attention_kernel(
     accumulate. Scores are ``score_scale * (q . k)`` in f32.
     """
     float32 = jnp.float32
-    # Pallas passes inputs then outputs positionally. The first three
-    # "outputs" are the cross-j (m, l, o) scratch, declared as outputs with
-    # constant index maps so they persist across the j sweep; the rest are
-    # the real outputs.
-    m_scratch_ref, l_scratch_ref, o_scratch_ref, *out_refs = refs
+    # Pallas passes inputs, then real outputs, then VMEM scratch refs.
+    out_refs = refs[:-3]
+    m_scratch_ref, l_scratch_ref, o_scratch_ref = refs[-3:]
     _, rem = divmod(head_dim_v, NUM_SUBLANES)
     if rem != 0:
         raise NotImplementedError(
@@ -376,11 +377,11 @@ def _flash_attention_kernel(
             m_out_ref[...] = m_scratch_ref[...]
             l_out_ref[...] = l_scratch_ref[...]
         else:
-            # Normalize by l; the (1, bq) inverse broadcasts up sublanes.
+            # Normalize by l; transpose in VMEM to (bq, head_dim_v) before DMA out.
             (o_ref,) = out_refs
             l = l_scratch_ref[...]
             l_inv = 1.0 / l[0:1]
-            o_ref[...] = (o_scratch_ref[...] * l_inv).astype(o_ref.dtype)
+            o_ref[...] = (o_scratch_ref[...] * l_inv).T.astype(o_ref.dtype)
 
 
 def _splash_attention_forward(
@@ -419,7 +420,7 @@ def _splash_attention_forward(
 
     Returns:
         When ``emit_residuals`` is False, the normalized output
-        ``(num_heads, head_dim_v, seq_q)`` in ``q.dtype``. When True, a tuple
+        ``(num_heads, seq_q, head_dim_v)`` in ``q.dtype``. When True, a tuple
         ``(o_unnorm, m, l)`` of ``float32`` arrays with shapes
         ``(num_heads, head_dim_v, seq_q)``, ``(num_heads, NUM_SUBLANES, seq_q)``,
         and ``(num_heads, NUM_SUBLANES, seq_q)``, where ``m`` is the log2-scaled
@@ -450,9 +451,6 @@ def _splash_attention_forward(
     def kv_index_map(h, i, j, *_):
         return (h // q_heads_per_kv_head, j, 0)
 
-    def out_index_map(h, i, j, *_):
-        return (h, 0, i)
-
     in_specs = [
         pl.BlockSpec((None, bq, head_dim_qk), q_index_map),
         pl.BlockSpec((None, bkv, head_dim_qk), kv_index_map),
@@ -471,34 +469,43 @@ def _splash_attention_forward(
             pl.BlockSpec((bkv, head_dim_qk), kv_column_map),
             pl.BlockSpec((bkv, head_dim_v), kv_column_map),
         ]
-    # First three outputs are cross-j scratch (a single block reused per
-    # head); the rest are the real per-head outputs. Normalized o keeps
-    # q.dtype.
-    out_shapes = [
-        jax.ShapeDtypeStruct((NUM_SUBLANES, bq), jnp.float32),
-        jax.ShapeDtypeStruct((NUM_SUBLANES, bq), jnp.float32),
-        jax.ShapeDtypeStruct((head_dim_v, bq), jnp.float32),
+    # Single-buffered VMEM scratch for cross-j (m, l, o) accumulators: avoids
+    # HBM allocation/DMA and halves scratch VMEM vs double-buffered out_specs.
+    scratch_shapes = [
+        pltpu.VMEM((NUM_SUBLANES, bq), jnp.float32),
+        pltpu.VMEM((NUM_SUBLANES, bq), jnp.float32),
+        pltpu.VMEM((head_dim_v, bq), jnp.float32),
     ]
-    out_specs = [
-        pl.BlockSpec((NUM_SUBLANES, bq), lambda *_: (0, 0)),
-        pl.BlockSpec((NUM_SUBLANES, bq), lambda *_: (0, 0)),
-        pl.BlockSpec((head_dim_v, bq), lambda *_: (0, 0)),
-    ]
-    # Index of the first REAL output, after the scratch block above.
-    first_out = len(out_shapes)
-    o_out_dtype = jnp.float32 if emit_residuals else q.dtype
-    out_shapes.append(
-        jax.ShapeDtypeStruct((num_q_heads, head_dim_v, actual_q_seq_len), o_out_dtype)
-    )
-    out_specs.append(pl.BlockSpec((None, head_dim_v, bq), out_index_map))
     if emit_residuals:
-        for _ in range(2):
-            out_shapes.append(
-                jax.ShapeDtypeStruct(
-                    (num_q_heads, NUM_SUBLANES, actual_q_seq_len), jnp.float32
-                )
-            )
-            out_specs.append(pl.BlockSpec((None, NUM_SUBLANES, bq), out_index_map))
+
+        def out_index_map(h, i, j, *_):
+            return (h, 0, i)
+
+        out_shapes = [
+            jax.ShapeDtypeStruct(
+                (num_q_heads, head_dim_v, actual_q_seq_len), jnp.float32
+            ),
+            jax.ShapeDtypeStruct(
+                (num_q_heads, NUM_SUBLANES, actual_q_seq_len), jnp.float32
+            ),
+            jax.ShapeDtypeStruct(
+                (num_q_heads, NUM_SUBLANES, actual_q_seq_len), jnp.float32
+            ),
+        ]
+        out_specs = [
+            pl.BlockSpec((None, head_dim_v, bq), out_index_map),
+            pl.BlockSpec((None, NUM_SUBLANES, bq), out_index_map),
+            pl.BlockSpec((None, NUM_SUBLANES, bq), out_index_map),
+        ]
+    else:
+        # Store (num_q_heads, actual_q_seq_len, head_dim_v) directly so the
+        # caller only swaps (H, S) instead of a (H, D, S)->(S, H, D) transpose.
+        # For head_dim_v < 128 (e.g. 64), the (bq, head_dim_v) store uses
+        # masked lanes rather than a lane-dense (head_dim_v, bq) block.
+        out_shapes = [
+            jax.ShapeDtypeStruct((num_q_heads, actual_q_seq_len, head_dim_v), q.dtype)
+        ]
+        out_specs = [pl.BlockSpec((None, bq, head_dim_v), q_index_map)]
     # Use actual (unpadded) seq lens with ceiling division.
     grid_width = (actual_kv_seq_len + bkv - 1) // bkv
     grid_height = (actual_q_seq_len + bq - 1) // bq
@@ -521,18 +528,19 @@ def _splash_attention_forward(
             num_scalar_prefetch=1,
             in_specs=in_specs,
             out_specs=out_specs,
+            scratch_shapes=scratch_shapes,
             grid=grid,
         ),
         compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("parallel", "arbitrary", "arbitrary"),
+            dimension_semantics=("parallel", "parallel", "arbitrary"),
             flags={"XLA_TPU_FORCE_LP_LLO_SCHEDULER": True},
             vmem_limit_bytes=_splash_vmem_limit_bytes(),
         ),
         out_shape=out_shapes,
     )(mk, q, k, v)
     if emit_residuals:
-        return tuple(all_out[first_out:])
-    return all_out[first_out]
+        return tuple(all_out)
+    return all_out[0]
 
 
 def _local_blocks(
@@ -658,8 +666,8 @@ def flash_attention_bshd(
 
     out = jax.vmap(_kernel_3d, in_axes=(0, 0, 0), out_axes=0)(q, k, v)
     assert isinstance(out, jax.Array)
-    # Output is (B, heads, dim, seq) — transpose back to (B, seq, heads, dim).
-    return out.transpose(0, 3, 1, 2).astype(query.dtype)
+    # Output is (B, heads, seq, dim) — swapaxes back to (B, seq, heads, dim).
+    return jnp.swapaxes(out, 1, 2).astype(query.dtype)
 
 
 RING_LSE_INIT = -1e30

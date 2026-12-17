@@ -80,6 +80,10 @@ def _check(out, ref, max_rel=3e-2, mean_rel=1e-2):
         (1, 4133, 4133, 24, 24, 128, True),
         # Lane-aligned head_dim with use_fixed_m=False takes the column-heads path.
         (1, 69632, 512, 1, 1, 128, False),
+        # Short full-extent block_q (not a multiple of 128) on the column-heads
+        # and non-column paths to cover the in-kernel output transpose.
+        (1, 100, 100, 2, 2, 128, True),
+        (1, 100, 100, 2, 2, 64, True),
     ],
 )
 def test_matches_reference(batch, q_len, kv_len, heads, kv_heads, head_dim, fixed_m):

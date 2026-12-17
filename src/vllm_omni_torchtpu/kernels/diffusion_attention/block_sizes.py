@@ -241,8 +241,16 @@ def vmem_footprint_bytes(
     query row: the f32 score tile (``4 * block_kv_compute``, held in
     register spill slots) plus the double-buffered bf16 q and output blocks
     and the f32 o, m and l scratch (at most ``13 * head_dim``). Plus the
-    double-buffered bf16 K and V blocks. It is 0.2 to 2.7 MiB above every
-    allocation Mosaic reported.
+    double-buffered bf16 K and V blocks. It was 0.2 to 2.7 MiB above every
+    total allocation Mosaic reported before the (m, l, o) accumulators moved
+    to VMEM scratch and the output transpose moved in-kernel. After that
+    change on v7x (head_dim=128), Mosaic scoped VMEM (excluding score-tile
+    register spills and DMA windows) dropped across the tested shapes:
+    15.94 -> 7.50 MiB at 75600x512 (block_q=15360, block_kv=512),
+    5.98 -> 2.11 MiB at 18900x18900 normalized and 7.86 -> 2.11 MiB at
+    75600x75600 (both block_q=3840, block_kv=2048). Total VMEM was not
+    re-fitted and v6e was not re-checked, so the formula stays unchanged as
+    a conservative cap.
 
     Args:
       block_q: Query block size.
