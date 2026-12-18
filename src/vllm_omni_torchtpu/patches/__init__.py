@@ -31,6 +31,8 @@ import contextvars
 import dataclasses
 import functools
 import os
+from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager
 from functools import cache as run_once
 from typing import Any, cast
 
@@ -526,6 +528,53 @@ def apply_omni_general_plugin_patches() -> None:
     _patch_diffusion_startup_warmup_sync()
     _patch_diffusion_output_wait_device_ready()
     _patch_diffusion_master_port_range()
+
+
+def apply_omni_ar_model_patches(
+    architectures: Sequence[str] | None = None, *, enforce_eager: bool = False
+) -> bool:
+    """Apply model-specific TPU patches for autoregressive Omni stages.
+
+    Args:
+        architectures: Architecture names, or ``None`` to skip patching.
+        enforce_eager: Whether to skip ``torch.compile`` inside patched modules.
+
+    Returns:
+        ``True`` if a patch was newly installed, ``False`` otherwise.
+    """
+    from vllm_omni_torchtpu.patches.qwen3omni_thinker import (
+        maybe_patch_qwen3_omni_thinker,
+    )
+
+    return maybe_patch_qwen3_omni_thinker(architectures, enforce_eager=enforce_eager)
+
+
+def precompile_omni_ar_encoders(
+    model: Any,
+    max_encoder_tokens: int,
+    *,
+    multimodal_config: Any = None,
+    timed: Callable[[str], AbstractContextManager[Any]] | None = None,
+) -> None:
+    """Precompile reachable static multimodal encoder buckets for AR stages.
+
+    Args:
+        model: Loaded stage model (wrapped stage-0 or standalone thinker).
+        max_encoder_tokens: Per-step encoder token budget for bucket sizing.
+        multimodal_config: Optional ``MultiModalConfig`` (``None`` assumes enabled).
+        timed: Optional timer context factory (``None`` disables timing).
+    """
+    from vllm_omni_torchtpu.patches.qwen3omni_thinker import (
+        maybe_precompile_qwen3_omni_audio_encoder,
+    )
+
+    if (
+        multimodal_config is None
+        or multimodal_config.get_limit_per_prompt("audio") != 0
+    ):
+        maybe_precompile_qwen3_omni_audio_encoder(
+            model, max_encoder_tokens, timed=timed
+        )
 
 
 def _patch_diffusion_ipc_cpu_pack() -> None:

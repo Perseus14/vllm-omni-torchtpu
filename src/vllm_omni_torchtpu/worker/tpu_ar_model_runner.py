@@ -23,6 +23,10 @@ from vllm_omni.worker.omni_connector_model_runner_mixin import (
     needs_omni_connector,
 )
 
+from vllm_omni_torchtpu.patches import (
+    apply_omni_ar_model_patches,
+    precompile_omni_ar_encoders,
+)
 from vllm_omni_torchtpu.worker.tpu_model_runner import OmniTPUModelRunner
 
 # Model capability flags that ``GPUARModelRunner`` reads (through
@@ -71,6 +75,10 @@ class TPUARModelRunner(OmniTPUModelRunner, OmniConnectorModelRunnerMixin):
 
     def load_model(self) -> None:
         """Load the stage model, then refuse one whose hooks nobody would call."""
+        apply_omni_ar_model_patches(
+            self.model_config.architectures,
+            enforce_eager=self.enforce_eager,
+        )
         super().load_model()
         model = self.get_model()
         has_unsupported_flags = [
@@ -86,6 +94,23 @@ class TPUARModelRunner(OmniTPUModelRunner, OmniConnectorModelRunnerMixin):
                 "talker's multi-token prediction), which TPUARModelRunner does not "
                 "run yet."
             )
+
+    def capture_model(self) -> None:
+        """Precompile backbone and reachable static encoder buckets on TPU."""
+        super().capture_model()
+        if self.enforce_eager or not self._pp_is_first:
+            return
+        max_encoder_tokens = (
+            self.mm_budget.get_encoder_budget()
+            if self.mm_budget is not None
+            else self.scheduler_config.max_num_encoder_input_tokens
+        )
+        precompile_omni_ar_encoders(
+            self.get_model(),
+            max_encoder_tokens,
+            multimodal_config=self.model_config.multimodal_config,
+            timed=self._precompile_timed,
+        )
 
     def forward_model(
         self,
