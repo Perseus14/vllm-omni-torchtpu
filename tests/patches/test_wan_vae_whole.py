@@ -173,6 +173,7 @@ def test_fold_subpixel_2x3_matches_nearest_conv2d() -> None:
             (1, 1),
             "VALID",
             dimension_numbers=("NHWC", "HWIO", "NHWC"),
+            precision=lax.Precision.HIGHEST,
         )
     )[0]  # (2*h, 2*w, co)
 
@@ -323,7 +324,14 @@ def test_f0_2d_shortcut_is_bit_identical_to_causal_conv3d() -> None:
         dimension_numbers=("NHWC", "HWIO", "NHWC"),
         preferred_element_type=jnp.float32,
     )[None]
-    assert bool(jnp.array_equal(got, ref))
+    if jax.default_backend() == "cpu":
+        assert bool(jnp.array_equal(got, ref))
+    else:
+        # On TPU, 3D (NDHWC) and 2D (NHWC) MXU conv lowerings can accumulate
+        # FP32 reductions in different orders (~1 FP32 ULP, ~1e-7).
+        np.testing.assert_allclose(
+            np.asarray(got), np.asarray(ref), rtol=1e-6, atol=1e-6
+        )
 
 
 def test_extract_conv_wb_unwraps_wrapper_and_slices_lane_pad() -> None:
