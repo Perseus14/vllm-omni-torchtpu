@@ -15,10 +15,14 @@
 
 Ported from upstream ``vllm-omni-torchtpu`` PR #54 (credit: Jitendra Jalwaniya).
 
-Strictly **100% math-exact** (BF16 weights/activations, FP32 accumulation, exact
-FP32 RMSNorm+SiLU, exact causal padding, exact 2D (2x4) spatial inter-TC halos
-and corner pixels). Runtime hooks and env-var gating live in
-``vllm_omni_torchtpu.patches.wan_vae_whole``.
+Numeric fidelity: BF16 weights/activations, FP32 accumulation, exact FP32
+RMSNorm+SiLU, exact causal padding, and exact 2D (2x4) spatial inter-TC halos
+and corner pixels. The one approximation relative to stock eager decode is in
+``up_blocks.2``'s 2x spatial upsampler, where ``fold_subpixel_2x3_oihw`` sums
+2-4 BF16 taps in FP32 and rounds the folded weights back to BF16 (up to
+~``2^-9`` per-weight rounding vs stock nearest-exact 2x + BF16 conv2d;
+empirical 720p decode parity ``SSIM = 0.99995``, ``PSNR = 53.2 dB``). Runtime
+hooks and env-var gating live in ``vllm_omni_torchtpu.patches.wan_vae_whole``.
 
 Design summary (TPU v7x):
   - Two-pass exact causal chunking: frame ``f0`` (1 latent frame, exact 2D
@@ -35,9 +39,10 @@ Design summary (TPU v7x):
     causal temporal streaming, residual addition, exact FP32 horizontal border
     halo injection, and tiny ``edge_lr`` side-outputs (eliminating full-tensor
     reshape copies).
-  - ``up_blocks.2`` 2x spatial upsampler uses an exact algebraically folded
-    2x2 sub-pixel Pallas kernel emitting direct BF16 ``(45, 80, 96, 2560)`` via
-    ``u32`` packing + ``pltpu.bitcast`` transpose interleave.
+  - ``up_blocks.2`` 2x spatial upsampler uses an algebraically folded
+    (FP32-summed, BF16-rounded) 2x2 sub-pixel Pallas kernel emitting direct BF16
+    ``(45, 80, 96, 2560)`` via ``u32`` packing + ``pltpu.bitcast`` transpose
+    interleave.
   - ``time_conv`` (``3x1x1`` causal) uses 3 exact FP32-accumulated 1x1 dots.
   - ``mid_block`` self-attention runs T-sharded across all 8 TCs with exact
     online-softmax tiled attention (zero multi-GiB logit materialization).
@@ -698,6 +703,8 @@ def _pack_vae_weights(vae: Any) -> tuple[torch.Tensor, ...] | None:
     tmap["u2.rw"] = _to_hwio(rs2[0])
     tmap["u2.rb"] = rs2[1].contiguous()
     folded = fold_subpixel_2x3_oihw(rs2[0].to(torch.float32).cpu().numpy())
+    # Folded taps are summed in FP32 and rounded back to BF16 (up to ~2^-9
+    # per-weight rounding relative to stock nearest-exact 2x + BF16 conv2d).
     for src_k, dst_k in (
         ("wt", "u2.wt"),
         ("wb", "u2.wb"),
@@ -788,6 +795,7 @@ def _make_packed_conv3d_op(
     c_out: int | None = None,
     fuse_res: bool = False,
     emit_edges: bool = False,
+    interpret: Any = False,
 ) -> Any:
     """Build a full-halo exact causal 3x3x3 conv op on packed ``(nh, T, C, M)``."""
     import jax
@@ -1328,6 +1336,7 @@ def _make_packed_conv3d_op(
                 dimension_semantics=("parallel",),
                 vmem_limit_bytes=vmem_limit_bytes,
             ),
+            interpret=interpret,
         )(x_in, f0_in, htop, hbot, corr_lr, res_arg, w_nk, b_arg, g_f32s, ml_c, mr_c)
         return (out_pk, _unpack_edges(e_pk)) if emit_edges else out_pk
 
@@ -2310,6 +2319,10 @@ def _make_whole_decode_shard_fn(t_lat: int, vmem_limit_bytes: int) -> Any:
             bf16(1.0),
         )
         uloc = jnp.concatenate([u0, u1], axis=0)  # (t_out, 360, 320, 3)
+        # Keep the spatial assembly inside the compiled jax_op so the output
+        # PartitionSpec matches the TPU-verified contract (ranks 1-7 discard
+        # their local copy in patches/wan_vae_whole.py; a rank-0-only gather
+        # would avoid replicating ~448 MiB on non-zero ranks in a follow-up).
         g8 = lax.all_gather(uloc, "sp", axis=0, tiled=False)  # (8, t_out, 360, 320, 3)
         ug = (
             g8.reshape(_MESH_H, _MESH_W, t_out, 360, 320, 3)

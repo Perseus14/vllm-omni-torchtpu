@@ -31,8 +31,9 @@ Default OFF. Enable via:
 Any unsupported configuration (``on_chunk`` callback, ``patch_size != None``,
 ``pixel_policy != None``, non-BF16, non-8 world size, unsupported shape or
 decoder topology, a chip whose VMEM is smaller than the kernel budget, or a
-``torch_tpu`` wheel without ``torch.tpu.pallas.get_pallas_mesh``) falls back to
-the original decode path and logs the reason once per VAE.
+``torch_tpu`` wheel without ``torch.tpu.pallas.get_pallas_mesh`` or
+``torch.tpu.compiler.custom_compiler_options``) falls back to the original
+decode path and logs the reason once per VAE.
 """
 
 from __future__ import annotations
@@ -158,6 +159,12 @@ def _runtime_unsupported_reason(vmem_limit_bytes: int) -> str | None:
         return "torch.tpu.pallas is not importable"
     if not hasattr(pallas, "get_pallas_mesh"):
         return "torch.tpu.pallas.get_pallas_mesh is not available"
+    try:
+        from torch.tpu import compiler as tpu_compiler
+    except ImportError:
+        return "torch.tpu.compiler is not importable"
+    if not hasattr(tpu_compiler, "custom_compiler_options"):
+        return "torch.tpu.compiler.custom_compiler_options is not available"
 
     from vllm_omni_torchtpu.kernels.diffusion_attention import block_sizes
 
@@ -232,22 +239,17 @@ def _try_whole_vae_decode(
         vae._tpu_wan_vae_jax_whole_rank_cache = rank_cache
     rank_key = (rank, str(z.device))
     rank_sh = rank_cache.get(rank_key)
-    tpu_mod = getattr(torch, "tpu", None)
-    compiler_mod = getattr(tpu_mod, "compiler", None)
-    custom_opts = getattr(compiler_mod, "custom_compiler_options", None)
+    from torch.tpu.compiler import custom_compiler_options
+
     if rank_sh is None:
         rank_sh = torch.tensor([rank], dtype=torch.int32, device=z.device)
-        if z.device.type == "tpu":
-            synchronize_tensors([rank_sh], wait=False)
+        synchronize_tensors([rank_sh], wait=False)
         rank_cache[rank_key] = rank_sh
 
-    if custom_opts is not None and z.device.type == "tpu":
-        synchronize_tensors([z_loc], wait=False)
-        with custom_opts(compiler_opts):
-            out_full = op(z_loc, rank_sh, *weights)
-            synchronize_tensors([out_full], wait=False)
-    else:
+    synchronize_tensors([z_loc], wait=False)
+    with custom_compiler_options(compiler_opts):
         out_full = op(z_loc, rank_sh, *weights)
+        synchronize_tensors([out_full], wait=False)
 
     if rank == 0:
         out = out_full

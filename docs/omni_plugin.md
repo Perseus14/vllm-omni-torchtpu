@@ -33,7 +33,8 @@ Model code comes from vLLM-Omni; TPU fixes are applied as runtime patches.
 hold; otherwise the stock decode runs and the reason is logged once per VAE:
 
 - TPU v7x (the kernel's VMEM budget must fit the detected chip) and a
-  `torch_tpu` wheel that provides `torch.tpu.pallas.get_pallas_mesh`.
+  `torch_tpu` wheel that provides `torch.tpu.pallas.get_pallas_mesh` and
+  `torch.tpu.compiler.custom_compiler_options`.
 - Exactly 8 ranks, with distributed VAE decode enabled
   (`vae_patch_parallel_size=8`) and VAE tiling on (`vae_use_tiling`), so decode
   goes through `tiled_decode` or `spatial_shard_decode`.

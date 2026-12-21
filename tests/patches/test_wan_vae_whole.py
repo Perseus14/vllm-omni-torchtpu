@@ -226,6 +226,39 @@ def test_fold_subpixel_2x3_matches_nearest_conv2d() -> None:
         ybz[co:].T.reshape(h, w, co)[:, -1] + c11, y11[:, -1], atol=1e-5
     )
 
+    # Casting the FP32-summed folded taps back to BF16 (as _pack_vae_weights
+    # does for up_blocks.2) introduces up to ~2^-9 per-weight rounding relative
+    # to stock nearest-exact 2x + BF16 conv2d; verify the BF16-rounded folded
+    # weights still closely match the BF16 reference.
+    w_bf16 = np.asarray(jnp.asarray(w_oihw, jnp.bfloat16), np.float32)
+    x_bf16 = np.asarray(jnp.asarray(x, jnp.bfloat16), np.float32)
+    xu_bf16 = np.repeat(np.repeat(x_bf16, 2, axis=1), 2, axis=2)[:, 1:-1, 1:-1, :]
+    ref_bf16 = np.asarray(
+        lax.conv_general_dilated(
+            jnp.asarray(xu_bf16, jnp.bfloat16),
+            jnp.asarray(w_bf16.transpose(2, 3, 1, 0), jnp.bfloat16),
+            (1, 1),
+            "VALID",
+            dimension_numbers=("NHWC", "HWIO", "NHWC"),
+            preferred_element_type=jnp.float32,
+        )
+    )[0]
+    folded_bf16 = wvk.fold_subpixel_2x3_oihw(w_bf16)
+    wt_bf16 = np.asarray(jnp.asarray(folded_bf16["wt"], jnp.bfloat16), np.float32)
+    wb_bf16 = np.asarray(jnp.asarray(folded_bf16["wb"], jnp.bfloat16), np.float32)
+    x0_bf16 = x_bf16[0]
+    r0_b = [x0_bf16[0:h, dw : dw + w].reshape(h * w, ci).T for dw in range(3)]
+    r1_b = [x0_bf16[1 : h + 1, dw : dw + w].reshape(h * w, ci).T for dw in range(3)]
+    r2_b = [x0_bf16[2 : h + 2, dw : dw + w].reshape(h * w, ci).T for dw in range(3)]
+    yt_b = wt_bf16 @ np.concatenate(r0_b + r1_b, axis=0)
+    yb_b = wb_bf16 @ np.concatenate(r1_b + r2_b, axis=0)
+    got_bf16 = np.empty_like(ref_bf16)
+    got_bf16[0::2, 0::2] = yt_b[:co].T.reshape(h, w, co)
+    got_bf16[0::2, 1::2] = yt_b[co:].T.reshape(h, w, co)
+    got_bf16[1::2, 0::2] = yb_b[:co].T.reshape(h, w, co)
+    got_bf16[1::2, 1::2] = yb_b[co:].T.reshape(h, w, co)
+    np.testing.assert_allclose(got_bf16, ref_bf16, rtol=1e-2, atol=5e-3)
+
 
 def test_border_conv2d_exact_matches_lax_conv() -> None:
     rng = np.random.default_rng(2)
@@ -477,6 +510,22 @@ def test_tiled_decode_precedence_over_tile_mode_and_fallback(
         return _op
 
     monkeypatch.setattr(wvp, "_build_whole_vae_jax_op", _fake_build_op)
+    monkeypatch.setattr(wvp, "_runtime_unsupported_reason", lambda vmem_bytes: None)
+    monkeypatch.setattr(wvp, "synchronize_tensors", lambda tensors, wait=False: None)
+    seen_compiler_opts: list[dict[str, str]] = []
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def _fake_custom_compiler_options(opts: dict[str, str]):
+        seen_compiler_opts.append(dict(opts))
+        yield
+
+    _stub_torch_tpu(
+        monkeypatch,
+        pallas_attrs={"get_pallas_mesh": object()},
+        compiler_attrs={"custom_compiler_options": _fake_custom_compiler_options},
+    )
     monkeypatch.setattr(
         wvp,
         "_can_use_whole_vae_fast_path",
@@ -527,6 +576,9 @@ def test_tiled_decode_precedence_over_tile_mode_and_fallback(
     assert len(op_calls) == 1
     assert op_calls[0][0] == (1, 1, t_lat, 45, 40, 16)
     assert op_calls[0][1] == t_lat
+    assert seen_compiler_opts == [
+        {"xla_tpu_scoped_vmem_limit_kib": "60416", "xla_optimization_level": "O1"}
+    ]
     if rank == 0:
         assert res.sample is fake_rank0_out
     else:
@@ -672,13 +724,39 @@ def test_can_use_fast_path_declines_and_logs_reason(
     assert match in warnings[0]
 
 
+def _stub_torch_tpu(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    pallas_attrs: dict[str, Any] | None = None,
+    compiler_attrs: dict[str, Any] | None = None,
+) -> None:
+    """Install synthetic ``torch.tpu.{pallas,compiler}`` modules for CPU tests."""
+    tpu_mod = types.ModuleType("torch.tpu")
+    pallas_mod = types.ModuleType("torch.tpu.pallas")
+    for k, v in (pallas_attrs or {}).items():
+        setattr(pallas_mod, k, v)
+    compiler_mod = types.ModuleType("torch.tpu.compiler")
+    for k, v in (compiler_attrs or {}).items():
+        setattr(compiler_mod, k, v)
+    tpu_mod.pallas = pallas_mod  # type: ignore[attr-defined]
+    tpu_mod.compiler = compiler_mod  # type: ignore[attr-defined]
+    monkeypatch.setattr(torch, "tpu", tpu_mod, raising=False)
+    monkeypatch.setitem(sys.modules, "torch.tpu", tpu_mod)
+    monkeypatch.setitem(sys.modules, "torch.tpu.pallas", pallas_mod)
+    monkeypatch.setitem(sys.modules, "torch.tpu.compiler", compiler_mod)
+
+
 def test_runtime_unsupported_reason(monkeypatch: pytest.MonkeyPatch) -> None:
     import dataclasses
 
     from vllm_omni_torchtpu.kernels.diffusion_attention import block_sizes
 
-    pytest.importorskip("torch.tpu.pallas")
     vmem_limit_bytes = 56 * 1024 * 1024
+    _stub_torch_tpu(
+        monkeypatch,
+        pallas_attrs={"get_pallas_mesh": object()},
+        compiler_attrs={"custom_compiler_options": object()},
+    )
 
     monkeypatch.setattr(block_sizes, "detect_spec", lambda: block_sizes.V7_SPEC)
     assert wvp._runtime_unsupported_reason(vmem_limit_bytes) is None
@@ -692,10 +770,21 @@ def test_runtime_unsupported_reason(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "56 MiB" in reason and "small VMEM 32 MiB" in reason
 
     monkeypatch.setattr(block_sizes, "detect_spec", lambda: block_sizes.V7_SPEC)
-    monkeypatch.setattr(torch.tpu, "pallas", SimpleNamespace())
-    monkeypatch.setitem(sys.modules, "torch.tpu.pallas", SimpleNamespace())
+    _stub_torch_tpu(
+        monkeypatch,
+        pallas_attrs={},
+        compiler_attrs={"custom_compiler_options": object()},
+    )
     reason = wvp._runtime_unsupported_reason(vmem_limit_bytes)
     assert reason is not None and "get_pallas_mesh" in reason
+
+    _stub_torch_tpu(
+        monkeypatch,
+        pallas_attrs={"get_pallas_mesh": object()},
+        compiler_attrs={},
+    )
+    reason = wvp._runtime_unsupported_reason(vmem_limit_bytes)
+    assert reason is not None and "custom_compiler_options" in reason
 
 
 def test_small_vmem_chip_falls_back_to_original_decode(
@@ -706,7 +795,11 @@ def test_small_vmem_chip_falls_back_to_original_decode(
 
     from vllm_omni_torchtpu.kernels.diffusion_attention import block_sizes
 
-    pytest.importorskip("torch.tpu.pallas")
+    _stub_torch_tpu(
+        monkeypatch,
+        pallas_attrs={"get_pallas_mesh": object()},
+        compiler_attrs={"custom_compiler_options": object()},
+    )
     autoenc_cls, _, _, _ = clean_vae_whole
     orig_calls: list[tuple[int, ...]] = []
 
@@ -838,3 +931,196 @@ def test_whole_decode_shard_body_traces_on_8_host_devices() -> None:
     assert proc.returncode == 0, proc.stderr[-4000:]
     lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("TRACE_OK")]
     assert lines == ["TRACE_OK (8, 3, 17, 720, 1280) bfloat16 20"], proc.stdout[-2000:]
+
+
+_CONV3D_INTERPRET_SCRIPT = r"""
+import jax
+import jax.numpy as jnp
+import numpy as np
+import torch
+from jax import lax
+from jax.experimental.pallas import tpu as pltpu
+from jax.sharding import PartitionSpec as P
+
+from vllm_omni_torchtpu.kernels.megakernels import wan_vae_whole as wvk
+
+assert len(jax.devices()) == 8, jax.devices()
+rng = np.random.default_rng(7)
+
+# Small 2x4 sharded shape with m_cols = bh * width = 4 * 32 = 128 lanes and
+# nb = t_frames // bt = 2 (exercises double-buffered prefetch/drain, top/bottom
+# and left/right inter-rank halos, fused residual add, and edge emission).
+t_frames, bt = 4, 2
+h_valid, bh, width = 8, 4, 32
+nh = h_valid // bh
+c_in, c_out = 8, 8
+mh, mw = wvk._MESH_H, wvk._MESH_W  # (2, 4)
+h_glob, w_glob = mh * h_valid, mw * width
+m_cols = bh * width
+
+x_glob = jnp.asarray(
+    rng.standard_normal((1, 1 + t_frames, h_glob, w_glob, c_in)) * 0.4,
+    jnp.bfloat16,
+)
+res_glob = jnp.asarray(
+    rng.standard_normal((1, t_frames, h_glob, w_glob, c_out)) * 0.3,
+    jnp.bfloat16,
+)
+w_oidhw = torch.from_numpy(
+    (rng.standard_normal((c_out, c_in, 3, 3, 3)) * 0.15).astype(np.float32)
+).to(torch.bfloat16)
+w_nk = jnp.asarray(
+    wvk.pack_conv3d_oidhw_to_nk(w_oidhw).to(torch.float32).numpy(),
+    jnp.bfloat16,
+)
+_, w_l, w_r = wvk.unpack_nk_slices_jax(w_nk, c_in, c_out)
+w_dhwio = jnp.asarray(
+    w_oidhw.permute(2, 3, 4, 1, 0).to(torch.float32).numpy(),
+    jnp.bfloat16,
+)
+bias = jnp.asarray(rng.standard_normal((c_out,)) * 0.1, jnp.bfloat16)
+g_f32s = jnp.asarray(rng.uniform(0.5, 1.5, size=(c_in,)), jnp.float32)
+
+# Exact global reference: RMSNorm+SiLU -> causal 3x3x3 conv -> + bias + res.
+xn_glob = wvk._rms_norm_silu_jax(x_glob, g_f32s, axis=-1)
+xn_pad = jnp.pad(xn_glob, ((0, 0), (2, 0), (1, 1), (1, 1), (0, 0)))
+conv_ref = (
+    lax.conv_general_dilated(
+        xn_pad,
+        w_dhwio,
+        (1, 1, 1),
+        "VALID",
+        dimension_numbers=("NDHWC", "DHWIO", "NDHWC"),
+        preferred_element_type=jnp.float32,
+    )[:, 1:]
+    .astype(jnp.bfloat16)
+    + bias
+    + res_glob
+)[0]  # (t_frames, h_glob, w_glob, c_out)
+
+# Shard inputs across the 8 host devices in (2, 4) spatial order.
+f0_shards, x_shards, c0_shards, ce_shards, res_shards = [], [], [], [], []
+for r in range(8):
+    rh, rw = r // mw, r % mw
+    hs = slice(rh * h_valid, (rh + 1) * h_valid)
+    ws = slice(rw * width, (rw + 1) * width)
+    f0_shards.append(x_glob[:, 0:1, hs, ws, :])
+    xr = x_glob[0, 1:, hs, ws, :]  # (t_frames, h_valid, width, c_in)
+    c0_shards.append(xr[:, :, 0, :])
+    ce_shards.append(xr[:, :, width - 1, :])
+    x_shards.append(
+        xr.reshape(t_frames, nh, bh, width, c_in)
+        .transpose(1, 0, 4, 2, 3)
+        .reshape(nh, t_frames, c_in, m_cols)
+    )
+    rr = res_glob[0, :, hs, ws, :]
+    res_shards.append(
+        rr.reshape(t_frames, nh, bh, width, c_out)
+        .transpose(1, 0, 4, 2, 3)
+        .reshape(nh, t_frames, c_out, m_cols)
+    )
+
+op = wvk._make_packed_conv3d_op(
+    t_frames,
+    h_valid,
+    width,
+    c_in,
+    bh,
+    bt=bt,
+    split_8_1=False,
+    vmem_limit_bytes=56 * 1024 * 1024,
+    c_out=c_out,
+    fuse_res=True,
+    emit_edges=True,
+    interpret=pltpu.InterpretParams(),
+)
+mesh = jax.make_mesh((8,), ("sp",), axis_types=(jax.sharding.AxisType.Auto,))
+
+
+def _shard_fn(x_pk, c0_x, ce_x, f0_c, res_pk):
+    return op(
+        x_pk[0],
+        (c0_x[0], ce_x[0]),
+        f0_c[0],
+        w_nk,
+        w_l,
+        w_r,
+        bias,
+        g_f32s,
+        res_pk=res_pk[0],
+    )
+
+
+out_pk_8, (e0_8, ee_8) = jax.shard_map(
+    _shard_fn,
+    mesh=mesh,
+    in_specs=(
+        P("sp", None, None, None, None),
+        P("sp", None, None, None),
+        P("sp", None, None, None),
+        P("sp", None, None, None, None, None),
+        P("sp", None, None, None, None),
+    ),
+    out_specs=(
+        P("sp", None, None, None),
+        (P("sp", None, None), P("sp", None, None)),
+    ),
+    check_vma=False,
+)(
+    jnp.stack(x_shards, axis=0),
+    jnp.stack(c0_shards, axis=0),
+    jnp.stack(ce_shards, axis=0),
+    jnp.stack(f0_shards, axis=0),
+    jnp.stack(res_shards, axis=0),
+)
+
+# Reassemble 8 shards back into (t_frames, h_glob, w_glob, c_out).
+out_sh = (
+    out_pk_8.reshape(mh, mw, nh, t_frames, c_out, bh, width)
+    .transpose(3, 0, 2, 5, 1, 6, 4)
+    .reshape(t_frames, h_glob, w_glob, c_out)
+)
+diff = np.abs(np.asarray(out_sh, np.float32) - np.asarray(conv_ref, np.float32))
+max_err = float(diff.max())
+mean_err = float(diff.mean())
+assert max_err < 2e-2, f"conv3d interpret max_err={max_err} mean_err={mean_err}"
+
+# Verify emitted left/right edge side-outputs match the shard borders.
+e0_all = e0_8.reshape(mh, mw, t_frames, h_valid, c_out)
+ee_all = ee_8.reshape(mh, mw, t_frames, h_valid, c_out)
+for r in range(8):
+    rh, rw = r // mw, r % mw
+    hs = slice(rh * h_valid, (rh + 1) * h_valid)
+    ws = slice(rw * width, (rw + 1) * width)
+    shard_out = out_sh[:, hs, ws, :]
+    assert bool(jnp.array_equal(e0_all[rh, rw], shard_out[:, :, 0, :]))
+    assert bool(jnp.array_equal(ee_all[rh, rw], shard_out[:, :, width - 1, :]))
+
+print(f"INTERPRET_OK max_err={max_err:.6f} mean_err={mean_err:.6f}")
+"""
+
+
+def test_packed_conv3d_pallas_interpret_matches_lax_conv3d() -> None:
+    """Numerically verify the Pallas conv3d kernel body under InterpretParams.
+
+    Runs ``_make_packed_conv3d_op`` on a small 2x4 sharded volume across 8 host
+    devices using ``pltpu.InterpretParams()`` and compares both the reassembled
+    output and emitted border edges against ``jax.lax.conv_general_dilated``.
+    """
+    import os
+    import subprocess
+
+    env = dict(os.environ)
+    env["JAX_PLATFORMS"] = "cpu"
+    env["XLA_FLAGS"] = "--xla_force_host_platform_device_count=8"
+    proc = subprocess.run(
+        [sys.executable, "-c", _CONV3D_INTERPRET_SCRIPT],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=300,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr[-4000:]
+    lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("INTERPRET_OK")]
+    assert len(lines) == 1, proc.stdout[-2000:]
