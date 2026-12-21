@@ -1724,7 +1724,6 @@ def _make_whole_decode_shard_fn(t_lat: int, vmem_limit_bytes: int) -> Any:
     t_rem = t_lat - 1
     t1 = t_rem * 2
     t2 = t_rem * 4
-    t_out = 1 + t2
     bt96 = 8
     bt192 = 4
     bt384 = 4
@@ -2319,24 +2318,22 @@ def _make_whole_decode_shard_fn(t_lat: int, vmem_limit_bytes: int) -> Any:
             bf16(1.0),
         )
         uloc = jnp.concatenate([u0, u1], axis=0)  # (t_out, 360, 320, 3)
-        # Keep the spatial assembly inside the compiled jax_op so the output
-        # PartitionSpec matches the TPU-verified contract (ranks 1-7 discard
-        # their local copy in patches/wan_vae_whole.py; a rank-0-only gather
-        # would avoid replicating ~448 MiB on non-zero ranks in a follow-up).
-        g8 = lax.all_gather(uloc, "sp", axis=0, tiled=False)  # (8, t_out, 360, 320, 3)
-        ug = (
-            g8.reshape(_MESH_H, _MESH_W, t_out, 360, 320, 3)
-            .transpose(5, 2, 0, 3, 1, 4)
-            .reshape(1, 3, t_out, 720, 1280)
-        )
-        return ug
+        # Return only this TC's 360x320 tile; patches/wan_vae_whole.py gathers
+        # the 8 tiles onto rank 0 over the host group instead of replicating
+        # the full ~448 MiB video on every rank.
+        return uloc[None]  # (1, t_out, 360, 320, 3)
 
     return _shard_body
 
 
 @functools.cache
 def _build_whole_vae_jax_op(t_lat: int, vmem_limit_bytes: int) -> Any:
-    """Register and cache the 8-rank ``pallas.jax_op`` for whole-VAE decode."""
+    """Register and cache the 8-rank ``pallas.jax_op`` for whole-VAE decode.
+
+    Each rank's output is its local ``(1, t_out, 360, 320, 3)`` pixel tile
+    (mesh position ``(rank // 4, rank % 4)``); the caller assembles the full
+    ``(1, 3, t_out, 720, 1280)`` video on rank 0.
+    """
     import jax
     from jax.sharding import PartitionSpec
 
@@ -2412,7 +2409,7 @@ def _build_whole_vae_jax_op(t_lat: int, vmem_limit_bytes: int) -> Any:
         z_loc: torch.Tensor, rank_sh: torch.Tensor, *weights: torch.Tensor
     ) -> torch.Tensor:
         del rank_sh, weights
-        return z_loc.new_empty((1, 3, t_out, 720, 1280))
+        return z_loc.new_empty((1, t_out, 360, 320, 3))
 
     fake_params = [
         inspect.Parameter(

@@ -506,16 +506,28 @@ def test_tiled_decode_precedence_over_tile_mode_and_fallback(
     op_calls: list[tuple[tuple[int, ...], int, int]] = []
     t_lat = 5
     t_out = 1 + (t_lat - 1) * 4
-    fake_rank0_out = torch.zeros((1, 3, t_out, 720, 1280), dtype=torch.bfloat16)
 
     def _fake_build_op(got_t_lat: int, vmem_bytes: int):
         def _op(z_loc, rank_sh, *weights):
             del weights
             op_calls.append((tuple(z_loc.shape), got_t_lat, vmem_bytes))
             assert int(rank_sh[0]) == rank
-            return fake_rank0_out
+            return torch.full((1, t_out, 360, 320, 3), rank, dtype=torch.bfloat16)
 
         return _op
+
+    gather_calls: list[dict[str, Any]] = []
+
+    def _fake_gather(tensor, gather_list=None, dst=0, group=None):
+        gather_calls.append({"shape": tuple(tensor.shape), "dst": dst, "group": group})
+        if gather_list is not None:
+            for i, buf in enumerate(gather_list):
+                buf.fill_(i)
+
+    monkeypatch.setattr(torch.distributed, "gather", _fake_gather)
+    ps_mod = types.ModuleType("vllm_omni.diffusion.distributed.parallel_state")
+    ps_mod.get_world_group = lambda: SimpleNamespace(cpu_group="host_group")  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, ps_mod.__name__, ps_mod)
 
     monkeypatch.setattr(wvp, "_build_whole_vae_jax_op", _fake_build_op)
     monkeypatch.setattr(wvp, "_runtime_unsupported_reason", lambda vmem_bytes: None)
@@ -587,8 +599,15 @@ def test_tiled_decode_precedence_over_tile_mode_and_fallback(
     assert seen_compiler_opts == [
         {"xla_tpu_scoped_vmem_limit_kib": "60416", "xla_optimization_level": "O1"}
     ]
+    assert gather_calls == [
+        {"shape": (t_out, 360, 320, 3), "dst": 0, "group": "host_group"}
+    ]
     if rank == 0:
-        assert res.sample is fake_rank0_out
+        assert res.sample.shape == (1, 3, t_out, 720, 1280)
+        # Pixel (row, col) comes from mesh tile (row // 360, col // 320).
+        assert int(res.sample[0, 0, 0, 0, 0]) == 0
+        assert int(res.sample[0, 2, -1, 719, 1279]) == 7
+        assert int(res.sample[0, 1, 3, 360, 320]) == 5
     else:
         assert res.sample.shape == (0,)
 
@@ -603,6 +622,19 @@ def test_tiled_decode_precedence_over_tile_mode_and_fallback(
         autoenc_cls.tiled_decode(vae_pp4, z, return_dict=False) == "orig_tiled_fallback"
     )
     assert orig_calls == [(1, 8, 3, 4, 4), (1, 16, t_lat, 90, 160)]
+
+
+def test_assemble_video_matches_spatial_mesh_layout() -> None:
+    """Rank-0 assembly places rank r's tile at mesh cell (r // 4, r % 4)."""
+    t_out = 2
+    gen = torch.Generator().manual_seed(0)
+    shards = [torch.randn((t_out, 360, 320, 3), generator=gen) for _ in range(8)]
+    video = wvp._assemble_video(shards)
+    assert video.shape == (1, 3, t_out, 720, 1280)
+    for r, shard in enumerate(shards):
+        rh, rw = r // 4, r % 4
+        tile = video[0, :, :, rh * 360 : (rh + 1) * 360, rw * 320 : (rw + 1) * 320]
+        assert torch.equal(tile, shard.permute(3, 0, 1, 2))
 
 
 class _FakeTpuLatents:
@@ -938,7 +970,7 @@ def test_whole_decode_shard_body_traces_on_8_host_devices() -> None:
     )
     assert proc.returncode == 0, proc.stderr[-4000:]
     lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("TRACE_OK")]
-    assert lines == ["TRACE_OK (8, 3, 17, 720, 1280) bfloat16 20"], proc.stdout[-2000:]
+    assert lines == ["TRACE_OK (8, 17, 360, 320, 3) bfloat16 20"], proc.stdout[-2000:]
 
 
 _CONV3D_INTERPRET_SCRIPT = r"""

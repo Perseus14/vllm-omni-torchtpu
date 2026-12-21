@@ -192,6 +192,37 @@ def _log_fallback_once(vae: Any, reason: str) -> None:
     logger.warning("Wan VAE whole-Pallas fast path falling back to default: %s", reason)
 
 
+def _assemble_video(shards: list[torch.Tensor]) -> torch.Tensor:
+    """Assemble 8 ``(t_out, 360, 320, 3)`` tiles into ``(1, 3, t_out, 720, 1280)``."""
+    t_out = shards[0].shape[0]
+    return (
+        torch.stack(shards)
+        .reshape(_MESH_H, _MESH_W, t_out, 360, 320, 3)
+        .permute(5, 2, 0, 3, 1, 4)
+        .reshape(1, 3, t_out, _MESH_H * 360, _MESH_W * 320)
+        .contiguous()
+    )
+
+
+def _gather_video_to_rank0(out_loc: torch.Tensor, rank: int) -> torch.Tensor | None:
+    """Gather per-rank ``(1, t_out, 360, 320, 3)`` tiles onto rank 0 only.
+
+    Uses the host (gloo) world group: a device ``dist.gather`` deadlocks under
+    torch_tpu DEFER_AND_FUSE. The assembled video stays on CPU on rank 0 (the
+    caller post-processes it on host anyway); other ranks return ``None``.
+    """
+    from vllm_omni.diffusion.distributed.parallel_state import get_world_group
+
+    shard = out_loc.squeeze(0).cpu()
+    gather_list = (
+        [torch.empty_like(shard) for _ in range(_WORLD_SIZE)] if rank == 0 else None
+    )
+    dist.gather(
+        shard, gather_list=gather_list, dst=0, group=get_world_group().cpu_group
+    )
+    return _assemble_video(gather_list) if gather_list is not None else None
+
+
 def _try_whole_vae_decode(
     vae: Any,
     z: torch.Tensor,
@@ -248,13 +279,11 @@ def _try_whole_vae_decode(
 
     synchronize_tensors([z_loc], wait=False)
     with custom_compiler_options(compiler_opts):
-        out_full = op(z_loc, rank_sh, *weights)
-        synchronize_tensors([out_full], wait=False)
+        out_loc = op(z_loc, rank_sh, *weights)
+        synchronize_tensors([out_loc], wait=False)
 
-    if rank == 0:
-        out = out_full
-    else:
-        del out_full
+    out = _gather_video_to_rank0(out_loc, rank)
+    if out is None:
         out = z.new_zeros(0)
 
     if not return_dict:
