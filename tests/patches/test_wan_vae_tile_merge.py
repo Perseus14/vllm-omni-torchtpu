@@ -359,7 +359,14 @@ def test_jax_merge_and_vectorized_blend_parity(
     )
     diff_jax = (ref.float() - out_pt.float()).abs()
     rel_l2_jax = (diff_jax.norm() / (ref.float().norm() + 1e-12)).item()
-    assert rel_l2_jax <= max_rel_l2
+    if dtype == torch.bfloat16 and jax.default_backend() != "cpu":
+        # On TPU, XLA fuses `a * w_a + b * w_b` in FP32 VPU registers before a
+        # single BF16 round, whereas eager PyTorch CPU rounds each intermediate
+        # BF16 product separately (up to ~1-2 BF16 ULPs on blended overlaps).
+        assert rel_l2_jax <= 3e-3
+        assert diff_jax.max().item() <= 2.5e-2
+    else:
+        assert rel_l2_jax <= max_rel_l2
 
 
 def test_jax_op_schema_registration_and_fake_trace() -> None:
