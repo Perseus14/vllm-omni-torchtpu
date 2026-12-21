@@ -20,6 +20,7 @@ Model code comes from vLLM-Omni; TPU fixes are applied as runtime patches.
 | Variable | Default | Description |
 | :--- | :--- | :--- |
 | `VLLM_OMNI_COMPILE` | `"0"` | Selects the opt-in DiT `torch.compile` mode for the `torch_tpu` `"tpu"` backend (`dynamic=False`). `"0"` keeps the DiT eager. `"regional"` compiles each repeated transformer block (and wraps blocks of allow-listed DiTs — FLUX, FLUX.2, Qwen-Image, Wan — as `torch_tpu` SPMD-safe regions so sequence-parallel collectives stay inside the compiled program), and `"full"` compiles the whole DiT (case-insensitive). In `"regional"` mode the plugin has the sequence-parallel split hook clone each shard once per forward (`clone_shard`), so every rank feeds the compiled blocks tensors with the same strides and storage offset 0 and runs the same block programs. With compile on, Dynamo's `recompile_limit` is raised to 64 (one compile per prompt length). Requires Omni `enforce_eager=False`. Pipelines that define their own `setup_compile()` stay eager. Diffusion workers scope their compiled executables through `torch.compiler.config.cache_key_tag`. |
+| `VLLM_OMNI_FAST_OUTPUT` | `0` | Applies to all diffusion pipelines. Copies large diffusion output tensors directly from TPU into POSIX shared memory (transferring `bfloat16` as borrowed `uint16` views) and uses a bit-exact fast path in `finalize_diffusion_media` for `BCTHW` `NORMALIZED_FLOAT` NumPy output. |
 
 ## Roadmap
 
