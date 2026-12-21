@@ -22,6 +22,7 @@ fails the test without a TPU. vLLM-Omni's own layers are not built here (that
 needs a resolvable vLLM platform); they are covered on TPU.
 """
 
+import dataclasses
 import sys
 import types
 
@@ -32,12 +33,15 @@ import torch.nn.functional as F
 from vllm_omni_torchtpu import attention as omni_attention
 from vllm_omni_torchtpu import patches
 from vllm_omni_torchtpu import rope as omni_rope
+from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import LOG2_E
 
 _WAN = "vllm_omni.diffusion.models.wan2_2.wan2_2_transformer"
 _ROPE = "vllm_omni.diffusion.layers.rope"
 _NORM = "vllm_omni.diffusion.layers.norm"
 
 _CALLS: dict[str, int] = {}
+_FLASH_SCALES: list[float] = []
+_Q_SCALES: list[float] = []
 
 
 def _count(name: str) -> None:
@@ -50,6 +54,7 @@ def _flash_attention(
     q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, scale: float
 ) -> torch.Tensor:
     _count("flash_attention")
+    _FLASH_SCALES.append(scale)
     out = F.scaled_dot_product_attention(
         q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), scale=scale
     )
@@ -77,8 +82,10 @@ def _wan_qk_norm_rope(
     sin: torch.Tensor,
     eps: float,
     head_dim: int,
+    q_scale: float,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     _count("qk_norm_rope")
+    _Q_SCALES.append(q_scale)
     dim = qkv.shape[1] // 3
     swap = omni_rope._pair_swap_matrix(head_dim, qkv.dtype, qkv.device)
     outs = []
@@ -86,14 +93,17 @@ def _wan_qk_norm_rope(
         y = _rms_norm(qkv[:, j * dim : (j + 1) * dim], w, eps).unflatten(
             1, (-1, head_dim)
         )
-        outs.append(
-            (y * cos[:, None] + (y @ swap) * sin[:, None]).flatten(1).to(qkv.dtype)
+        out = (
+            y.float() * cos[:, None].float() + (y @ swap).float() * sin[:, None].float()
         )
+        if j == 0 and q_scale != 1.0:
+            out = out * q_scale
+        outs.append(out.flatten(1).to(qkv.dtype))
     return outs[0], outs[1]
 
 
 @_wan_qk_norm_rope.register_fake
-def _(qkv, wq, wk, cos, sin, eps, head_dim):
+def _(qkv, wq, wk, cos, sin, eps, head_dim, q_scale):
     shape = (qkv.shape[0], qkv.shape[1] // 3)
     return qkv.new_empty(shape), qkv.new_empty(shape)
 
@@ -183,6 +193,25 @@ class _AttentionLayer(torch.nn.Module):
         return self.impl.forward(query, key, value, attn_metadata)
 
 
+class _PrescalableAttentionLayer(_AttentionLayer):
+    """Attention stand-in exposing the fields _q_prescale_factor checks."""
+
+    def __init__(self, impl):
+        super().__init__(impl)
+        self.attention = impl
+        self.use_ring = False
+        self._schedule_configured = False
+
+    def is_paged_kv_active(self) -> bool:
+        return False
+
+
+@dataclasses.dataclass
+class _AttnMetadata:
+    attn_mask: torch.Tensor | None = None
+    extra: dict = dataclasses.field(default_factory=dict)
+
+
 def _flash_impl(num_heads, head_dim, causal=False):
     return omni_attention.TpuFlashAttentionImpl(
         num_heads=num_heads,
@@ -217,13 +246,15 @@ class _TinyWanBlock(torch.nn.Module):
         self.ffn_in = wan.ColumnParallelGELU(dim, ffn_dim)
         self.ffn_out = torch.nn.Linear(ffn_dim, dim)
 
-    def forward(self, hidden_states, encoder_hidden_states, temb, rotary_emb):
+    def forward(
+        self, hidden_states, encoder_hidden_states, temb, rotary_emb, attn_metadata=None
+    ):
         shift, scale, gate, c_shift, c_scale, c_gate = (
             self.scale_shift_table + temb
         ).chunk(6, dim=1)
         x = hidden_states
         h = (self.norm(x.float()) * (1 + scale) + shift).type_as(x)
-        x = (x + self.attn1(h, rotary_emb, None) * gate).type_as(x)
+        x = (x + self.attn1(h, rotary_emb, attn_metadata) * gate).type_as(x)
 
         cos, sin = rotary_emb
         q = self.to_q(self.norm(x)).unflatten(2, self.heads)
@@ -254,6 +285,8 @@ def tiny_wan_block(monkeypatch):
     block = _TinyWanBlock(modules).to(torch.bfloat16)
     torch._dynamo.reset()
     _CALLS.clear()
+    _FLASH_SCALES.clear()
+    _Q_SCALES.clear()
     yield block
     torch._dynamo.reset()
 
@@ -299,6 +332,50 @@ def test_tiny_wan_block_traces_as_one_graph(tiny_wan_block):
         "o15test.optimization_barrier",
     ):
         assert any(op in t for t in targets), (op, sorted(targets))
+    torch.testing.assert_close(out, eager)
+
+
+def test_tiny_wan_block_prescaled_traces_as_one_graph(tiny_wan_block):
+    # Pre-folded WanSelfAttention mutates AttentionMetadata.extra inside a
+    # try/finally around attn.attn(...); that must stay in one graph and not
+    # recompile across fresh per-step metadata instances.
+    tiny_wan_block.attn1.attn = _PrescalableAttentionLayer(
+        tiny_wan_block.attn1.attn.impl
+    )
+    graphs = []
+
+    def backend(gm, example_inputs):
+        graphs.append(gm)
+        return gm.forward
+
+    inputs = _inputs()
+    with torch.no_grad():
+        eager_meta = _AttnMetadata(attn_mask=None, extra={})
+        eager = tiny_wan_block(*inputs, eager_meta)
+        assert eager_meta.extra == {}
+        eager_scales = list(_FLASH_SCALES)
+        eager_q_scales = list(_Q_SCALES)
+        _CALLS.clear()
+        _FLASH_SCALES.clear()
+        _Q_SCALES.clear()
+        compiled = torch.compile(
+            tiny_wan_block, backend=backend, fullgraph=True, dynamic=False
+        )
+        compiled_meta = _AttnMetadata(attn_mask=None, extra={})
+        out = compiled(*inputs, compiled_meta)
+        assert compiled_meta.extra == {}
+        compiled_scales = list(_FLASH_SCALES)
+        compiled_q_scales = list(_Q_SCALES)
+        with torch._dynamo.config.patch(error_on_recompile=True):
+            step2_meta = _AttnMetadata(attn_mask=None, extra={})
+            compiled(*_inputs(), step2_meta)
+            assert step2_meta.extra == {}
+    expected_q_scale = float(tiny_wan_block.attn1.attn.impl.softmax_scale) * LOG2_E
+    assert len(graphs) == 1
+    assert eager_q_scales == [expected_q_scale]
+    assert compiled_q_scales == eager_q_scales
+    assert eager_scales == [1.0 / LOG2_E, tiny_wan_block.cross.impl.softmax_scale]
+    assert compiled_scales == eager_scales
     torch.testing.assert_close(out, eager)
 
 

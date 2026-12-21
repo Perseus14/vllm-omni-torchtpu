@@ -25,6 +25,8 @@ import torch
 from diffusers.pipelines.ltx2.vocoder import UpSample1d
 from vllm_omni.diffusion import data as diffusion_data
 from vllm_omni.diffusion import ipc
+from vllm_omni.diffusion.attention import layer as attn_layer
+from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.attention.backends.sdpa import SDPAImpl
 from vllm_omni.diffusion.attention.layer import Attention
 from vllm_omni.diffusion.attention.parallel.ring import RingParallelAttention
@@ -50,6 +52,7 @@ from vllm_omni.diffusion.worker import input_batch
 from vllm_omni.diffusion.worker.diffusion_worker import WorkerProc
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
+from tests.omni_test_utils import restore_class_attrs
 from vllm_omni_torchtpu import (
     patches,
     register_omni_general_plugins,
@@ -57,11 +60,13 @@ from vllm_omni_torchtpu import (
 )
 from vllm_omni_torchtpu import rope as omni_rope
 from vllm_omni_torchtpu.attention import (
+    Q_PRESCALED_LOG2_KEY,
     TpuFlashAttentionBackend,
     TpuFlashAttentionImpl,
     TpuSDPABackend,
     TpuSDPAImpl,
 )
+from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import LOG2_E
 from vllm_omni_torchtpu.patches import (
     _BWE_FILTER_CPU_RESTORE_PATCHED,
     _D2H_STREAM_PATCHED,
@@ -76,6 +81,7 @@ from vllm_omni_torchtpu.patches import (
     _patch_diffusion_worker_d2h_stream,
     _patch_ltx2_vocoder_cpu_init,
     _patch_sdpa_fallback_dispatch,
+    _patch_wan_fused_qk_norm_rope,
     apply_omni_model_specific_patches,
     apply_omni_tpu_patches,
 )
@@ -122,6 +128,7 @@ _UPSTREAM_QWEN_IMAGE_FORWARD = (
 _UPSTREAM_INPUT_BATCH_REFRESH = input_batch.InputBatch._refresh_static_fields
 _UPSTREAM_WAIT_DEVICE_READY = DiffusionOutput._wait_device_ready
 _UPSTREAM_SETTLE_PORT = OmniDiffusionConfig.settle_port
+_UPSTREAM_WAN_SELF_ATTN_FORWARD = WanSelfAttention.forward
 
 
 def test_register_omni_tpu_platform(monkeypatch):
@@ -297,7 +304,23 @@ def test_tpu_flash_attention_backend(monkeypatch):
     out = impl.forward(q, k, v)
     assert out.shape == (1, 16, 6, 16)
     mock_op.assert_called_once()
+    assert mock_op.call_args.args[3] == 0.25
     mock_warn.assert_not_called()
+
+    # Pre-scaled flag routes 1 / LOG2_E to the kernel; absent or empty extra
+    # keeps softmax_scale.
+    for meta, expected_scale in (
+        (
+            SimpleNamespace(attn_mask=None, extra={Q_PRESCALED_LOG2_KEY: True}),
+            1.0 / LOG2_E,
+        ),
+        (SimpleNamespace(attn_mask=None, extra={}), 0.25),
+        (SimpleNamespace(attn_mask=None, extra=None), 0.25),
+    ):
+        mock_op.reset_mock()
+        impl.forward(q, k, v, attn_metadata=meta)
+        mock_op.assert_called_once()
+        assert mock_op.call_args.args[3] == expected_scale
 
     # 1. causal=True falls back to PyTorch SDPA with warning_once
     mock_op.reset_mock()
@@ -341,6 +364,28 @@ def test_tpu_flash_attention_backend(monkeypatch):
         impl_uneven.forward(q, k4, v4)
     mock_op.assert_not_called()
     mock_warn.assert_not_called()
+
+
+@pytest.mark.parametrize("reason", ["causal", "attn_mask", "float32"])
+def test_tpu_flash_attention_raises_when_prescaled_falls_back_to_sdpa(
+    monkeypatch, reason
+):
+    mock_op = MagicMock(side_effect=lambda q, k, v, scale: q.clone())
+    monkeypatch.setattr(
+        "vllm_omni_torchtpu.attention._flash_attention_op", lambda: mock_op
+    )
+    dtype = torch.float32 if reason == "float32" else torch.bfloat16
+    q = torch.randn(1, 16, 6, 16, dtype=dtype)
+    k = torch.randn(1, 16, 6, 16, dtype=dtype)
+    v = torch.randn(1, 16, 6, 16, dtype=dtype)
+    impl = TpuFlashAttentionImpl(
+        num_heads=6, head_size=16, softmax_scale=0.25, causal=(reason == "causal")
+    )
+    mask = torch.ones(1, 16, dtype=torch.bool) if reason == "attn_mask" else None
+    meta = SimpleNamespace(attn_mask=mask, extra={Q_PRESCALED_LOG2_KEY: True})
+    with pytest.raises(RuntimeError, match="Q_PRESCALED_LOG2_KEY"):
+        impl.forward(q, k, v, attn_metadata=meta)
+    mock_op.assert_not_called()
 
 
 def test_wan_ffn_gelu_fence(monkeypatch):
@@ -1431,7 +1476,7 @@ def _rms_norm(x, w, eps):
     return (w.float() * out).to(x.dtype)
 
 
-def _reference_qk_norm_rope(qkv, wq, wk, cos, sin, eps, head_dim):
+def _reference_qk_norm_rope(qkv, wq, wk, cos, sin, eps, head_dim, q_scale):
     # Semantics of the fused kernel: (T, 3C) in, repeated-pair tables.
     dim = qkv.shape[1] // 3
     swap = _pair_swap_matrix(head_dim, qkv.dtype, qkv.device)
@@ -1439,20 +1484,26 @@ def _reference_qk_norm_rope(qkv, wq, wk, cos, sin, eps, head_dim):
     for j, w in ((0, wq), (1, wk)):
         y = _rms_norm(qkv[:, j * dim : (j + 1) * dim], w, eps)
         y = y.unflatten(1, (-1, head_dim))
-        out = y * cos[:, None] + (y @ swap) * sin[:, None]
-        outs.append(out.flatten(1))
+        out = (
+            y.float() * cos[:, None].float() + (y @ swap).float() * sin[:, None].float()
+        )
+        if j == 0 and q_scale != 1.0:
+            out = out * q_scale
+        outs.append(out.to(qkv.dtype).flatten(1))
     return tuple(outs)
 
 
-def _make_wan_self_attention(dim=64, heads=2, head_dim=128) -> WanSelfAttention:
+def _make_wan_self_attention(
+    dim=64, heads=2, head_dim=128, dtype: torch.dtype = torch.float32
+) -> WanSelfAttention:
     attn = object.__new__(WanSelfAttention)
     torch.nn.Module.__init__(attn)
     attn.num_heads = attn.num_kv_heads = heads
     attn.head_dim = head_dim
-    qkv = torch.nn.Linear(dim, 3 * heads * head_dim)
+    qkv = torch.nn.Linear(dim, 3 * heads * head_dim).to(dtype)
     attn.to_qkv = lambda x: (qkv(x), None)
-    attn.norm_q = RMSNorm(heads * head_dim)
-    attn.norm_k = RMSNorm(heads * head_dim)
+    attn.norm_q = RMSNorm(heads * head_dim).to(dtype)
+    attn.norm_k = RMSNorm(heads * head_dim).to(dtype)
     with torch.no_grad():
         attn.norm_q.weight.uniform_(0.5, 1.5)
         attn.norm_k.weight.uniform_(0.5, 1.5)
@@ -1477,6 +1528,246 @@ def test_wan_self_attention_fused_matches_native(monkeypatch):
     out = wan_self_attention_fused(attn, x, (cos, sin))
     want = WanSelfAttention._tpu_orig_forward(attn, x, (cos, sin))
     torch.testing.assert_close(out, want)
+
+
+def test_wan_self_attention_fused_prescales_q_for_tpu_flash(monkeypatch):
+    # When backed by unmasked, non-causal TpuFlashAttentionImpl without ring
+    # attention or an attention schedule, wan_self_attention_fused passes
+    # softmax_scale * log2(e) as q_scale to qk_norm_rope (leaving norm_q.weight
+    # untouched), signals Q_PRESCALED_LOG2_KEY to TpuFlashAttentionImpl, and
+    # cleans up the flag after the attention call.
+    torch.manual_seed(0)
+    attn = _make_wan_self_attention(dtype=torch.bfloat16)
+    scale = 1.0 / (attn.head_dim**0.5)
+    recorded: dict[str, object] = {}
+
+    def _capture_qk(qkv, wq, wk, cos, sin, eps, head_dim, q_scale):
+        recorded["wq"] = wq
+        recorded["q_scale"] = q_scale
+        return _reference_qk_norm_rope(qkv, wq, wk, cos, sin, eps, head_dim, q_scale)
+
+    def _sdpa_op(q, k, v, eff_scale):
+        recorded["eff_scale"] = eff_scale
+        return torch.nn.functional.scaled_dot_product_attention(
+            q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), scale=eff_scale
+        ).transpose(1, 2)
+
+    impl = TpuFlashAttentionImpl.__new__(TpuFlashAttentionImpl)
+    impl.causal = False
+    impl.softmax_scale = scale
+    impl._op = _sdpa_op
+
+    class _AttnWrapper:
+        attention = impl
+        use_ring = False
+        _schedule_configured = False
+
+        def is_paged_kv_active(self) -> bool:
+            return False
+
+        def __call__(self, q, k, v, attn_metadata=None):
+            recorded["flag_during_call"] = attn_metadata.extra.get(Q_PRESCALED_LOG2_KEY)
+            return impl.forward(q, k, v, attn_metadata)
+
+    attn.attn = _AttnWrapper()
+    meta = AttentionMetadata(attn_mask=None, extra={})
+    x = torch.randn(1, 4, 64, dtype=torch.bfloat16)
+    cos = torch.randn(1, 4, 1, attn.head_dim // 2, dtype=torch.bfloat16)
+    sin = torch.randn(1, 4, 1, attn.head_dim // 2, dtype=torch.bfloat16)
+    monkeypatch.setattr(omni_rope, "_qk_norm_rope_op", lambda: _capture_qk)
+
+    out = wan_self_attention_fused(attn, x, (cos, sin), meta)
+
+    assert recorded["wq"] is attn.norm_q.weight
+    assert recorded["q_scale"] == float(scale) * LOG2_E
+    assert recorded["flag_during_call"] is True
+    assert recorded["eff_scale"] == 1.0 / LOG2_E
+    assert Q_PRESCALED_LOG2_KEY not in meta.extra
+
+    # Same module with _schedule_configured=True takes the unscaled path; the
+    # outputs match within bf16 rounding.
+    recorded.clear()
+    attn.attn._schedule_configured = True
+    ref_out = wan_self_attention_fused(attn, x, (cos, sin), meta)
+    assert recorded["wq"] is attn.norm_q.weight
+    assert recorded["q_scale"] == 1.0
+    assert recorded["flag_during_call"] is None
+    assert recorded["eff_scale"] == scale
+    torch.testing.assert_close(out, ref_out, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "causal",
+        "use_ring",
+        "schedule_configured",
+        "paged_kv",
+        "mixfusion_plan",
+        "attn_mask",
+        "metadata_none",
+        "extra_none",
+        "softmax_scale_none",
+        "non_flash_impl",
+        "flash_subclass",
+        "float32_input",
+        "prescale_disabled",
+    ],
+)
+def test_wan_self_attention_fused_does_not_prescale(monkeypatch, reason):
+    if reason == "prescale_disabled":
+        monkeypatch.setattr(omni_rope, "_Q_PRESCALE_ENABLED", False)
+    torch.manual_seed(0)
+    dtype = torch.float32 if reason == "float32_input" else torch.bfloat16
+    attn = _make_wan_self_attention(dtype=dtype)
+    scale = 1.0 / (attn.head_dim**0.5)
+    recorded: dict[str, object] = {}
+
+    def _capture_qk(qkv, wq, wk, cos, sin, eps, head_dim, q_scale):
+        recorded["wq"] = wq
+        recorded["q_scale"] = q_scale
+        return _reference_qk_norm_rope(qkv, wq, wk, cos, sin, eps, head_dim, q_scale)
+
+    class _FlashSubclass(TpuFlashAttentionImpl):
+        pass
+
+    if reason == "non_flash_impl":
+        impl = TpuSDPAImpl.__new__(TpuSDPAImpl)
+    elif reason == "flash_subclass":
+        impl = _FlashSubclass.__new__(_FlashSubclass)
+    else:
+        impl = TpuFlashAttentionImpl.__new__(TpuFlashAttentionImpl)
+    impl.causal = reason == "causal"
+    impl.softmax_scale = None if reason == "softmax_scale_none" else scale
+
+    class _AttnWrapper:
+        attention = impl
+        use_ring = reason == "use_ring"
+        _schedule_configured = reason == "schedule_configured"
+
+        def is_paged_kv_active(self) -> bool:
+            return reason == "paged_kv"
+
+        def __call__(self, q, k, v, attn_metadata=None):
+            extra = (
+                getattr(attn_metadata, "extra", None)
+                if attn_metadata is not None
+                else None
+            )
+            recorded["flag_during_call"] = (
+                extra.get(Q_PRESCALED_LOG2_KEY) if isinstance(extra, dict) else None
+            )
+            return q
+
+    attn.attn = _AttnWrapper()
+    if reason == "metadata_none":
+        meta = None
+    elif reason == "attn_mask":
+        meta = AttentionMetadata(attn_mask=torch.ones(1, 4, dtype=torch.bool), extra={})
+    elif reason == "extra_none":
+        meta = AttentionMetadata(attn_mask=None, extra=None)
+    elif reason == "mixfusion_plan":
+        meta = AttentionMetadata(attn_mask=None, extra={"mixfusion_plan": object()})
+    else:
+        meta = AttentionMetadata(attn_mask=None, extra={})
+
+    x = torch.randn(1, 4, 64, dtype=dtype)
+    cos = torch.randn(1, 4, 1, attn.head_dim // 2, dtype=dtype)
+    sin = torch.randn(1, 4, 1, attn.head_dim // 2, dtype=dtype)
+    monkeypatch.setattr(omni_rope, "_qk_norm_rope_op", lambda: _capture_qk)
+
+    wan_self_attention_fused(attn, x, (cos, sin), meta)
+
+    assert recorded["wq"] is attn.norm_q.weight
+    assert recorded["q_scale"] == 1.0
+    assert recorded["flag_during_call"] is None
+    if meta is not None and isinstance(meta.extra, dict):
+        assert Q_PRESCALED_LOG2_KEY not in meta.extra
+
+
+def test_wan_self_attention_fused_clears_flag_when_attention_raises(monkeypatch):
+    torch.manual_seed(0)
+    attn = _make_wan_self_attention(dtype=torch.bfloat16)
+    impl = TpuFlashAttentionImpl.__new__(TpuFlashAttentionImpl)
+    impl.causal = False
+    impl.softmax_scale = 1.0 / (attn.head_dim**0.5)
+
+    seen_in_attn: list[object] = []
+
+    class _RaisingAttnWrapper:
+        attention = impl
+        use_ring = False
+        _schedule_configured = False
+
+        def is_paged_kv_active(self) -> bool:
+            return False
+
+        def __call__(self, q, k, v, attn_metadata=None):
+            seen_in_attn.append(attn_metadata.extra.get(Q_PRESCALED_LOG2_KEY))
+            raise RuntimeError("attention failed")
+
+    attn.attn = _RaisingAttnWrapper()
+    meta = AttentionMetadata(attn_mask=None, extra={})
+    x = torch.randn(1, 4, 64, dtype=torch.bfloat16)
+    cos = torch.randn(1, 4, 1, attn.head_dim // 2, dtype=torch.bfloat16)
+    sin = torch.randn(1, 4, 1, attn.head_dim // 2, dtype=torch.bfloat16)
+    monkeypatch.setattr(omni_rope, "_qk_norm_rope_op", lambda: _reference_qk_norm_rope)
+
+    with pytest.raises(RuntimeError, match="attention failed"):
+        wan_self_attention_fused(attn, x, (cos, sin), meta)
+    assert seen_in_attn == [True]
+    assert Q_PRESCALED_LOG2_KEY not in meta.extra
+
+    # If the q/k op raises before the attention call, the flag is never set.
+    seen_in_qk: list[bool] = []
+
+    def _raising_qk(*args):
+        seen_in_qk.append(Q_PRESCALED_LOG2_KEY in meta.extra)
+        raise RuntimeError("qk op failed")
+
+    monkeypatch.setattr(omni_rope, "_qk_norm_rope_op", lambda: _raising_qk)
+    with pytest.raises(RuntimeError, match="qk op failed"):
+        wan_self_attention_fused(attn, x, (cos, sin), meta)
+    assert seen_in_qk == [False]
+    assert Q_PRESCALED_LOG2_KEY not in meta.extra
+
+
+@pytest.mark.parametrize(
+    "missing",
+    ["_schedule_configured", "is_paged_kv_active", "MIXFUSION_PLAN_KEY"],
+)
+def test_wan_fused_patch_disables_prescale_on_attention_drift(monkeypatch, missing):
+    monkeypatch.setattr(omni_rope, "_Q_PRESCALE_ENABLED", True)
+    mock_warn = MagicMock()
+    monkeypatch.setattr("vllm_omni_torchtpu.patches.logger.warning", mock_warn)
+    orig_mixfusion_key = attn_layer.MIXFUSION_PLAN_KEY
+    with (
+        restore_class_attrs(WanSelfAttention, ("forward", "_tpu_orig_forward")),
+        restore_class_attrs(Attention, ("_schedule_configured", "is_paged_kv_active")),
+        patch.object(
+            attn_layer,
+            "MIXFUSION_PLAN_KEY",
+            "changed_key" if missing == "MIXFUSION_PLAN_KEY" else orig_mixfusion_key,
+        ),
+    ):
+        WanSelfAttention.forward = _UPSTREAM_WAN_SELF_ATTN_FORWARD
+        if hasattr(WanSelfAttention, "_tpu_orig_forward"):
+            delattr(WanSelfAttention, "_tpu_orig_forward")
+        if missing != "MIXFUSION_PLAN_KEY":
+            delattr(Attention, missing)
+
+        _patch_wan_fused_qk_norm_rope()
+
+        assert omni_rope._Q_PRESCALE_ENABLED is False
+        mock_warn.assert_called_once()
+        assert "Disabling Wan q pre-scale" in mock_warn.call_args.args[0]
+        assert WanSelfAttention.forward is not _UPSTREAM_WAN_SELF_ATTN_FORWARD
+        assert WanSelfAttention._tpu_orig_forward is _UPSTREAM_WAN_SELF_ATTN_FORWARD
+
+    # Restoring upstream attributes re-enables q pre-scale on a fresh patch call.
+    with restore_class_attrs(WanSelfAttention, ("forward", "_tpu_orig_forward")):
+        _patch_wan_fused_qk_norm_rope()
+        assert omni_rope._Q_PRESCALE_ENABLED is True
 
 
 def test_can_fuse_qk_norm_rope():

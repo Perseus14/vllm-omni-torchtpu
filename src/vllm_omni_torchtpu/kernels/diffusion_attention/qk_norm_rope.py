@@ -25,6 +25,9 @@ Per row of q (and k), with ``C = heads * head_dim``::
     y = bf16(x * rsqrt(mean(x ^ 2) + eps) * w)  # RMSNorm, f32 math
     out = y * cos + (y @ P) * sin  # per head, f32 math
 
+When ``q_scale != 1.0``, ``q`` is additionally multiplied by ``q_scale`` in
+f32 after RoPE, right before the bf16 output cast (``k`` is not scaled).
+
 ``cos``/``sin`` hold each half-dim frequency repeated for its pair, and ``P``
 is the signed pair-swap permutation (``(y @ P)[2i] = -y[2i+1]``,
 ``(y @ P)[2i+1] = y[2i]``). The permutation runs on the otherwise idle MXU
@@ -64,12 +67,16 @@ def _kernel(
     eps: float,
     head_dim: int,
     num_heads: int,
+    q_scale: float = 1.0,
 ) -> None:
     cos = cos_ref[...].astype(jnp.float32)
     sin = sin_ref[...].astype(jnp.float32)
     inv_dim = 1.0 / (head_dim * num_heads)
     heads = [slice(h * head_dim, (h + 1) * head_dim) for h in range(num_heads)]
-    for x_ref, w_ref, o_ref in ((q_ref, wq_ref, q_out_ref), (k_ref, wk_ref, k_out_ref)):
+    for is_q, x_ref, w_ref, o_ref in (
+        (True, q_ref, wq_ref, q_out_ref),
+        (False, k_ref, wk_ref, k_out_ref),
+    ):
         # Row statistics over all heads first; the head loop keeps the f32
         # temporaries at (block_rows, head_dim).
         sum_sq = sum(
@@ -81,12 +88,15 @@ def _kernel(
             x = x_ref[:, sl].astype(jnp.float32)
             y = (x * inv_rms * w_ref[:, sl].astype(jnp.float32)).astype(jnp.bfloat16)
             swapped = jnp.dot(y, p_ref[...], preferred_element_type=jnp.float32)
-            o_ref[:, sl] = (y.astype(jnp.float32) * cos + swapped * sin).astype(
-                o_ref.dtype
-            )
+            out = y.astype(jnp.float32) * cos + swapped * sin
+            if is_q and q_scale != 1.0:
+                out = out * q_scale
+            o_ref[:, sl] = out.astype(o_ref.dtype)
 
 
-@functools.partial(jax.jit, static_argnames=("eps", "head_dim", "block_rows"))
+@functools.partial(
+    jax.jit, static_argnames=("eps", "head_dim", "block_rows", "q_scale")
+)
 def qk_norm_rope(
     qkv: jax.Array,
     wq: jax.Array,
@@ -97,6 +107,7 @@ def qk_norm_rope(
     eps: float,
     head_dim: int,
     block_rows: int = DEFAULT_BLOCK_ROWS,
+    q_scale: float = 1.0,
 ) -> tuple[jax.Array, jax.Array]:
     """Normalized, rotated ``(q, k)`` from a fused QKV projection output.
 
@@ -107,6 +118,9 @@ def qk_norm_rope(
         repeated for its (even, odd) pair.
       eps: RMSNorm epsilon.
       head_dim: channels per head (a multiple of 128).
+      block_rows: token rows per Pallas grid step.
+      q_scale: optional scalar applied to ``q`` in f32 after RoPE before the
+        bf16 output cast; skipped when ``1.0``. ``k`` is never scaled.
 
     Returns:
       ``q`` and ``k``, each ``(T, C)`` in ``qkv.dtype``.
@@ -119,7 +133,11 @@ def qk_norm_rope(
     weight_block = pl.BlockSpec((1, dim), lambda i: (0, 0))
     return pl.pallas_call(
         functools.partial(
-            _kernel, eps=eps, head_dim=head_dim, num_heads=dim // head_dim
+            _kernel,
+            eps=eps,
+            head_dim=head_dim,
+            num_heads=dim // head_dim,
+            q_scale=q_scale,
         ),
         grid=(pl.cdiv(rows, block_rows),),
         in_specs=[

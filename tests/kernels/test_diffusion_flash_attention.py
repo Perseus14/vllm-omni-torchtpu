@@ -291,3 +291,60 @@ def test_block_sizes():
     # Short queries use one full-extent block.
     tiny = bs.autotune_block_sizes(100, 128, 2, spec, 100)
     assert tiny["block_q"] == 100 and tiny["block_kv"] == 100
+
+
+@pytest.mark.parametrize("kv_len", [4133, 512])
+@pytest.mark.parametrize("fixed_m", [True, False])
+def test_prescaled_log2_matches_reference(fixed_m, kv_len):
+    """Pre-scaled Q with scale=1/LOG2_E matches the f32 attention reference."""
+    kq, kk, kv = jax.random.split(jax.random.PRNGKey(4), 3)
+    q32 = jax.random.normal(kq, (1, 4133, 4, 128), jnp.float32)
+    k = jax.random.normal(kk, (1, kv_len, 4, 128), jnp.float32).astype(jnp.bfloat16)
+    v = jax.random.normal(kv, (1, kv_len, 4, 128), jnp.float32).astype(jnp.bfloat16)
+    scale = 1.0 / math.sqrt(128)
+    c = scale * LOG2_E
+    q_prescaled = (q32 * c).astype(jnp.bfloat16)
+    if fixed_m and kv_len == 4133:
+        flags = np.asarray(
+            fixed_m_operands(
+                q_prescaled.astype(jnp.float32),
+                k,
+                gate=FIXED_M_SAFE_BOUND,
+                seq_axis=1,
+            )
+        )[1]
+        assert np.array_equal(flags, np.ones(4, dtype=np.float32))
+    out = jax.jit(
+        lambda q, k, v: flash_attention_bshd(
+            q, k, v, scale=1.0 / LOG2_E, use_fixed_m=fixed_m
+        )
+    )(q_prescaled, k, v)
+    _check(out, _reference(q_prescaled.astype(jnp.float32) / c, k, v, scale))
+
+
+def test_prescaled_log2_outlier_head_falls_back_to_online():
+    """Pre-scaled outlier head exceeds fixed-m gate and matches reference."""
+    kq, kk, kv = jax.random.split(jax.random.PRNGKey(4), 3)
+    shape = (1, 4133, 4, 128)
+    q32 = jax.random.normal(kq, shape, jnp.float32)
+    k = jax.random.normal(kk, shape, jnp.float32).astype(jnp.bfloat16)
+    v = jax.random.normal(kv, shape, jnp.float32).astype(jnp.bfloat16)
+    scale = 1.0 / math.sqrt(128)
+    c = scale * LOG2_E
+    q_prescaled = (q32 * c).astype(jnp.bfloat16)
+    q_prescaled = q_prescaled.at[:, :, 0].multiply(15.0)
+    flags = np.asarray(
+        fixed_m_operands(
+            q_prescaled.astype(jnp.float32),
+            k,
+            gate=FIXED_M_SAFE_BOUND,
+            seq_axis=1,
+        )
+    )[1]
+    assert flags[0] == 0.0 and flags[1:].min() == 1.0
+    out = jax.jit(
+        lambda q, k, v: flash_attention_bshd(
+            q, k, v, scale=1.0 / LOG2_E, use_fixed_m=True
+        )
+    )(q_prescaled, k, v)
+    _check(out, _reference(q_prescaled.astype(jnp.float32) / c, k, v, scale))

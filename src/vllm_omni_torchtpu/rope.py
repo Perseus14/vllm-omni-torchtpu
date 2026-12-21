@@ -39,9 +39,20 @@ import jax
 import torch
 from torch_tpu._internal import pallas
 
+from vllm_omni_torchtpu.attention import (
+    Q_PRESCALED_LOG2_KEY,
+    TpuFlashAttentionImpl,
+)
+from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import LOG2_E
 from vllm_omni_torchtpu.kernels.diffusion_attention.qk_norm_rope import qk_norm_rope
 
 _PAIR_SWAP_MATRICES: dict[tuple[int, torch.dtype, torch.device], torch.Tensor] = {}
+# Verified against vllm_omni.diffusion.attention.layer.MIXFUSION_PLAN_KEY in
+# _patch_wan_fused_qk_norm_rope so Dynamo traces no import inside the forward.
+_MIXFUSION_PLAN_KEY = "mixfusion_plan"
+# Cleared by _patch_wan_fused_qk_norm_rope if vLLM-Omni's Attention dispatch
+# contract drifts, so other models and the fused qk_norm_rope path keep running.
+_Q_PRESCALE_ENABLED = True
 
 
 def _pair_swap_matrix(
@@ -182,12 +193,15 @@ def _build_qk_norm_rope_op():
         sin: jax.Array,
         eps: float,
         head_dim: int,
+        q_scale: float,
     ) -> tuple[jax.Array, jax.Array]:
-        return qk_norm_rope(qkv, wq, wk, cos, sin, eps=eps, head_dim=head_dim)
+        return qk_norm_rope(
+            qkv, wq, wk, cos, sin, eps=eps, head_dim=head_dim, q_scale=q_scale
+        )
 
     op = pallas.jax_op("pallas::wan_qk_norm_rope", wan_qk_norm_rope)
 
-    def fake(qkv, wq, wk, cos, sin, eps, head_dim):
+    def fake(qkv, wq, wk, cos, sin, eps, head_dim, q_scale):
         shape = (qkv.shape[0], qkv.shape[1] // 3)
         return qkv.new_empty(shape), qkv.new_empty(shape)
 
@@ -214,6 +228,34 @@ def can_fuse_qk_norm_rope(
     )
 
 
+def _q_prescale_factor(
+    attn: Any, qkv: torch.Tensor, attn_metadata: Any | None
+) -> float | None:
+    """Return ``softmax_scale * log2(e)`` when q can be pre-scaled, else ``None``.
+
+    Delegates the causal, mask and dtype checks to
+    ``TpuFlashAttentionImpl._sdpa_fallback_reason`` so the two stay in sync;
+    ``softmax_scale is not None`` guards the multiplication.
+    """
+    if not _Q_PRESCALE_ENABLED or attn_metadata is None:
+        return None
+    extra = getattr(attn_metadata, "extra", None)
+    if not isinstance(extra, dict) or _MIXFUSION_PLAN_KEY in extra:
+        return None
+    impl = getattr(attn.attn, "attention", None)
+    if type(impl) is not TpuFlashAttentionImpl:
+        return None
+    if (
+        attn.attn._schedule_configured
+        or attn.attn.use_ring
+        or attn.attn.is_paged_kv_active()
+        or impl.softmax_scale is None
+        or impl._sdpa_fallback_reason(qkv.dtype, attn_metadata) is not None
+    ):
+        return None
+    return float(impl.softmax_scale) * LOG2_E
+
+
 def wan_self_attention_fused(
     attn, hidden_states: torch.Tensor, rotary_emb: tuple, attn_metadata=None
 ) -> torch.Tensor:
@@ -221,6 +263,11 @@ def wan_self_attention_fused(
 
     Same computation as vLLM-Omni's forward (QKV projection, q/k RMSNorm over
     all heads, interleaved half-dim RoPE, attention, output projection).
+    When running unmasked, non-causal Pallas flash attention without ring
+    attention or an attention schedule, passes ``softmax_scale * log2(e)`` as
+    ``q_scale`` to ``qk_norm_rope`` so q is scaled in f32 after RoPE before the
+    final bf16 cast, eliminating the per-tile ``qk * score_scale`` VPU multiply
+    in the splash hot loop without an extra rounding.
     """
     qkv, _ = attn.to_qkv(hidden_states)
     batch, seq, width = qkv.shape
@@ -230,6 +277,9 @@ def wan_self_attention_fused(
         t = _repeat_pairs(t.reshape(t.shape[0], seq, -1))
         return t.expand(batch, seq, attn.head_dim).reshape(batch * seq, -1)
 
+    prescale = _q_prescale_factor(attn, qkv, attn_metadata)
+    q_scale = 1.0 if prescale is None else prescale
+
     query, key = _qk_norm_rope_op()(
         qkv.reshape(batch * seq, width),
         attn.norm_q.weight,
@@ -238,11 +288,19 @@ def wan_self_attention_fused(
         table(sin),
         attn.norm_q.variance_epsilon,
         attn.head_dim,
+        q_scale,
     )
     heads = (attn.num_heads, attn.head_dim)
     query = query.reshape(batch, seq, *heads)
     key = key.reshape(batch, seq, *heads)
     value = qkv[..., 2 * attn.num_heads * attn.head_dim :].unflatten(2, heads)
-    out = attn.attn(query, key, value, attn_metadata)
+    if prescale is not None:
+        attn_metadata.extra[Q_PRESCALED_LOG2_KEY] = True
+        try:
+            out = attn.attn(query, key, value, attn_metadata)
+        finally:
+            attn_metadata.extra.pop(Q_PRESCALED_LOG2_KEY, None)
+    else:
+        out = attn.attn(query, key, value, attn_metadata)
     out = out.flatten(2, 3).type_as(query)
     return attn.dropout(attn.to_out(out))

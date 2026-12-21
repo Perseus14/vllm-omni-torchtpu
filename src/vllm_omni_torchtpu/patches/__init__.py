@@ -970,16 +970,60 @@ def _patch_wan_fused_qk_norm_rope() -> None:
     # below HBM bandwidth. Together ~0.78 ms per block at 8190 tokens per
     # core on v7x. A Pallas kernel that reads q and k once and writes them
     # once takes 0.23 ms and is closer to an f64 reference (single rounding).
+    #
+    # Softmax-scale pre-fold:
+    # Problem: the Splash kernel multiplies every f32 score tile by
+    #   softmax_scale * log2(e), while qk_norm_rope already computes rotated q
+    #   in f32 right before casting it to bf16.
+    # Fix: when WanSelfAttention runs unmasked, non-causal bf16
+    #   TpuFlashAttentionImpl with no attention schedule and no ring attention,
+    #   wan_self_attention_fused passes softmax_scale * log2(e) as q_scale to
+    #   qk_norm_rope (applied in f32 after RoPE, before the bf16 output cast)
+    #   and sets Q_PRESCALED_LOG2_KEY in attn_metadata.extra for the attention
+    #   call so TpuFlashAttentionImpl passes scale = 1 / LOG2_E and the kernel
+    #   skips the score multiply.
+    # Scope: every Wan pipeline that reaches the fused forward (T2V, I2V,
+    #   TI2V, VACE) on every TPU generation. Output changes within bfloat16
+    #   rounding and is not bit-identical to unscaled attention.
+    # Upstream bypasses of effective_impl.forward (attention/layer.py) excluded
+    #   for WanSelfAttention (role="self"): custom or subclassed attention
+    #   (exact type check on TpuFlashAttentionImpl), attention schedules
+    #   (_schedule_configured), ring attention (use_ring), paged KV
+    #   (is_paged_kv_active()), MixFusion (MIXFUSION_PLAN_KEY in extra),
+    #   explicit cross contract (self role), CUDA fp32 fallback
+    #   (query.is_cuda), and SDPA fallbacks (mask, causal, non-bf16 via
+    #   _sdpa_fallback_reason). Drift checks below verify
+    #   Attention._schedule_configured, Attention.is_paged_kv_active, and
+    #   MIXFUSION_PLAN_KEY, logging a warning and disabling only q pre-scaling
+    #   on mismatch so startup for other models is unaffected.
     # -------------------------------------------------------------------------
+    from vllm_omni.diffusion.attention import layer as attn_layer
     from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import (
         WanSelfAttention,
     )
 
+    from vllm_omni_torchtpu import rope as omni_rope
     from vllm_omni_torchtpu.rope import (
+        _MIXFUSION_PLAN_KEY,
         can_fuse_qk_norm_rope,
         wan_self_attention_fused,
     )
 
+    attention_cls = attn_layer.Attention
+    if (
+        not hasattr(attention_cls, "_schedule_configured")
+        or not hasattr(attention_cls, "is_paged_kv_active")
+        or getattr(attn_layer, "MIXFUSION_PLAN_KEY", None) != _MIXFUSION_PLAN_KEY
+    ):
+        omni_rope._Q_PRESCALE_ENABLED = False
+        logger.warning(
+            "Disabling Wan q pre-scale: vLLM-Omni Attention contract drifted "
+            "from 0.34.0 (_schedule_configured, is_paged_kv_active, "
+            "MIXFUSION_PLAN_KEY); update "
+            "vllm_omni_torchtpu.rope._q_prescale_factor."
+        )
+    else:
+        omni_rope._Q_PRESCALE_ENABLED = True
     if hasattr(WanSelfAttention, "_tpu_orig_forward"):
         return
     WanSelfAttention._tpu_orig_forward = WanSelfAttention.forward

@@ -13,11 +13,14 @@
 # limitations under the License.
 """Numerics tests for the fused Wan q/k RMSNorm + RoPE Pallas kernel."""
 
+import math
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import LOG2_E
 from vllm_omni_torchtpu.kernels.diffusion_attention.qk_norm_rope import qk_norm_rope
 
 pytestmark = pytest.mark.tpu_test
@@ -71,3 +74,41 @@ def test_qk_norm_rope_matches_reference(rows, heads):
         # One bf16 rounding of values up to ~8 (half an ulp is 1/64).
         assert err.max() <= 2.0 / 64, err.max()
         assert err.mean() < 2e-3, err.mean()
+
+
+@pytest.mark.parametrize("rows,heads", [(8190, 40), (300, 4), (16, 2)])
+def test_qk_norm_rope_q_scale_scales_only_q_after_rope(rows, heads):
+    """Post-RoPE q_scale scales q in f32 and leaves k bit-identical."""
+    head_dim, eps = 128, 1e-6
+    dim = heads * head_dim
+    q_scale = LOG2_E / math.sqrt(head_dim)
+    kx, kw, kp = jax.random.split(jax.random.PRNGKey(0), 3)
+    qkv = (3 * jax.random.normal(kx, (rows, 3 * dim))).astype(jnp.bfloat16)
+    wq, wk = (1 + 0.1 * jax.random.normal(kw, (2, dim))).astype(jnp.bfloat16)
+    pos = jax.random.randint(kp, (rows, 1), 0, 64).astype(jnp.float32)
+    freqs = 1.0 / 10000 ** (jnp.arange(0, head_dim, 2) / head_dim)
+    cos_half = jnp.cos(pos * freqs).astype(jnp.bfloat16)
+    sin_half = jnp.sin(pos * freqs).astype(jnp.bfloat16)
+    cos = jnp.repeat(cos_half, 2, axis=-1)
+    sin = jnp.repeat(sin_half, 2, axis=-1)
+
+    q_base, k_base = qk_norm_rope(
+        qkv, wq, wk, cos, sin, eps=eps, head_dim=head_dim, q_scale=1.0
+    )
+    q_scaled, k_scaled = qk_norm_rope(
+        qkv, wq, wk, cos, sin, eps=eps, head_dim=head_dim, q_scale=q_scale
+    )
+
+    assert np.array_equal(np.asarray(k_scaled), np.asarray(k_base))
+
+    q_scaled_f64 = np.asarray(q_scaled, np.float64)
+    assert q_scaled_f64.shape == q_base.shape and np.all(np.isfinite(q_scaled_f64))
+    ref_q = _reference(qkv, wq, wk, cos_half, sin_half, eps, head_dim)[0] * q_scale
+    ref_err = np.abs(q_scaled_f64 - ref_q)
+    assert ref_err.max() <= (2.0 / 64) * q_scale, ref_err.max()
+    assert ref_err.mean() < 2e-3 * q_scale, ref_err.mean()
+
+    scaled_base = np.asarray(q_base, np.float64) * q_scale
+    base_diff = np.abs(q_scaled_f64 - scaled_base)
+    assert base_diff.max() <= (3.0 / 64) * q_scale, base_diff.max()
+    assert base_diff.mean() < 3e-3 * q_scale, base_diff.mean()

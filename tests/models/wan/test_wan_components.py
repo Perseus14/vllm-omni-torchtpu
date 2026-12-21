@@ -58,6 +58,7 @@ from transformers import (
     UMT5EncoderModel,
 )
 from vllm.utils.torch_utils import set_default_torch_dtype
+from vllm_omni.diffusion.attention.backends.abstract import AttentionMetadata
 from vllm_omni.diffusion.distributed.autoencoders.autoencoder_kl_wan import (
     DistributedAutoencoderKLWan,
 )
@@ -78,6 +79,8 @@ from vllm_omni.diffusion.models.wan2_2.wan2_2_vace_transformer import (
 )
 
 from tests.omni_test_utils import assert_all_loaded, assert_parity
+from vllm_omni_torchtpu.attention import Q_PRESCALED_LOG2_KEY
+from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import LOG2_E
 from vllm_omni_torchtpu.patches import apply_omni_model_specific_patches
 from vllm_omni_torchtpu.rope import can_fuse_qk_norm_rope
 
@@ -94,9 +97,9 @@ TRANSFORMER_MAX_REL_L2: dict[str, tuple[float, float]] = {
 TRANSFORMER_MAX_ABS: dict[str, tuple[float, float]] = {
     "t2v": (7.8e-3, 1.6e-2),
     "i2v-clip": (1.0e-2, 1.8e-2),
-    "i2v-a14b": (8.0e-3, 1.8e-2),
-    "ti2v": (8.1e-3, 1.8e-2),
-    "vace": (8.7e-3, 2.0e-2),
+    "i2v-a14b": (8.0e-3, 1.95e-2),
+    "ti2v": (8.1e-3, 1.9e-2),
+    "vace": (8.7e-3, 2.25e-2),
 }
 # Keyed by (variant, output); "decode-frame" limits the worst decoded frame.
 VAE_MAX_REL_L2: dict[tuple[str, str], tuple[float, float]] = {
@@ -270,6 +273,28 @@ def test_wan_self_attention_fused_matches_unpatched(
         fused_out,
         unpatched_out,
         name="WanSelfAttention fused vs unpatched",
+        max_rel_l2=FUSED_ATTN_MAX_REL_L2,
+        max_abs=FUSED_ATTN_MAX_ABS,
+    )
+
+    seen_scales: list[float] = []
+    orig_op = attn.attn.attention._op
+
+    def _spy_op(q, k, v, eff_scale):
+        seen_scales.append(eff_scale)
+        return orig_op(q, k, v, eff_scale)
+
+    monkeypatch.setattr(attn.attn.attention, "_op", _spy_op)
+    meta = AttentionMetadata(attn_mask=None, extra={})
+    prescaled_out = attn(hidden, rotary_emb, meta)
+    assert prescaled_out.device.type == "tpu"
+    assert torch.isfinite(prescaled_out).all()
+    assert seen_scales == [1.0 / LOG2_E]
+    assert Q_PRESCALED_LOG2_KEY not in meta.extra
+    assert_parity(
+        prescaled_out,
+        unpatched_out,
+        name="WanSelfAttention fused (pre-scaled) vs unpatched",
         max_rel_l2=FUSED_ATTN_MAX_REL_L2,
         max_abs=FUSED_ATTN_MAX_ABS,
     )

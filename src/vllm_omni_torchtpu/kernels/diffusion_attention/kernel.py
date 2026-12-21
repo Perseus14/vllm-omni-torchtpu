@@ -25,10 +25,14 @@
 #   column blocks of the (B, S, H * D) activations (column_heads) when K/V
 #   fits one block (not use_fixed_m), and every multi-block fixed-m call
 #   transposes to (B, H, S, D).
-# - q and k reach the kernel unscaled and uncentred: the kernel multiplies
-#   its f32 scores by scale * log2(e) (score_scale), and fixed_m_operands()
-#   bounds raw-key scores via the centred key norm and key-mean norm so
-#   neither q nor k is rounded to bf16 a second time.
+# - q and k normally reach the kernel unscaled and uncentred: the kernel
+#   multiplies its f32 scores by scale * log2(e) (score_scale), and
+#   fixed_m_operands() bounds raw-key scores via the centred key norm and
+#   key-mean norm so neither q nor k is rounded to bf16 a second time. A
+#   caller may instead pass q already multiplied by scale * log2(e) together
+#   with scale = 1 / LOG2_E (score_scale == 1.0), in which case the kernel
+#   skips the score multiply (and fixed_m_operands() reads q without scaling
+#   it again).
 # - fixed_m_operands() repeats the key norms over GQA query heads.
 # - end() broadcasts 1 / l by slicing: pltpu.repeat is not in JAX 0.11.
 # - The cross-j (m, l, o) accumulators are pltpu.VMEM scratch_shapes, not
@@ -169,6 +173,15 @@ def _exp2(x: jax.Array) -> jax.Array:
     return jnp.exp2(x)
 
 
+def _unit_score_scale(score_scale: float) -> bool:
+    """True when the caller folded ``scale * log2(e)`` into q.
+
+    Multiplying by exactly 1.0 is the identity, so skipping it is exact for any
+    caller.
+    """
+    return score_scale == 1.0
+
+
 # ---------------------------------------------------------------------------
 # pylint: disable=too-few-public-methods
 class BlockSizes:
@@ -230,10 +243,12 @@ def _flash_attention_kernel(
 
     h = pl.program_id(0)
     j = pl.program_id(2)
+    prescaled = _unit_score_scale(score_scale)
 
     # Per-head dispatch via scalar prefetch; branch at body level only
     # (per-step conditionals are far more expensive).
     is_fixed = mk_ref[1, h] > 0.5 if use_fixed_m else False
+    m_fixed = mk_ref[0, h] - FIXED_M_RECENTER if use_fixed_m else 0.0
 
     @pl.when(j == 0)
     def init():
@@ -252,9 +267,7 @@ def _flash_attention_kernel(
                 # (see FIXED_M_SAFE_BOUND), and m is a common scale that
                 # cancels in o/l. Stored as (m - C) so the hot loop stays
                 # exp2(qk - m).
-                m_scratch_ref[...] = jnp.full_like(
-                    m_scratch_ref, mk_ref[0, h] - FIXED_M_RECENTER
-                )
+                m_scratch_ref[...] = jnp.full_like(m_scratch_ref, m_fixed)
 
             @pl.when(jnp.logical_not(is_fixed))
             def init_online():
@@ -276,7 +289,9 @@ def _flash_attention_kernel(
             # rescale — plain accumulate at scale 2^-m. Read it from scalar
             # prefetch, not m_scratch: the scratch tile is (NUM_SUBLANES, bq)
             # f32 and only row 0 carries information.
-            s_curr = _exp2(qk * score_scale - (mk_ref[0, h] - FIXED_M_RECENTER))
+            s_curr = (
+                _exp2(qk - m_fixed) if prescaled else _exp2(qk * score_scale - m_fixed)
+            )
             s_cast = s_curr.astype(jnp.bfloat16)
             # l comes from an f32 VPU reduce, not the textbook "append a ones
             # row to V and read l out of the PV matmul": s never leaves VREGs,
@@ -294,7 +309,8 @@ def _flash_attention_kernel(
             return
 
         # Online softmax update (all f32).
-        qk = qk * score_scale
+        if not prescaled:
+            qk = qk * score_scale
         m_prev, l_prev = m_scratch_ref[...], l_scratch_ref[...]
         m_curr = qk.max(axis=0)[None, :]
         m_next = jnp.maximum(m_prev, m_curr)
@@ -589,7 +605,9 @@ def flash_attention_bshd(
       key: ``(B, seq_kv, kv_heads, dim)`` device-local; ``heads`` is a
         multiple of ``kv_heads``.
       value: ``(B, seq_kv, kv_heads, dim)`` device-local.
-      scale: Softmax scale; ``None`` means ``1/sqrt(dim)``.
+      scale: Softmax scale; ``None`` means ``1/sqrt(dim)``. A caller may pass
+        ``query`` already multiplied by ``scale * LOG2_E`` together with
+        ``scale=1.0 / LOG2_E``; the kernel then skips the score multiply.
       use_fixed_m: Hybrid fixed-m softmax, used when K/V spans more than one
         block. ``key`` is passed uncentred; ``fixed_m_operands`` splits
         ``k = (k - mean(k)) + mean(k)`` in f32 to bound raw-key scores
@@ -617,7 +635,9 @@ def flash_attention_bshd(
     use_fixed_m = use_fixed_m and kv_orig_len > bsizes.block_kv
     scale_factor = 1.0 / math.sqrt(query.shape[-1]) if scale is None else scale
     # scale and log2(e) (for the exp2-based softmax) multiply the f32 scores
-    # in-kernel: pre-scaling q would round it to bf16 a second time.
+    # in-kernel unless the caller already folded scale * LOG2_E into q and
+    # passed scale = 1 / LOG2_E (score_scale == 1.0), in which case the kernel
+    # skips the score multiply.
     score_scale = scale_factor * LOG2_E
     q = query.astype(jnp.bfloat16)
     k = key.astype(jnp.bfloat16)
@@ -634,8 +654,13 @@ def flash_attention_bshd(
     if not use_column_heads:
         q, k, v = (jnp.swapaxes(x, 1, 2) for x in (q, k, v))
     if use_fixed_m:
+        q_for_mk = (
+            q.astype(jnp.float32)
+            if _unit_score_scale(score_scale)
+            else q.astype(jnp.float32) * score_scale
+        )
         mk_arr = fixed_m_operands(
-            q.astype(jnp.float32) * score_scale,
+            q_for_mk,
             k,
             gate=FIXED_M_SAFE_BOUND,
             seq_axis=2,

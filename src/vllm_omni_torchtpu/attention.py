@@ -37,6 +37,7 @@ from vllm_omni.diffusion.forward_context import get_ulysses_mode
 from vllm_torchtpu.logger import init_logger
 
 from vllm_omni_torchtpu.kernels.diffusion_attention.kernel import (
+    LOG2_E,
     flash_attention_bshd,
     ring_ulysses_flash_attention_bshd,
 )
@@ -186,6 +187,11 @@ def _build_flash_attention_op():
     return op
 
 
+# AttentionMetadata.extra flag signaling that query already carries
+# softmax_scale * log2(e); only TpuFlashAttentionImpl.forward honours it.
+Q_PRESCALED_LOG2_KEY = "_tpu_q_prescaled_log2"
+
+
 class TpuFlashAttentionImpl(TpuSDPAImpl):
     """Pallas flash attention for diffusion transformers on TPU."""
 
@@ -194,23 +200,31 @@ class TpuFlashAttentionImpl(TpuSDPAImpl):
         # Build the op outside any compiled region.
         self._op = _flash_attention_op()
 
+    def _sdpa_fallback_reason(
+        self,
+        dtype: torch.dtype,
+        attn_metadata: Any | None,
+    ) -> str | None:
+        attn_mask = attn_metadata.attn_mask if attn_metadata is not None else None
+        # TODO: Revisit this fallback once torch_tpu SDPA lets callers select its
+        # flash kernel and supports masks; until then masked, causal and non-bf16
+        # calls take PyTorch SDPA.
+        if self.causal:
+            return "causal=True"
+        if attn_mask is not None:
+            return "attn_mask is not None"
+        if dtype != torch.bfloat16:
+            return f"query.dtype={dtype} (requires torch.bfloat16)"
+        return None
+
     def _needs_sdpa_fallback(
         self,
         query: torch.Tensor,
         key: torch.Tensor,
         attn_metadata: Any | None,
     ) -> bool:
-        attn_mask = attn_metadata.attn_mask if attn_metadata is not None else None
-        # TODO: Revisit this fallback once torch_tpu SDPA lets callers select its
-        # flash kernel and supports masks; until then masked, causal and non-bf16
-        # calls take PyTorch SDPA.
-        if self.causal:
-            reason = "causal=True"
-        elif attn_mask is not None:
-            reason = "attn_mask is not None"
-        elif query.dtype != torch.bfloat16:
-            reason = f"query.dtype={query.dtype} (requires torch.bfloat16)"
-        else:
+        reason = self._sdpa_fallback_reason(query.dtype, attn_metadata)
+        if reason is None:
             return False
         # Logging inside a compiled DiT forward is a graph break.
         if not torch.compiler.is_compiling():
@@ -233,9 +247,20 @@ class TpuFlashAttentionImpl(TpuSDPAImpl):
                 f"num_heads ({query.shape[2]}) must be a multiple of "
                 f"num_kv_heads ({key.shape[2]})"
             )
+        extra = (
+            getattr(attn_metadata, "extra", None) if attn_metadata is not None else None
+        )
+        prescaled = isinstance(extra, dict) and bool(extra.get(Q_PRESCALED_LOG2_KEY))
         if self._needs_sdpa_fallback(query, key, attn_metadata):
+            if prescaled:
+                raise RuntimeError(
+                    "Q_PRESCALED_LOG2_KEY was set on a call that fell back to "
+                    "SDPA; keep rope._q_prescale_factor in sync with "
+                    "_needs_sdpa_fallback."
+                )
             return super().forward(query, key, value, attn_metadata)
-        return self._op(query, key, value, self.softmax_scale)
+        eff_scale = 1.0 / LOG2_E if prescaled else self.softmax_scale
+        return self._op(query, key, value, eff_scale)
 
 
 class TpuFlashAttentionBackend(SDPABackend):
