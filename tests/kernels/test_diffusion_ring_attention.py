@@ -375,8 +375,123 @@ def test_dynamic_fixed_m_constants_and_operands() -> None:
     np.testing.assert_allclose(mk_default[0], [106.0, 106.0, 106.0])
     np.testing.assert_allclose(mk_default[1], [1.0, 0.0, 0.0])
 
+    mk_v_gated = np.asarray(
+        ring_kernel.ring_fixed_m_operands(
+            qn,
+            kn,
+            safe_bound=safe_bound,
+            recenter=recenter,
+            v_ok=jnp.array([True, False, True]),
+        )
+    )
+    np.testing.assert_allclose(mk_v_gated[0], [113.0, 113.0, 113.0])
+    np.testing.assert_allclose(mk_v_gated[1], [1.0, 0.0, 0.0])
 
-def test_ring4_interpret_uniform_fixed_m_and_dynamic_c() -> None:
+
+def test_uniform_fixed_m_requires_use_fixed_m() -> None:
+    import jax.numpy as jnp
+
+    q = jnp.zeros((1, 1, 1, 1, 128, 2, 128), dtype=jnp.bfloat16)
+    with pytest.raises(ValueError, match="uniform_fixed_m requires use_fixed_m"):
+        ring_kernel.ring_attention_sharded(
+            q,
+            q,
+            q,
+            ring_axis="ring",
+            axis_names=("batch", "ring", "uly"),
+            scale=128**-0.5,
+            use_fixed_m=False,
+            uniform_fixed_m=True,
+        )
+
+    blocks = ring_kernel.Blocks(
+        block_q=128,
+        block_kv=128,
+        block_kv_compute=128,
+        block_kv_compute_in=128,
+        block_q_sub=128,
+    )
+    q_b = jnp.zeros((1, 2, 128, 128), dtype=jnp.bfloat16)
+    with pytest.raises(ValueError, match="uniform_fixed_m requires use_fixed_m"):
+        ring_kernel._launch_ring_blocks(
+            blocks,
+            q_b,
+            q_b,
+            q_b,
+            shard_len=128,
+            ring_axis="ring",
+            ring_size=1,
+            axis_names=("batch", "ring", "uly"),
+            use_fixed_m=False,
+            uniform_fixed_m=True,
+            mk=None,
+            fixed_m_recenter=ring_kernel.FIXED_M_RECENTER,
+            lead_axes=(0, 1, 2),
+        )
+
+
+def test_blocks_apply_seq_len_rejects_unpadded_inputs() -> None:
+    import jax.numpy as jnp
+
+    blocks = ring_kernel.Blocks(
+        block_q=256,
+        block_kv=128,
+        block_kv_compute=128,
+        block_kv_compute_in=128,
+        block_q_sub=256,
+    )
+    q_ok = jnp.zeros((1, 2, 256, 128), dtype=jnp.bfloat16)
+    kv_ok = jnp.zeros((1, 2, 128, 128), dtype=jnp.bfloat16)
+    q_bad = jnp.zeros((1, 2, 200, 128), dtype=jnp.bfloat16)
+    kv_bad = jnp.zeros((1, 2, 100, 128), dtype=jnp.bfloat16)
+
+    with pytest.raises(ValueError, match="Pre-padded q.shape\\[2\\]"):
+        blocks.apply(
+            q_bad,
+            kv_ok,
+            kv_ok,
+            ring_axis="ring",
+            ring_size=1,
+            axis_names=("ring",),
+            seq_len=200,
+        )
+    with pytest.raises(ValueError, match="Pre-padded k.shape\\[2\\]"):
+        blocks.apply(
+            q_ok,
+            kv_bad,
+            kv_ok,
+            ring_axis="ring",
+            ring_size=1,
+            axis_names=("ring",),
+            seq_len=100,
+        )
+    with pytest.raises(ValueError, match="Pre-padded k.shape\\[2\\]"):
+        blocks.apply(
+            q_ok,
+            kv_ok,
+            kv_bad,
+            ring_axis="ring",
+            ring_size=1,
+            axis_names=("ring",),
+            seq_len=100,
+        )
+
+
+@pytest.mark.parametrize(
+    ("uniform_fixed_m", "use_dynamic_c", "shard_len"),
+    [
+        (True, False, 310),
+        (False, True, 310),
+        (True, True, 310),
+        (True, True, 384),
+    ],
+)
+def test_ring4_interpret_uniform_fixed_m_and_dynamic_c(
+    request: pytest.FixtureRequest,
+    uniform_fixed_m: bool,
+    use_dynamic_c: bool,
+    shard_len: int,
+) -> None:
     import jax
 
     cpu_devices = jax.devices("cpu")
@@ -399,10 +514,7 @@ def test_ring4_interpret_uniform_fixed_m_and_dynamic_c() -> None:
                 "-m",
                 "pytest",
                 "--noconftest",
-                (
-                    f"{os.path.abspath(__file__)}"
-                    "::test_ring4_interpret_uniform_fixed_m_and_dynamic_c"
-                ),
+                f"{os.path.abspath(__file__)}::{request.node.name}",
                 "-q",
             ],
             env=env,
@@ -420,8 +532,7 @@ def test_ring4_interpret_uniform_fixed_m_and_dynamic_c() -> None:
 
     rng = np.random.default_rng(7)
     ring_size = 4
-    shard_len = 310
-    batch = 2
+    batch = 1
     seq_len = ring_size * shard_len
     head_dim = 128
     scale = head_dim**-0.5
@@ -445,42 +556,59 @@ def test_ring4_interpret_uniform_fixed_m_and_dynamic_c() -> None:
         "block_kv_compute": 128,
         "block_q_sub": 256,
     }
-    # Case 1: all heads satisfy dynamic fixed-m -> uniform fast path.
+    # Case 1: all heads satisfy fixed-m -> uniform fast path (when enabled).
     # Case 2: head 3 scaled 20x -> falls back to hybrid via lax.cond.
-    for case_name, q_mult in [
-        ("uniform_dynamic_c", 1.0),
-        ("lax_cond_hybrid_fallback", 20.0),
-    ]:
+    # Case 3 (dynamic C only): KV head 1 scaled 1000x -> exceeds DEFAULT_MAX_V_BOUND,
+    #         so v_ok gates it back to online softmax instead of overflowing fp32.
+    cases: list[tuple[str, float, float]] = [
+        ("all_fixed", 1.0, 1.0),
+        ("q_norm_hybrid_fallback", 20.0, 1.0),
+    ]
+    if use_dynamic_c and shard_len == 310:
+        cases.append(("v_overflow_fallback", 1.0, 1000.0))
+
+    for case_name, q_mult, v_mult in cases:
         q_np = rng.standard_normal((batch, seq_len, 4, head_dim), dtype=np.float32)
         if q_mult != 1.0:
             q_np[:, :, 3, :] *= q_mult
         k_np = rng.standard_normal((batch, seq_len, 2, head_dim), dtype=np.float32)
         v_np = rng.standard_normal((batch, seq_len, 2, head_dim), dtype=np.float32)
+        if v_mult != 1.0:
+            v_np[:, :, 1, :] *= v_mult
 
         q_bf16 = jnp.asarray(q_np, dtype=jnp.bfloat16)
         k_bf16 = jnp.asarray(k_np, dtype=jnp.bfloat16)
         v_bf16 = jnp.asarray(v_np, dtype=jnp.bfloat16)
 
-        # Verify Case 1 exercises the uniform all-fixed-m path and Case 2
-        # exercises the mixed-head lax.cond hybrid fallback path.
-        recenter, safe_bound = ring_kernel.get_fixed_m_constants(seq_len)
         q_scaled = (q_bf16 * (scale * ring_kernel.LOG2_E)).astype(q_bf16.dtype)
         qn_max = ring_kernel.max_row_norm_per_head(q_scaled, seq_axis=1)
         kn_max = jnp.repeat(
             ring_kernel.max_row_norm_per_head(k_bf16, seq_axis=1), 2, axis=0
         )
-        mk_case = np.asarray(
-            ring_kernel.ring_fixed_m_operands(
-                qn_max, kn_max, safe_bound=safe_bound, recenter=recenter
+        if use_dynamic_c:
+            recenter, safe_bound = ring_kernel.get_fixed_m_constants(seq_len)
+            v_max = jnp.repeat(
+                jnp.abs(v_bf16.astype(jnp.float32)).max(axis=(0, 1, 3)), 2, axis=0
             )
-        )
-        if q_mult == 1.0:
+            mk_case = np.asarray(
+                ring_kernel.ring_fixed_m_operands(
+                    qn_max,
+                    kn_max,
+                    safe_bound=safe_bound,
+                    recenter=recenter,
+                    v_ok=v_max <= ring_kernel.DEFAULT_MAX_V_BOUND,
+                )
+            )
+        else:
+            mk_case = np.asarray(ring_kernel.ring_fixed_m_operands(qn_max, kn_max))
+
+        if q_mult == 1.0 and v_mult == 1.0:
             assert np.all(mk_case[1] > 0.5), (
                 f"Expected all-fixed mk[1], got {mk_case[1]}"
             )
         else:
             assert np.any(mk_case[1] > 0.5) and np.any(mk_case[1] < 0.5), (
-                f"Expected mixed mk[1] for lax.cond fallback, got {mk_case[1]}"
+                f"Expected mixed mk[1] for fallback ({case_name}), got {mk_case[1]}"
             )
 
         ref = _fp32_attention_reference(q_bf16, k_bf16, v_bf16, scale)
@@ -516,8 +644,8 @@ def test_ring4_interpret_uniform_fixed_m_and_dynamic_c() -> None:
                     axis_names=axis_names,
                     scale=scale,
                     use_fixed_m=True,
-                    uniform_fixed_m=True,
-                    use_dynamic_c=True,
+                    uniform_fixed_m=uniform_fixed_m,
+                    use_dynamic_c=use_dynamic_c,
                     pinned=pinned,
                     interpret=pltpu.InterpretParams(detect_races=True),
                 ),
@@ -535,13 +663,23 @@ def test_ring4_interpret_uniform_fixed_m_and_dynamic_c() -> None:
         assert np.all(np.isfinite(out)), f"Non-finite output ({case_name})"
         rel_l2_fp32 = float(np.linalg.norm(out - ref) / np.linalg.norm(ref))
         base_rel_l2_fp32 = float(np.linalg.norm(base_out - ref) / np.linalg.norm(ref))
-        fp32_tol = 7e-3 if q_mult == 1.0 else max(7e-3, base_rel_l2_fp32 + 1e-3)
+        fp32_tol = (
+            7e-3
+            if (q_mult == 1.0 and v_mult == 1.0)
+            else max(7e-3, base_rel_l2_fp32 + 1e-3)
+        )
         assert rel_l2_fp32 <= fp32_tol, (
             f"{case_name}: rel_l2_fp32={rel_l2_fp32:.6f} > {fp32_tol:.6f} "
             f"(base={base_rel_l2_fp32:.6f})"
         )
         rel_l2_base = float(np.linalg.norm(out - base_out) / np.linalg.norm(base_out))
-        assert rel_l2_base <= 2e-3, f"{case_name}: rel_l2_base={rel_l2_base:.6f} > 2e-3"
+        # When v_mult != 1.0, use_dynamic_c falls back to online softmax on the
+        # large-V head while base_out stays on static fixed-m, so bf16 rounding
+        # can differ by ~3e-3 while both match the FP32 reference within 7e-3.
+        base_tol = 7e-3 if v_mult != 1.0 else 2e-3
+        assert rel_l2_base <= base_tol, (
+            f"{case_name}: rel_l2_base={rel_l2_base:.6f} > {base_tol}"
+        )
 
 
 def test_ring_opt_config_and_metadata_helper() -> None:

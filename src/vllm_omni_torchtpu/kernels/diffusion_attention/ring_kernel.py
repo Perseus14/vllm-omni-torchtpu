@@ -357,6 +357,7 @@ def ring_fixed_m_operands(
     *,
     safe_bound: float | None = None,
     recenter: float | None = None,
+    v_ok: Any = True,
 ) -> Any:
     """Build the (2, heads) scalar-prefetch array for hybrid/uniform fixed-m."""
     bound = qn_max * mk_h
@@ -371,7 +372,8 @@ def ring_fixed_m_operands(
     # and heads with bound < eff_safe retain 2^(eff_safe - bound) extra |V|
     # overflow headroom.
     m = jnp.full_like(bound, float(math.floor(eff_safe)))
-    return jnp.stack([m, (bound <= eff_safe).astype(jnp.float32)])
+    fixed_ok = (bound <= eff_safe) & jnp.asarray(v_ok, dtype=jnp.bool_)
+    return jnp.stack([m, fixed_ok.astype(jnp.float32)])
 
 
 def fixed_m_update(qk: Any, v: Any, m: Any) -> tuple[Any, Any]:
@@ -489,6 +491,18 @@ class Blocks(NamedTuple):
             q = _pad_seq(q, self.block_q, axis=2)
             k = _pad_seq(k, self.block_kv, axis=2)
             v = _pad_seq(v, self.block_kv, axis=2)
+        else:
+            if q.shape[2] % self.block_q != 0:
+                raise ValueError(
+                    f"Pre-padded q.shape[2] ({q.shape[2]}) must be a multiple of "
+                    f"block_q ({self.block_q}) when seq_len is specified"
+                )
+            if k.shape[2] % self.block_kv != 0 or v.shape[2] % self.block_kv != 0:
+                raise ValueError(
+                    f"Pre-padded k.shape[2] ({k.shape[2]}) and v.shape[2] "
+                    f"({v.shape[2]}) must be multiples of block_kv ({self.block_kv}) "
+                    f"when seq_len is specified"
+                )
         q_sub = self.block_q_sub or auto_block_q_sub(self.block_q)
         if self.block_q % q_sub:
             raise ValueError(
@@ -1112,7 +1126,16 @@ def _launch_ring_blocks(
     lead_axes: tuple[int, ...],
     interpret: Any = False,
 ) -> Any:
-    """Launch pre-padded BHSD ring attention with optional uniform fixed-m branch."""
+    """Launch pre-padded BHSD ring attention with optional uniform fixed-m branch.
+
+    When ``use_fixed_m`` and ``uniform_fixed_m`` are both ``True``, ``mk`` MUST
+    be identical across all devices on ``ring_axis`` (for example, derived from
+    ``lax.pmax`` across ``ring_axis``). Both ``lax.cond`` branches launch a
+    kernel that handshakes on barrier semaphores and pushes remote DMAs to ring
+    neighbors, so per-device ``mk`` values would diverge and deadlock.
+    """
+    if uniform_fixed_m and not use_fixed_m:
+        raise ValueError("uniform_fixed_m requires use_fixed_m")
 
     def _run(mk_in: Any, *, uniform: bool) -> Any:
         out_b = blocks.apply(
@@ -1158,6 +1181,8 @@ def ring_attention_sharded(
     interpret: Any = False,
 ) -> Any:
     """Run shard_map body on [1, ..., B, S_shard, H, D] local shards."""
+    if uniform_fixed_m and not use_fixed_m:
+        raise ValueError("uniform_fixed_m requires use_fixed_m")
     lead = len(axis_names)
     lead_axes = tuple(range(lead))
     q_s = jnp.squeeze(q, axis=lead_axes)
@@ -1176,18 +1201,32 @@ def ring_attention_sharded(
 
     mk = None
     if use_fixed_m:
-        # Prevent XLA from duplicating Q/K producers into the norm reductions.
-        q_s, k_s = jax.lax.optimization_barrier((q_s, k_s))
-        qn_max = max_row_norm_per_head(q_s, seq_axis=1)
-        mk_h = max_row_norm_per_head(k_s, seq_axis=1)
-        if q_s.shape[2] != k_s.shape[2]:
-            mk_h = jnp.repeat(mk_h, q_s.shape[2] // k_s.shape[2], axis=0)
-        qn_max, mk_h = jax.lax.pmax((qn_max, mk_h), ring_axis)
         if use_dynamic_c:
+            # Prevent XLA from duplicating Q/K/V producers into the norm reductions.
+            q_s, k_s, v_s = jax.lax.optimization_barrier((q_s, k_s, v_s))
+            qn_max = max_row_norm_per_head(q_s, seq_axis=1)
+            mk_h = max_row_norm_per_head(k_s, seq_axis=1)
+            v_max = jnp.abs(v_s.astype(jnp.float32)).max(axis=(0, 1, 3))
+            if q_s.shape[2] != k_s.shape[2]:
+                mk_h = jnp.repeat(mk_h, q_s.shape[2] // k_s.shape[2], axis=0)
+            if q_s.shape[2] != v_s.shape[2]:
+                v_max = jnp.repeat(v_max, q_s.shape[2] // v_s.shape[2], axis=0)
+            qn_max, mk_h, v_max = jax.lax.pmax((qn_max, mk_h, v_max), ring_axis)
             mk = ring_fixed_m_operands(
-                qn_max, mk_h, safe_bound=dyn_safe_bound, recenter=recenter
+                qn_max,
+                mk_h,
+                safe_bound=dyn_safe_bound,
+                recenter=recenter,
+                v_ok=v_max <= DEFAULT_MAX_V_BOUND,
             )
         else:
+            # Prevent XLA from duplicating Q/K producers into the norm reductions.
+            q_s, k_s = jax.lax.optimization_barrier((q_s, k_s))
+            qn_max = max_row_norm_per_head(q_s, seq_axis=1)
+            mk_h = max_row_norm_per_head(k_s, seq_axis=1)
+            if q_s.shape[2] != k_s.shape[2]:
+                mk_h = jnp.repeat(mk_h, q_s.shape[2] // k_s.shape[2], axis=0)
+            qn_max, mk_h = jax.lax.pmax((qn_max, mk_h), ring_axis)
             mk = ring_fixed_m_operands(qn_max, mk_h)
 
     blocks = Blocks.for_shard(
