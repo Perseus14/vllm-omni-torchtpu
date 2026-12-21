@@ -66,7 +66,14 @@ _GELU_2_SQRT_2_OVER_PI_X_C = 2.0 * _GELU_SQRT_2_OVER_PI_X_C
 
 @dataclasses.dataclass(frozen=True)
 class FfnNOuterV2Config:
-    """Tiling and scheduling knobs for ``mouter_up`` + rolling ``W_dn`` FFN."""
+    """Tiling and scheduling knobs for ``mouter_up`` + rolling ``W_dn`` FFN.
+
+    Note on ``vmem_limit_bytes``: the default ``59 MiB`` budget was verified on
+    TPU v7x with ``--xla_tpu_scoped_vmem_limit_kib=65472`` in
+    ``LIBTPU_INIT_ARGS``. Because ``_cparams`` only checks against physical
+    VMEM, callers running without that flag should lower ``vmem_limit_bytes``
+    to fit within the default scoped VMEM budget.
+    """
 
     bm_up: int = 512
     bn_up: int = 1536
@@ -502,9 +509,29 @@ def wan_ffn_up_v2(
     if not interpret:
         x = with_layout_constraint(x, Layout((0, 1, 2)))
 
-    chunk_packed = w_up.ndim == 3
     n_chunks = ffn_dim // cfg.bn_up
     n_m = seq_len // cfg.bm_up
+    if w_up.ndim == 3:
+        expected_shape = (n_chunks, dim, cfg.bn_up)
+        if w_up.shape != expected_shape:
+            raise ValueError(
+                f"wan_ffn_up_v2: expected 3D w_up shape {expected_shape}, "
+                f"got {w_up.shape}."
+            )
+        chunk_packed = True
+    elif w_up.ndim == 2:
+        expected_shape = (dim, ffn_dim)
+        if w_up.shape != expected_shape:
+            raise ValueError(
+                f"wan_ffn_up_v2: expected 2D w_up shape {expected_shape}, "
+                f"got {w_up.shape}."
+            )
+        chunk_packed = False
+    else:
+        raise ValueError(
+            f"wan_ffn_up_v2: expected 2D ({dim}, {ffn_dim}) or 3D "
+            f"({n_chunks}, {dim}, {cfg.bn_up}) w_up, got shape {w_up.shape}."
+        )
     b_up_8 = jnp.broadcast_to(
         b_up.reshape(1, ffn_dim).astype(F32), (NUM_SUBLANES, ffn_dim)
     )
@@ -667,14 +694,32 @@ def wan_ffn_dn_v2(
     else:
         w_mode = pl.Buffered(cfg.w_buf_dn)
         if chunk_packed:
+            expected_shape = (n_chunks, ffn_dim, cfg.bn_dn)
+            if w_dn.shape != expected_shape:
+                raise ValueError(
+                    f"wan_ffn_dn_v2: expected 3D w_dn shape {expected_shape}, "
+                    f"got {w_dn.shape}."
+                )
             w_spec = pl.BlockSpec(
                 (None, ffn_dim, cfg.bn_dn),
                 lambda ci, mi: (ci, 0, 0),
                 pipeline_mode=w_mode,
             )
-        else:
+        elif w_dn.ndim == 2:
+            expected_shape = (ffn_dim, dim)
+            if w_dn.shape != expected_shape:
+                raise ValueError(
+                    f"wan_ffn_dn_v2: expected 2D w_dn shape {expected_shape}, "
+                    f"got {w_dn.shape}."
+                )
             w_spec = pl.BlockSpec(
                 (ffn_dim, cfg.bn_dn), lambda ci, mi: (0, ci), pipeline_mode=w_mode
+            )
+        else:
+            raise ValueError(
+                f"wan_ffn_dn_v2: prefetch_w_dn=False requires 2D ({ffn_dim}, {dim}) "
+                f"or 3D ({n_chunks}, {ffn_dim}, {cfg.bn_dn}) w_dn, "
+                f"got shape {w_dn.shape}."
             )
         cparams = _cparams(cfg, interpret)
 

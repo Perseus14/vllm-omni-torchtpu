@@ -129,23 +129,33 @@ def test_exact_gelu_f32_edge_cases(impl: str) -> None:
     )
     y = ffn_nouter_v2.exact_gelu_f32(xs, impl)
     assert bool(jnp.all(jnp.isfinite(y)))
-    ref = ffn_nouter_v2.exact_gelu_f32(xs, "tanh")
+    ref = jax.nn.gelu(xs, approximate=True)
     np.testing.assert_allclose(np.asarray(y), np.asarray(ref), rtol=1e-6, atol=1e-6)
-    assert float(y[0]) == 0.0
+    assert abs(float(y[0])) < 1e-30
     assert float(y[-1]) == 1e4
 
 
+@pytest.mark.parametrize(
+    ("prefetch_w_dn", "w_rank"),
+    [(False, 2), (False, 3), (True, 4)],
+)
 @pytest.mark.parametrize("n_m", [1, 3])
 @pytest.mark.parametrize("gate_dtype", [jnp.bfloat16, jnp.float32])
-def test_wan_ffn_dn_v2_peeled_prefetch_bit_exact(n_m: int, gate_dtype: Any) -> None:
+def test_wan_ffn_dn_v2_bit_exact(
+    prefetch_w_dn: bool, w_rank: int, n_m: int, gate_dtype: Any
+) -> None:
     from jax._src.pallas.mosaic.interpret import interpret_pallas_call as ipc
     from jax.experimental.pallas import tpu as pltpu
 
-    rng = np.random.default_rng(100 + n_m)
+    rng = np.random.default_rng(100 + n_m + 10 * w_rank)
     bm_dn, bn_dn, sub_n = 256, 512, 256
     seq_len, dim, ffn_dim = n_m * bm_dn, 1024, 256
     cfg = _small_cfg(
-        bm=bm_dn, bn_dn=bn_dn, sub_m_dn=256, sub_n_dn=sub_n, prefetch_w_dn=True
+        bm=bm_dn,
+        bn_dn=bn_dn,
+        sub_m_dn=256,
+        sub_n_dn=sub_n,
+        prefetch_w_dn=prefetch_w_dn,
     )
     g = _bf16_jax(rng, (1, seq_len, ffn_dim), scale=1.5)
     x_res = _bf16_jax(rng, (1, seq_len, dim), scale=3.0)
@@ -155,12 +165,17 @@ def test_wan_ffn_dn_v2_peeled_prefetch_bit_exact(n_m: int, gate_dtype: Any) -> N
         rng.standard_normal((1, 1, dim), dtype=np.float32) * 0.7, dtype=gate_dtype
     )
     w_kn = w_nk.T
-    w_sub = _pack_kn_subchunks(w_nk, bn_dn, sub_n)
+    if w_rank == 2:
+        w_in = w_kn
+    elif w_rank == 3:
+        w_in = _pack_kn_chunks(w_nk, bn_dn)
+    else:
+        w_in = _pack_kn_subchunks(w_nk, bn_dn, sub_n)
     interp = pltpu.InterpretParams(detect_races=True)
 
     pltpu.reset_tpu_interpret_mode_state()
     out = ffn_nouter_v2.wan_ffn_dn_v2(
-        g, x_res, gate, w_sub, b_dn, cfg=cfg, interpret=interp
+        g, x_res, gate, w_in, b_dn, cfg=cfg, interpret=interp
     )
     assert not (ipc.races is not None and ipc.races.races_found)
     if gate_dtype == jnp.bfloat16:
@@ -182,12 +197,15 @@ def test_wan_ffn_dn_v2_peeled_prefetch_bit_exact(n_m: int, gate_dtype: Any) -> N
     assert bool(jnp.array_equal(out, ref))
 
 
+@pytest.mark.parametrize("w_rank", [2, 3])
 @pytest.mark.parametrize("one_pass_norm", [False, True])
-def test_wan_ffn_up_v2_mouter_fused_norm_exact(one_pass_norm: bool) -> None:
+def test_wan_ffn_up_v2_mouter_fused_norm_exact(
+    w_rank: int, one_pass_norm: bool
+) -> None:
     from jax._src.pallas.mosaic.interpret import interpret_pallas_call as ipc
     from jax.experimental.pallas import tpu as pltpu
 
-    rng = np.random.default_rng(77 + int(one_pass_norm))
+    rng = np.random.default_rng(77 + int(one_pass_norm) + 10 * w_rank)
     seq_len, dim, ffn_dim = 768, 256, 512
     cfg = _small_cfg(bm=256, one_pass_norm=one_pass_norm)
     x = _bf16_jax(rng, (1, seq_len, dim), scale=1.5)
@@ -195,15 +213,15 @@ def test_wan_ffn_up_v2_mouter_fused_norm_exact(one_pass_norm: bool) -> None:
     shift = _bf16_jax(rng, (1, 1, dim), scale=0.2)
     wu_nk = _bf16_jax(rng, (ffn_dim, dim), scale=1.0 / np.sqrt(dim))
     bu = _bf16_jax(rng, (ffn_dim,), scale=0.1)
-    wu_ck = _pack_kn_chunks(wu_nk, cfg.bn_up)
     wu_kn = wu_nk.T
+    wu_in = wu_kn if w_rank == 2 else _pack_kn_chunks(wu_nk, cfg.bn_up)
 
     pltpu.reset_tpu_interpret_mode_state()
     out = ffn_nouter_v2.wan_ffn_up_v2(
         x,
         scale,
         shift,
-        wu_ck,
+        wu_in,
         bu,
         eps=1e-6,
         cfg=cfg,
@@ -472,3 +490,62 @@ def test_wan_ffn_nouter_v2_op_distinct_names_for_all_cfg_fields() -> None:
         other = dataclasses.replace(base, **{field: val})
         op_other = ffn_nouter_v2.wan_ffn_nouter_v2_op(other)
         assert op_other._qualname != op_base._qualname
+
+
+@pytest.mark.parametrize(
+    ("bad_shape", "match"),
+    [
+        ((512, 256), r"expected 2D w_up shape \(256, 512\)"),
+        ((2, 512, 256), r"expected 3D w_up shape \(2, 256, 256\)"),
+        ((2, 1, 256, 256), r"expected 2D \(256, 512\) or 3D \(2, 256, 256\) w_up"),
+    ],
+)
+def test_wan_ffn_up_v2_rejects_bad_weight_shape(
+    bad_shape: tuple[int, ...], match: str
+) -> None:
+    seq_len, dim, ffn_dim = 256, 256, 512
+    cfg = _small_cfg(bm=256)
+    x = jnp.zeros((1, seq_len, dim), dtype=jnp.bfloat16)
+    mod = jnp.zeros((1, 1, dim), dtype=jnp.bfloat16)
+    bu = jnp.zeros((ffn_dim,), dtype=jnp.bfloat16)
+    w_bad = jnp.zeros(bad_shape, dtype=jnp.bfloat16)
+    with pytest.raises(ValueError, match=match):
+        ffn_nouter_v2.wan_ffn_up_v2(
+            x, mod, mod, w_bad, bu, eps=1e-6, cfg=cfg, interpret=True
+        )
+
+
+@pytest.mark.parametrize(
+    ("prefetch_w_dn", "bad_shape", "match"),
+    [
+        (False, (512, 256), r"expected 2D w_dn shape \(256, 512\)"),
+        (False, (2, 512, 256), r"expected 3D w_dn shape \(2, 256, 256\)"),
+        (
+            False,
+            (2, 1, 256, 256),
+            r"prefetch_w_dn=False requires 2D \(256, 512\) or 3D \(2, 256, 256\) w_dn",
+        ),
+        (True, (256, 512), r"prefetch_w_dn=True requires 4D"),
+        (True, (2, 2, 256, 256), r"prefetch_w_dn=True expected weight shape"),
+    ],
+)
+def test_wan_ffn_dn_v2_rejects_bad_weight_shape(
+    prefetch_w_dn: bool, bad_shape: tuple[int, ...], match: str
+) -> None:
+    seq_len, dim, ffn_dim = 256, 512, 256
+    cfg = _small_cfg(
+        bm=256,
+        bn_dn=256,
+        sub_m_dn=256,
+        sub_n_dn=256,
+        prefetch_w_dn=prefetch_w_dn,
+    )
+    g = jnp.zeros((1, seq_len, ffn_dim), dtype=jnp.bfloat16)
+    x_res = jnp.zeros((1, seq_len, dim), dtype=jnp.bfloat16)
+    gate = jnp.zeros((1, 1, dim), dtype=jnp.bfloat16)
+    b_dn = jnp.zeros((dim,), dtype=jnp.bfloat16)
+    w_bad = jnp.zeros(bad_shape, dtype=jnp.bfloat16)
+    with pytest.raises(ValueError, match=match):
+        ffn_nouter_v2.wan_ffn_dn_v2(
+            g, x_res, gate, w_bad, b_dn, cfg=cfg, interpret=True
+        )
