@@ -55,6 +55,12 @@ from vllm_omni_torchtpu.patches.safetensors_load import (
 from vllm_omni_torchtpu.patches.ulysses import (
     _patch_ulysses_inference_all_to_all_4d,
 )
+from vllm_omni_torchtpu.patches.wan_host_schedule import (
+    ENV as _HOST_SCHEDULE_ENV,
+)
+from vllm_omni_torchtpu.patches.wan_host_schedule import (
+    apply_wan_host_schedule_patch,
+)
 from vllm_omni_torchtpu.patches.wan_output_path import (
     apply_wan_output_path_engine_patch,
     apply_wan_output_path_patch,
@@ -526,6 +532,7 @@ def apply_omni_model_specific_patches() -> None:
     _patch_ring_attention()
     apply_wan_output_path_patch()
     apply_wan_vae_conv_pad_patch()
+    apply_wan_host_schedule_patch()
 
 
 def apply_omni_general_plugin_patches() -> None:
@@ -1036,11 +1043,21 @@ def _wrap_fresh_timestep(cls: type) -> None:
     if getattr(cls.forward, _FRESH_TIMESTEP_PATCHED, False):
         return
     forward = cls.forward
+    from vllm_torchtpu.envs import env_bool
+
+    host_schedule_enabled = env_bool(_HOST_SCHEDULE_ENV, False)
 
     def _fresh_timestep_forward(
         self: Any, hidden_states: Any, timestep: Any, *args: Any, **kwargs: Any
     ) -> Any:
         if isinstance(timestep, torch.Tensor):
+            if (
+                host_schedule_enabled()
+                and isinstance(hidden_states, torch.Tensor)
+                and timestep.device != hidden_states.device
+            ):
+                timestep = timestep.to(hidden_states.device)
+                return forward(self, hidden_states, timestep, *args, **kwargs)
             from vllm_torchtpu.utils import synchronize_tensors
 
             timestep = timestep.clone()
