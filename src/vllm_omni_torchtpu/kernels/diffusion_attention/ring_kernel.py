@@ -33,6 +33,7 @@ LOG2_E = 1.44269504
 FIXED_M_RECENTER = 88.0
 FIXED_M_SAFE_BOUND = 213.0
 FIXED_M_RING_SAFE_BOUND = FIXED_M_SAFE_BOUND / 2.0
+DEFAULT_MAX_V_BOUND = 256.0
 
 DEFAULT_MASK_VALUE = -0.7 * float(np.finfo(np.float32).max)
 NUM_SUBLANES = 8
@@ -321,12 +322,58 @@ def max_row_norm_per_head(x: Any, *, seq_axis: int = 2) -> Any:
     return jnp.sqrt((x.astype(jnp.float32) ** 2).sum(axis=-1)).max(axis=(0, seq_axis))
 
 
-def ring_fixed_m_operands(qn_max: Any, mk_h: Any) -> Any:
-    """Build the (2, heads) scalar-prefetch array for hybrid fixed-m ring attention."""
+def get_fixed_m_constants(
+    kv_seq_len: int,
+    v_max_bound: float = DEFAULT_MAX_V_BOUND,
+) -> tuple[float, float]:
+    """Return exact ``(recenter_C, safe_bound)`` for total KV length ``kv_seq_len``.
+
+    Assumes ``max(|V|) <= v_max_bound`` (default ``DEFAULT_MAX_V_BOUND = 256.0``)
+    so that ``log2(kv_seq_len) + ceil(log2(v_max_bound)) + recenter <= 127.0``
+    prevents FP32 overflow in the unnormalized output accumulator while
+    ``recenter - 2 * safe_bound >= -125.0`` prevents subnormal underflow.
+    """
+    if kv_seq_len <= 0:
+        raise ValueError(f"kv_seq_len must be positive, got {kv_seq_len}")
+    if v_max_bound <= 0.0:
+        raise ValueError(f"v_max_bound must be positive, got {v_max_bound}")
+    output_headroom_bits = float(max(0, math.ceil(math.log2(float(v_max_bound)))))
+    max_accumulation_bits = float(math.ceil(math.log2(float(kv_seq_len))))
+    recenter = 128.0 - max_accumulation_bits - output_headroom_bits - 1.0
+    safe_window = recenter + 125.0
+    safe_bound = float(int(safe_window // 2))
+    if recenter <= 0.0 or safe_bound <= 0.0:
+        raise ValueError(
+            f"No positive fixed-m headroom for kv_seq_len={kv_seq_len}, "
+            f"v_max_bound={v_max_bound} "
+            f"(recenter={recenter}, safe_bound={safe_bound})"
+        )
+    return recenter, safe_bound
+
+
+def ring_fixed_m_operands(
+    qn_max: Any,
+    mk_h: Any,
+    *,
+    safe_bound: float | None = None,
+    recenter: float | None = None,
+    v_ok: Any = True,
+) -> Any:
+    """Build the (2, heads) scalar-prefetch array for hybrid/uniform fixed-m."""
     bound = qn_max * mk_h
-    # Keep row 0 constant so scalar prefetch stays off Mosaic's critical path.
-    m = jnp.full_like(bound, float(math.floor(FIXED_M_RING_SAFE_BOUND)))
-    return jnp.stack([m, (bound <= FIXED_M_RING_SAFE_BOUND).astype(jnp.float32)])
+    if safe_bound is None and recenter is None:
+        eff_safe = FIXED_M_RING_SAFE_BOUND
+    elif safe_bound is not None:
+        eff_safe = safe_bound
+    else:
+        assert recenter is not None
+        eff_safe = float(int((recenter + 125.0) // 2))
+    # Keep row 0 constant so scalar prefetch stays off Mosaic's critical path
+    # and heads with bound < eff_safe retain 2^(eff_safe - bound) extra |V|
+    # overflow headroom.
+    m = jnp.full_like(bound, float(math.floor(eff_safe)))
+    fixed_ok = (bound <= eff_safe) & jnp.asarray(v_ok, dtype=jnp.bool_)
+    return jnp.stack([m, fixed_ok.astype(jnp.float32)])
 
 
 def fixed_m_update(qk: Any, v: Any, m: Any) -> tuple[Any, Any]:
@@ -432,11 +479,30 @@ class Blocks(NamedTuple):
         ring_size: int,
         axis_names: tuple[str, ...],
         use_fixed_m: bool = False,
+        uniform_fixed_m: bool = False,
         mk: Any = None,
+        fixed_m_recenter: float = FIXED_M_RECENTER,
+        enable_cost_estimate: bool | None = None,
+        seq_len: int | None = None,
         interpret: Any = False,
     ) -> Any:
-        shard_len = q.shape[2]
-        q = _pad_seq(q, self.block_q, axis=2)
+        shard_len = q.shape[2] if seq_len is None else seq_len
+        if seq_len is None:
+            q = _pad_seq(q, self.block_q, axis=2)
+            k = _pad_seq(k, self.block_kv, axis=2)
+            v = _pad_seq(v, self.block_kv, axis=2)
+        else:
+            if q.shape[2] % self.block_q != 0:
+                raise ValueError(
+                    f"Pre-padded q.shape[2] ({q.shape[2]}) must be a multiple of "
+                    f"block_q ({self.block_q}) when seq_len is specified"
+                )
+            if k.shape[2] % self.block_kv != 0 or v.shape[2] % self.block_kv != 0:
+                raise ValueError(
+                    f"Pre-padded k.shape[2] ({k.shape[2]}) and v.shape[2] "
+                    f"({v.shape[2]}) must be multiples of block_kv ({self.block_kv}) "
+                    f"when seq_len is specified"
+                )
         q_sub = self.block_q_sub or auto_block_q_sub(self.block_q)
         if self.block_q % q_sub:
             raise ValueError(
@@ -444,8 +510,8 @@ class Blocks(NamedTuple):
             )
         return ring_attention_forward(
             q,
-            _pad_seq(k, self.block_kv, axis=2),
-            _pad_seq(v, self.block_kv, axis=2),
+            k,
+            v,
             block_q=self.block_q,
             block_kv=self.block_kv,
             block_kv_compute=self.block_kv_compute,
@@ -457,7 +523,10 @@ class Blocks(NamedTuple):
             ring_size=ring_size,
             axis_names=axis_names,
             use_fixed_m=use_fixed_m,
+            uniform_fixed_m=uniform_fixed_m,
             mk=mk,
+            fixed_m_recenter=fixed_m_recenter,
+            enable_cost_estimate=enable_cost_estimate,
             interpret=interpret,
         )
 
@@ -477,16 +546,7 @@ def _ring_attention_kernel(
     k_hbm: Any,
     v_hbm: Any,
     o_ref: Any,
-    k_buf: Any,
-    v_buf: Any,
-    m_scratch_ref: Any,
-    l_scratch_ref: Any,
-    o_scratch_ref: Any,
-    local_sem: Any,
-    send_sem: Any,
-    recv_sem: Any,
-    credit_sem: Any,
-    *,
+    *scratch_refs: Any,
     mask_value: float,
     grid_width: int,
     ring_size: int,
@@ -498,11 +558,38 @@ def _ring_attention_kernel(
     q_heads_per_kv_head: int,
     num_kv_heads: int,
     use_fixed_m: bool,
+    uniform_fixed_m: bool = False,
+    fixed_m_recenter: float = FIXED_M_RECENTER,
     q_sub: int,
     axis_names: tuple[str, ...],
     ring_axis: str,
 ) -> None:
     float32 = jnp.float32
+    fixed_only = use_fixed_m and uniform_fixed_m
+    if fixed_only:
+        (
+            k_buf,
+            v_buf,
+            l_scratch_ref,
+            o_scratch_ref,
+            local_sem,
+            send_sem,
+            recv_sem,
+            credit_sem,
+        ) = scratch_refs
+        m_scratch_ref = None
+    else:
+        (
+            k_buf,
+            v_buf,
+            m_scratch_ref,
+            l_scratch_ref,
+            o_scratch_ref,
+            local_sem,
+            send_sem,
+            recv_sem,
+            credit_sem,
+        ) = scratch_refs
     head_dim_v_repeats, rem = divmod(head_dim_v, NUM_SUBLANES)
     if rem != 0:
         raise NotImplementedError(
@@ -611,13 +698,13 @@ def _ring_attention_kernel(
             for dma in _local_load(nslot, load_hk, load_j):
                 dma.start()
 
-    is_fixed: Any = mk_ref[1, h] > 0.5 if use_fixed_m else None
+    is_fixed: Any = mk_ref[1, h] > 0.5 if (use_fixed_m and not fixed_only) else None
 
     def _m_fixed() -> Any:
-        return mk_ref[0, h] - FIXED_M_RECENTER
+        return mk_ref[0, h] - fixed_m_recenter
 
     n_q = q_ref.shape[0] // q_sub
-    two_body_last = n_q > 1 or grid_width == 1
+    two_body_last = (not fixed_only) and (n_q > 1 or grid_width == 1)
 
     def _for_each_q_chunk(fn: Any) -> None:
         if n_q > 1:
@@ -639,12 +726,14 @@ def _ring_attention_kernel(
         l_scratch_ref[:, qsl] = jnp.zeros(
             (l_scratch_ref.shape[0], q_sub), l_scratch_ref.dtype
         )
-        if not two_body_last:
+        if not fixed_only and not two_body_last:
+            assert m_scratch_ref is not None
             m_scratch_ref[:, qsl] = jnp.full(
                 (m_scratch_ref.shape[0], q_sub), _m_fixed(), m_scratch_ref.dtype
             )
 
     def _init_online_chunk(qs: Any) -> None:
+        assert m_scratch_ref is not None
         qsl = pl.ds(qs, q_sub)
         o_scratch_ref[:, qsl] = jnp.zeros(
             (o_scratch_ref.shape[0], q_sub), o_scratch_ref.dtype
@@ -658,7 +747,9 @@ def _ring_attention_kernel(
 
     @pl.when(is_first_hop)
     def _init() -> None:
-        if use_fixed_m:
+        if fixed_only:
+            _for_each_q_chunk(_init_fixed_chunk)
+        elif use_fixed_m:
             assert is_fixed is not None
 
             @pl.when(is_fixed)
@@ -695,6 +786,21 @@ def _ring_attention_kernel(
             l_prev, o_prev = l_prev + l_curr, o_prev + o_curr
         return l_prev, o_prev
 
+    def _fixed_inner_deferred(qk: Any, v_chunk: Any, m_fix: Any) -> tuple[Any, Any]:
+        step = bkv_compute_in
+        l_acc: Any = None
+        o_acc: Any = None
+        for c in range(0, qk.shape[0], step):
+            l_curr, o_curr = fixed_m_update(
+                qk[c : c + step], v_chunk[c : c + step], m_fix
+            )
+            if l_acc is None:
+                l_acc, o_acc = l_curr, o_curr
+            else:
+                l_acc, o_acc = l_acc + l_curr, o_acc + o_curr
+        assert l_acc is not None and o_acc is not None
+        return l_acc, o_acc
+
     def _step(offset: Any, length: int, fixed: bool) -> None:
         sl = pl.ds(offset, length)
         k_blk = k_buf[slot, sl, :]
@@ -706,15 +812,22 @@ def _ring_attention_kernel(
                 k_blk, q_ref[qsl, :], NT_DIM_NUMBERS, preferred_element_type=float32
             )
             if fixed:
-                l_prev, o_prev = _fixed_inner(
-                    qk,
-                    v_chunk,
-                    _m_fixed(),
-                    l_scratch_ref[:, qsl],
-                    o_scratch_ref[:, qsl],
-                )
-                l_scratch_ref[:, qsl] = l_prev
+                if fixed_only:
+                    l_curr, o_curr = _fixed_inner_deferred(qk, v_chunk, _m_fixed())
+                    l_scratch_ref[:, qsl] = l_scratch_ref[:, qsl] + l_curr
+                    o_scratch_ref[:, qsl] = o_scratch_ref[:, qsl] + o_curr
+                else:
+                    l_prev, o_prev = _fixed_inner(
+                        qk,
+                        v_chunk,
+                        _m_fixed(),
+                        l_scratch_ref[:, qsl],
+                        o_scratch_ref[:, qsl],
+                    )
+                    l_scratch_ref[:, qsl] = l_prev
+                    o_scratch_ref[:, qsl] = o_prev
             else:
+                assert m_scratch_ref is not None
                 m_prev, l_prev, o_prev = _online_inner(
                     qk,
                     v_chunk,
@@ -724,7 +837,7 @@ def _ring_attention_kernel(
                 )
                 m_scratch_ref[:, qsl] = m_prev
                 l_scratch_ref[:, qsl] = l_prev
-            o_scratch_ref[:, qsl] = o_prev
+                o_scratch_ref[:, qsl] = o_prev
 
         _for_each_q_chunk(_one_q_chunk)
 
@@ -735,24 +848,47 @@ def _ring_attention_kernel(
         _step(kv_compute_index * bkv_compute, bkv_compute, False)
 
     def _run_full(fixed: bool) -> None:
-        body = compute_body_fixed if fixed else compute_body_online
-        lax.fori_loop(0, bkv // bkv_compute, body, None)
+        n_iters = bkv // bkv_compute
+        if fixed_only and n_iters == 1:
+            _step(0, bkv_compute, fixed)
+        else:
+            body = compute_body_fixed if fixed else compute_body_online
+            lax.fori_loop(0, n_iters, body, None)
 
     def _run_tail(fixed: bool) -> None:
         body = compute_body_fixed if fixed else compute_body_online
         if kv_seq_len % bkv == 0:
-            lax.fori_loop(0, bkv // bkv_compute, body, None)
+            if fixed_only:
+                _run_full(fixed)
+            else:
+                lax.fori_loop(0, bkv // bkv_compute, body, None)
             return
         remain = kv_seq_len % bkv
         iter_num = (remain + bkv_compute - 1) // bkv_compute
         if remain % bkv_compute == 0:
-            lax.fori_loop(0, iter_num, body, None)
+            if fixed_only and iter_num == 1:
+                _step(0, bkv_compute, fixed)
+            else:
+                lax.fori_loop(0, iter_num, body, None)
         else:
-            if iter_num > 1:
+            if fixed_only and iter_num == 2:
+                _step(0, bkv_compute, fixed)
+            elif iter_num > 1:
                 lax.fori_loop(0, iter_num - 1, body, None)
             _step((iter_num - 1) * bkv_compute, remain % bkv_compute, fixed)
 
-    if not use_fixed_m:
+    if fixed_only:
+        if grid_width > 1:
+
+            @pl.when(j != grid_width - 1)
+            def _body_uniform_fixed() -> None:
+                _run_full(True)
+
+        @pl.when(j == grid_width - 1)
+        def _last_body_uniform_fixed() -> None:
+            _run_tail(True)
+
+    elif not use_fixed_m:
         if grid_width > 1:
 
             @pl.when(j != grid_width - 1)
@@ -818,12 +954,21 @@ def ring_attention_forward(
     ring_size: int,
     axis_names: tuple[str, ...],
     use_fixed_m: bool = False,
+    uniform_fixed_m: bool = False,
     mk: Any = None,
+    fixed_m_recenter: float = FIXED_M_RECENTER,
     vmem_limit_bytes: int | None = VMEM_LIMIT_BYTES,
     mask_value: float = DEFAULT_MASK_VALUE,
+    enable_cost_estimate: bool | None = None,
     interpret: Any = False,
 ) -> Any:
     """Launch single-call Pallas ring attention over [B, H, S, D] shards."""
+    if uniform_fixed_m and not use_fixed_m:
+        raise ValueError("uniform_fixed_m requires use_fixed_m")
+    fixed_only = bool(use_fixed_m and uniform_fixed_m)
+    if enable_cost_estimate is None:
+        enable_cost_estimate = fixed_only
+
     batch, num_q_heads, _, head_dim_qk = q.shape
     num_kv_heads = k.shape[1]
     kv_pad = k.shape[2]
@@ -873,17 +1018,43 @@ def ring_attention_forward(
     out_shape = jax.ShapeDtypeStruct(
         (batch, num_q_heads, head_dim_v, q_seq_len), q.dtype
     )
-    scratch_shapes = [
+    scratch_shapes: list[Any] = [
         pltpu.VMEM((2, bkv, head_dim_qk), k.dtype),
         pltpu.VMEM((2, bkv, head_dim_v), v.dtype),
-        pltpu.VMEM((NUM_SUBLANES, bq), jnp.float32),
-        pltpu.VMEM((NUM_SUBLANES, bq), jnp.float32),
-        pltpu.VMEM((head_dim_v, bq), jnp.float32),
-        pltpu.SemaphoreType.DMA((2,)),
-        pltpu.SemaphoreType.DMA((2,)),
-        pltpu.SemaphoreType.DMA((2,)),
-        pltpu.SemaphoreType.REGULAR,
     ]
+    if not fixed_only:
+        scratch_shapes.append(pltpu.VMEM((NUM_SUBLANES, bq), jnp.float32))
+    scratch_shapes.extend(
+        [
+            pltpu.VMEM((NUM_SUBLANES, bq), jnp.float32),
+            pltpu.VMEM((head_dim_v, bq), jnp.float32),
+            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.SemaphoreType.REGULAR,
+        ]
+    )
+
+    pallas_kwargs: dict[str, Any] = {}
+    if enable_cost_estimate and not interpret:
+        total_kv_len = kv_seq_len * ring_size
+        scores = batch * num_q_heads * q_seq_len * total_kv_len
+        flops = 2 * scores * (head_dim_qk + head_dim_v)
+        q_bytes = jnp.dtype(q.dtype).itemsize
+        k_bytes = jnp.dtype(k.dtype).itemsize
+        v_bytes = jnp.dtype(v.dtype).itemsize
+        active_q = grid_height * bq
+        active_kv = grid_width * bkv
+        bytes_accessed = batch * num_q_heads * active_q * (
+            head_dim_qk * q_bytes + head_dim_v * v_bytes
+        ) + batch * grid_height * num_q_heads * active_kv * (
+            head_dim_qk * k_bytes + head_dim_v * v_bytes
+        )
+        pallas_kwargs["cost_estimate"] = pl.CostEstimate(
+            flops=int(flops),
+            transcendentals=int(scores),
+            bytes_accessed=int(bytes_accessed),
+        )
 
     out = pl.pallas_call(
         functools.partial(
@@ -899,6 +1070,8 @@ def ring_attention_forward(
             q_heads_per_kv_head=q_heads_per_kv_head,
             num_kv_heads=num_kv_heads,
             use_fixed_m=use_fixed_m,
+            uniform_fixed_m=fixed_only,
+            fixed_m_recenter=fixed_m_recenter,
             q_sub=q_sub,
             axis_names=tuple(axis_names),
             ring_axis=ring_axis,
@@ -920,7 +1093,12 @@ def ring_attention_forward(
         ),
         out_shape=out_shape,
         interpret=interpret,
-        name="diffusion_ring_attention",
+        name=(
+            "diffusion_ring_attention_uniform"
+            if fixed_only
+            else "diffusion_ring_attention"
+        ),
+        **pallas_kwargs,
     )(
         mk,
         q,
@@ -929,6 +1107,63 @@ def ring_attention_forward(
     )
     assert isinstance(out, jax.Array)
     return jnp.swapaxes(out, 2, 3)
+
+
+def _launch_ring_blocks(
+    blocks: Blocks,
+    q_b: Any,
+    k_b: Any,
+    v_b: Any,
+    *,
+    shard_len: int,
+    ring_axis: str,
+    ring_size: int,
+    axis_names: tuple[str, ...],
+    use_fixed_m: bool,
+    uniform_fixed_m: bool,
+    mk: Any,
+    fixed_m_recenter: float,
+    lead_axes: tuple[int, ...],
+    interpret: Any = False,
+) -> Any:
+    """Launch pre-padded BHSD ring attention with optional uniform fixed-m branch.
+
+    When ``use_fixed_m`` and ``uniform_fixed_m`` are both ``True``, ``mk`` MUST
+    be identical across all devices on ``ring_axis`` (for example, derived from
+    ``lax.pmax`` across ``ring_axis``). Both ``lax.cond`` branches launch a
+    kernel that handshakes on barrier semaphores and pushes remote DMAs to ring
+    neighbors, so per-device ``mk`` values would diverge and deadlock.
+    """
+    if uniform_fixed_m and not use_fixed_m:
+        raise ValueError("uniform_fixed_m requires use_fixed_m")
+
+    def _run(mk_in: Any, *, uniform: bool) -> Any:
+        out_b = blocks.apply(
+            q_b,
+            k_b,
+            v_b,
+            ring_axis=ring_axis,
+            ring_size=ring_size,
+            axis_names=axis_names,
+            use_fixed_m=use_fixed_m,
+            uniform_fixed_m=uniform,
+            mk=mk_in,
+            fixed_m_recenter=fixed_m_recenter,
+            seq_len=shard_len,
+            interpret=interpret,
+        )
+        return jnp.expand_dims(jnp.swapaxes(out_b, 1, 2), axis=lead_axes)
+
+    if use_fixed_m and uniform_fixed_m:
+        assert mk is not None
+        all_fixed = jnp.all(mk[1] > 0.5)
+        return jax.lax.cond(
+            all_fixed,
+            lambda mk_in: _run(mk_in, uniform=True),
+            lambda mk_in: _run(mk_in, uniform=False),
+            mk,
+        )
+    return _run(mk, uniform=False)
 
 
 def ring_attention_sharded(
@@ -940,10 +1175,14 @@ def ring_attention_sharded(
     axis_names: tuple[str, ...],
     scale: float,
     use_fixed_m: bool = True,
+    uniform_fixed_m: bool = False,
+    use_dynamic_c: bool = False,
     pinned: Mapping[str, Any] | None = None,
     interpret: Any = False,
 ) -> Any:
     """Run shard_map body on [1, ..., B, S_shard, H, D] local shards."""
+    if uniform_fixed_m and not use_fixed_m:
+        raise ValueError("uniform_fixed_m requires use_fixed_m")
     lead = len(axis_names)
     lead_axes = tuple(range(lead))
     q_s = jnp.squeeze(q, axis=lead_axes)
@@ -955,16 +1194,40 @@ def ring_attention_sharded(
     head_dim = q_s.shape[-1]
     q_s = (q_s * (scale * LOG2_E)).astype(q_s.dtype)
 
+    recenter = FIXED_M_RECENTER
+    dyn_safe_bound: float | None = None
+    if use_dynamic_c:
+        recenter, dyn_safe_bound = get_fixed_m_constants(shard_len * ring_size)
+
     mk = None
     if use_fixed_m:
-        # Prevent XLA from duplicating Q/K producers into the norm reductions.
-        q_s, k_s = jax.lax.optimization_barrier((q_s, k_s))
-        qn_max = max_row_norm_per_head(q_s, seq_axis=1)
-        mk_h = max_row_norm_per_head(k_s, seq_axis=1)
-        if q_s.shape[2] != k_s.shape[2]:
-            mk_h = jnp.repeat(mk_h, q_s.shape[2] // k_s.shape[2], axis=0)
-        qn_max, mk_h = jax.lax.pmax((qn_max, mk_h), ring_axis)
-        mk = ring_fixed_m_operands(qn_max, mk_h)
+        if use_dynamic_c:
+            # Prevent XLA from duplicating Q/K/V producers into the norm reductions.
+            q_s, k_s, v_s = jax.lax.optimization_barrier((q_s, k_s, v_s))
+            qn_max = max_row_norm_per_head(q_s, seq_axis=1)
+            mk_h = max_row_norm_per_head(k_s, seq_axis=1)
+            v_max = jnp.abs(v_s.astype(jnp.float32)).max(axis=(0, 1, 3))
+            if q_s.shape[2] != k_s.shape[2]:
+                mk_h = jnp.repeat(mk_h, q_s.shape[2] // k_s.shape[2], axis=0)
+            if q_s.shape[2] != v_s.shape[2]:
+                v_max = jnp.repeat(v_max, q_s.shape[2] // v_s.shape[2], axis=0)
+            qn_max, mk_h, v_max = jax.lax.pmax((qn_max, mk_h, v_max), ring_axis)
+            mk = ring_fixed_m_operands(
+                qn_max,
+                mk_h,
+                safe_bound=dyn_safe_bound,
+                recenter=recenter,
+                v_ok=v_max <= DEFAULT_MAX_V_BOUND,
+            )
+        else:
+            # Prevent XLA from duplicating Q/K producers into the norm reductions.
+            q_s, k_s = jax.lax.optimization_barrier((q_s, k_s))
+            qn_max = max_row_norm_per_head(q_s, seq_axis=1)
+            mk_h = max_row_norm_per_head(k_s, seq_axis=1)
+            if q_s.shape[2] != k_s.shape[2]:
+                mk_h = jnp.repeat(mk_h, q_s.shape[2] // k_s.shape[2], axis=0)
+            qn_max, mk_h = jax.lax.pmax((qn_max, mk_h), ring_axis)
+            mk = ring_fixed_m_operands(qn_max, mk_h)
 
     blocks = Blocks.for_shard(
         shard_len,
@@ -973,15 +1236,22 @@ def ring_attention_sharded(
         head_dim=head_dim,
         use_fixed_m=use_fixed_m,
     )
-    out = blocks.apply(
-        jnp.swapaxes(q_s, 1, 2),
-        jnp.swapaxes(k_s, 1, 2),
-        jnp.swapaxes(v_s, 1, 2),
+    q_b = _pad_seq(jnp.swapaxes(q_s, 1, 2), blocks.block_q, axis=2)
+    k_b = _pad_seq(jnp.swapaxes(k_s, 1, 2), blocks.block_kv, axis=2)
+    v_b = _pad_seq(jnp.swapaxes(v_s, 1, 2), blocks.block_kv, axis=2)
+    return _launch_ring_blocks(
+        blocks,
+        q_b,
+        k_b,
+        v_b,
+        shard_len=shard_len,
         ring_axis=ring_axis,
         ring_size=ring_size,
         axis_names=axis_names,
         use_fixed_m=use_fixed_m,
+        uniform_fixed_m=uniform_fixed_m,
         mk=mk,
+        fixed_m_recenter=recenter,
+        lead_axes=lead_axes,
         interpret=interpret,
     )
-    return jnp.expand_dims(jnp.swapaxes(out, 1, 2), axis=lead_axes)
