@@ -174,25 +174,27 @@ def _install_ffn(block: Any, *, cfg: Any, replace_weights: bool) -> None:
     )
 
     setattr(block, _INSTALLED, True)
-    norm3 = getattr(block, "norm3", None)
-    ffn = getattr(block, "ffn", None)
-    net_0 = getattr(ffn, "net_0", None)
-    net_1 = getattr(ffn, "net_1", None)
-    dn = getattr(ffn, "net_2", None)
-    up = getattr(net_0, "proj", None)
+    norm3 = block.norm3
+    ffn = block.ffn
+    net_0 = ffn.net_0
+    net_1 = ffn.net_1
+    dn = ffn.net_2
+    up = net_0.proj
     if (
-        norm3 is None
-        or getattr(norm3, "elementwise_affine", True)
-        or up is None
-        or dn is None
+        norm3.elementwise_affine
         or not isinstance(net_1, nn.Identity)
-        or getattr(net_0, "approximate", None) != "tanh"
-        or getattr(up, "bias", None) is None
-        or getattr(dn, "bias", None) is None
+        or net_0.approximate != "tanh"
+        or up.bias is None
+        or dn.bias is None
     ):
-        return
+        raise ValueError(
+            f"{WAN_MK_FFN_ENV}: unsupported WanTransformerBlock FFN structure "
+            f"(elementwise_affine={norm3.elementwise_affine}, "
+            f"net_1={type(net_1).__name__}, approximate={net_0.approximate!r}, "
+            f"up_bias={up.bias is not None}, dn_bias={dn.bias is not None})."
+        )
 
-    eps = float(getattr(norm3, "eps", 1e-6))
+    eps = float(norm3.eps)
     dim = int(dn.bias.shape[0])
     ffn_dim = int(up.bias.shape[0])
     if (

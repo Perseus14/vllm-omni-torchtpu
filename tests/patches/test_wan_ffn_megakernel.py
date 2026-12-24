@@ -690,6 +690,7 @@ def test_real_wan_transformer_block_drift_guard_and_parity(
     from vllm_omni.diffusion.distributed import parallel_state as ps
     from vllm_omni.diffusion.forward_context import set_forward_context
     from vllm_omni.diffusion.models.wan2_2.wan2_2_transformer import (
+        ColumnParallelGELU,
         WanTransformerBlock,
     )
 
@@ -709,7 +710,14 @@ def test_real_wan_transformer_block_drift_guard_and_parity(
     )
     monkeypatch.setattr(current_platform, "is_out_of_tree", lambda: False)
 
-    # Isolate WanTransformerBlock.forward patching across the test.
+    # Isolate WanTransformerBlock.forward patching across the test, and undo
+    # _patch_wan_ffn_gelu_fence so the CPU reference pass does not invoke the
+    # TPU-only optimization_barrier custom op installed by tests/conftest.py.
+    monkeypatch.setattr(
+        ColumnParallelGELU,
+        "forward",
+        getattr(ColumnParallelGELU, "_tpu_orig_forward", ColumnParallelGELU.forward),
+    )
     orig_cls_fwd = getattr(
         WanTransformerBlock,
         wan_ffn_megakernel._ORIG_ATTR,
@@ -818,3 +826,25 @@ def test_real_wan_transformer_block_drift_guard_and_parity(
             ps.destroy_model_parallel()
         if owns_dist:
             ps.destroy_distributed_environment()
+
+
+def test_install_ffn_raises_on_structure_drift() -> None:
+    """Missing attributes or unsupported FFN structure raise loudly."""
+    from types import SimpleNamespace
+
+    cfg = _small_cfg(bm=512, bn_dn=256, sub_m_dn=512, sub_n_dn=256, prefetch_w_dn=True)
+
+    with pytest.raises(AttributeError):
+        wan_ffn_megakernel._install_ffn(
+            SimpleNamespace(), cfg=cfg, replace_weights=False
+        )
+
+    block_bad_norm = _DummyWanBlock(256, 512)
+    block_bad_norm.norm3.elementwise_affine = True
+    with pytest.raises(ValueError, match="unsupported WanTransformerBlock"):
+        wan_ffn_megakernel._install_ffn(block_bad_norm, cfg=cfg, replace_weights=False)
+
+    block_bad_act = _DummyWanBlock(256, 512)
+    block_bad_act.ffn.net_0.approximate = "none"
+    with pytest.raises(ValueError, match="unsupported WanTransformerBlock"):
+        wan_ffn_megakernel._install_ffn(block_bad_act, cfg=cfg, replace_weights=False)
