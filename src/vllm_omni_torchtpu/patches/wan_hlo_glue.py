@@ -23,8 +23,8 @@ Enabled via ``VLLM_OMNI_TPU_WAN_HLO_GLUE=1`` (default OFF):
    720p), eliminating full-volume SparseCore reformatting. The shard matches
    upstream ``sp_shard`` (``chunk(sp_world_size)[sp_rank]``) and is only
    taken when the token count divides evenly (no auto-pad). Per-frame
-   slicing is exact on CPU (see tests); on TPU it relies on XLA producing the
-   same per-token result for a smaller frame count.
+   slicing is exact on CPU (see tests); on TPU v7x the Wan2.2 720p video is
+   byte-identical to the flag-off run.
 2. Fixes upstream ``WanTransformer3DModel.forward`` (vllm-omni 0.34.0) never
    assigning ``_cached_rope_resolution``, which makes its RoPE cache miss on
    every step. ``self.rope(hidden_states)`` is now computed once per
@@ -226,11 +226,12 @@ def _patch_sp_split_hook() -> None:
             f1 = (g_end + tpf - 1) // tpf
             loc0 = g_start - f0 * tpf
             loc1 = loc0 + (g_end - g_start)
-            sub = pending.x[:, :, f0:f1, :, :].contiguous()
+            sub = pending.x[:, :, f0:f1, :, :]
             tokens = pending.orig_conv_forward(sub).flatten(2).transpose(1, 2)
-            # Clone so LazyTensor/XLA receives a zero-offset standalone buffer
-            # instead of a sliced multi-frame backing tensor.
-            return tokens[:, loc0:loc1, :].clone(memory_format=torch.contiguous_format)
+            # Return the view, as upstream ``sp_shard`` does. A ``.clone()``
+            # here materializes the bf16 shard as its own buffer, which on v7x
+            # cost ~15 ms per DiT forward and changed the output bits.
+            return tokens[:, loc0:loc1, :]
         return orig_shard(self, x, dim, shard_group)
 
     setattr(_hlo_glue_shard_with_auto_pad, _SP_SHARD_PATCHED, True)
