@@ -28,7 +28,7 @@ Model code comes from vLLM-Omni; TPU fixes are applied as runtime patches.
 | `VLLM_OMNI_WAN_VAE_JAX_WHOLE` | `"0"` | Enable the opt-in 8-rank whole-VAE Pallas Mosaic decoder for Wan2.2 720p decode on TPU. |
 | `VLLM_OMNI_WAN_VAE_JAX_WHOLE_OPT` | `"O1"` | Scoped XLA optimization level for the whole-VAE `jax_op` (`O0`, `O1`, `O2`, or `O3`). |
 | `VLLM_OMNI_WAN_VAE_JAX_WHOLE_VMEM_KIB` | `"60416"` | Scoped Mosaic VMEM limit in KiB (`>= 32768`) applied exclusively to the whole-VAE `jax_op`. |
-| `VLLM_OMNI_TPU_WAN_HLO_GLUE` | `"0"` | Opt-in Wan2.2 DiT sharded `patch_embedding` (defers `Conv3d` to `SequenceParallelSplitHook` so each SP rank convolves only its overlapping frames, 0-ULP bit-exact) plus `_cached_rope_resolution` invalidation fix. |
+| `VLLM_OMNI_TPU_WAN_HLO_GLUE` | `"0"` | Opt-in Wan2.2 DiT sharded `patch_embedding`: defers `Conv3d` to `SequenceParallelSplitHook` so each SP rank convolves only the frames overlapping its `chunk(sp_world_size)[sp_rank]` shard (evenly divisible token counts only; exact on CPU). Also sets the `_cached_rope_resolution` that vLLM-Omni 0.34.0 never assigns, so RoPE is computed once per resolution/dtype/device. Inactive under `VLLM_OMNI_COMPILE=full`. |
 
 `VLLM_OMNI_WAN_VAE_JAX_WHOLE=1` only takes effect when all of the following
 hold; otherwise the stock decode runs and the reason is logged once per VAE:
