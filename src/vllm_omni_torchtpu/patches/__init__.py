@@ -55,6 +55,7 @@ from vllm_omni_torchtpu.patches.safetensors_load import (
 from vllm_omni_torchtpu.patches.ulysses import (
     _patch_ulysses_inference_all_to_all_4d,
 )
+from vllm_omni_torchtpu.patches.wan_hlo_glue import patch_wan_hlo_glue
 from vllm_omni_torchtpu.patches.wan_host_schedule import (
     ENV as _HOST_SCHEDULE_ENV,
 )
@@ -540,6 +541,7 @@ def apply_omni_model_specific_patches() -> None:
     apply_wan_vae_conv_pad_patch()
     apply_wan_host_schedule_patch()
     apply_wan_vae_tile_merge_patches()
+    patch_wan_hlo_glue()
     apply_wan_vae_whole_patches()
 
 
