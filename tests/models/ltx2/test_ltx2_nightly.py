@@ -35,6 +35,9 @@ default guidance with CFG, STG, and modality isolation):
    self-attention and audio-to-video attention, a path the single-chip tests
    never take. It is marked ``multichip``, so only the Omni Multichip
    (Nightly) lane (tpu7x 2x2x1) runs it.
+5. ``test_ltx2_golden_answer_compiled_tpu``: the single-chip golden request and
+   limits with ``VLLM_OMNI_COMPILE=regional`` (shared-block torch.compile), on
+   its own engine. The other tests run the DiT eager.
 
 The first three share one single-chip engine and run in about 270s on TPU v7x,
 well within the 1800s CI Nightly per-test timeout.
@@ -57,6 +60,7 @@ from tests.models.ltx2.utils import (
     extract_ltx2_outputs,
     get_ltx2_model,
 )
+from vllm_omni_torchtpu.patches import OMNI_COMPILE_ENV
 
 pytestmark = [
     pytest.mark.nightly,
@@ -155,6 +159,37 @@ def test_ltx2_seed_determinism_tpu(omni_runner: OmniRunner) -> None:
 )
 def test_ltx2_golden_answer_tpu(omni_runner: OmniRunner) -> None:
     """Compare TPU v7x bf16 video and audio with the TPU fp32 golden."""
+    out = extract_ltx2_outputs(
+        list(
+            omni_runner.generate(
+                LTX2_PROMPT,
+                build_ltx2_request(
+                    num_inference_steps=LTX2_GOLDEN_STEPS,
+                    extra_args=LTX2_GOLDEN_EXTRA_ARGS,
+                ),
+            )
+        )
+    )
+    assert_ltx2_golden_parity(out)
+
+
+@pytest.fixture
+def regional_compile_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Set VLLM_OMNI_COMPILE for the engine's spawned diffusion workers."""
+    monkeypatch.setenv(OMNI_COMPILE_ENV, "regional")
+
+
+# usefixtures sets the variable before omni_runner spawns the workers. The
+# explicit enforce_eager gives this engine its own OmniRunner cache key, so the
+# eager engine of the tests above is not reused.
+@pytest.mark.usefixtures("regional_compile_env")
+@pytest.mark.parametrize(
+    "omni_runner",
+    [(get_ltx2_model(), None, {"enforce_eager": False})],
+    indirect=True,
+)
+def test_ltx2_golden_answer_compiled_tpu(omni_runner: OmniRunner) -> None:
+    """Compare shared-block compiled video and audio with the TPU fp32 golden."""
     out = extract_ltx2_outputs(
         list(
             omni_runner.generate(

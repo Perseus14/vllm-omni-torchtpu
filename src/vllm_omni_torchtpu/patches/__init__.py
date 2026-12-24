@@ -236,7 +236,7 @@ def tpu_compile_transformer(runner: Any, attr_name: str) -> None:
     from vllm_omni.diffusion.worker.diffusion_model_runner import regionally_compile
 
     model = getattr(runner.pipeline, attr_name, None)
-    if model is None:
+    if model is None or getattr(model, "_tpu_shared_blocks_compiled", False):
         return
     mode = omni_compile_mode()
     if mode == "0":
