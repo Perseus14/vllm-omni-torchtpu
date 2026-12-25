@@ -55,7 +55,13 @@ from vllm_omni_torchtpu.patches.safetensors_load import (
 from vllm_omni_torchtpu.patches.ulysses import (
     _patch_ulysses_inference_all_to_all_4d,
 )
+from vllm_omni_torchtpu.patches.wan_cross_kv_cache import (
+    patch_wan_cross_attn_kv_cache,
+)
 from vllm_omni_torchtpu.patches.wan_ffn_megakernel import patch_wan_ffn_megakernel
+from vllm_omni_torchtpu.patches.wan_fused_cross_attn import (
+    patch_wan_fused_cross_attn,
+)
 from vllm_omni_torchtpu.patches.wan_host_schedule import (
     ENV as _HOST_SCHEDULE_ENV,
 )
@@ -543,6 +549,8 @@ def apply_omni_model_specific_patches() -> None:
     apply_wan_vae_tile_merge_patches()
     apply_wan_vae_whole_patches()
     patch_wan_ffn_megakernel()
+    patch_wan_fused_cross_attn()
+    patch_wan_cross_attn_kv_cache()
 
 
 def apply_omni_general_plugin_patches() -> None:
