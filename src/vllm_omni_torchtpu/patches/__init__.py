@@ -545,8 +545,10 @@ def apply_omni_model_specific_patches() -> None:
     apply_wan_host_schedule_patch()
     apply_wan_vae_tile_merge_patches()
     apply_wan_vae_whole_patches()
-    patch_wan_ffn_megakernel()
+    # Install norm1/block-boundary forward before FFN's outer wrapper so
+    # _mk_ffn_block_forward runs first and installs _norm3_forward/_ffn_forward.
     patch_wan_norm_adaln()
+    patch_wan_ffn_megakernel()
 
 
 def apply_omni_general_plugin_patches() -> None:

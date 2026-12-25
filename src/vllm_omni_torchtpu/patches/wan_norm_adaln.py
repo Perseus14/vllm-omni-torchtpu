@@ -246,10 +246,13 @@ def patch_wan_norm_adaln() -> bool:
         WanTransformerBlock,
     )
 
-    if getattr(WanTransformerBlock.forward, _PATCHED, False):
+    if getattr(WanTransformerBlock, _PATCHED, False) or getattr(
+        WanTransformerBlock.forward, _PATCHED, False
+    ):
         return False
 
     WanTransformerBlock._tpu_orig_norm_adaln_forward = WanTransformerBlock.forward
+    setattr(WanTransformerBlock, _PATCHED, True)
     setattr(_fused_norm_block_forward, _PATCHED, True)
     WanTransformerBlock.forward = _fused_norm_block_forward
     logger.info(

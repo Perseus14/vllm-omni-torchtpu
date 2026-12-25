@@ -15,8 +15,10 @@
 
 from __future__ import annotations
 
+import ast
 import inspect
 import sys
+import textwrap
 import types
 from types import SimpleNamespace
 from typing import Any
@@ -27,7 +29,7 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from vllm_omni_torchtpu.patches import wan_norm_adaln
+from vllm_omni_torchtpu.patches import wan_ffn_megakernel, wan_norm_adaln
 
 
 def test_default_off(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -312,6 +314,207 @@ def test_patched_block_4d_temb_runs_stock_forward(
     block = block_cls(True, [])
     temb = torch.randn(1, 24, 6, 256)
     assert block(torch.randn(1, 24, 256), None, temb, None) is sentinel
+
+
+class _FakeTpuTensor(torch.Tensor):
+    """CPU tensor subclass reporting ``device.type == 'tpu'`` for FFN hook tests."""
+
+    @staticmethod
+    def __new__(cls, data: torch.Tensor) -> _FakeTpuTensor:
+        return torch.Tensor._make_subclass(cls, data, require_grad=data.requires_grad)
+
+    @property
+    def device(self) -> Any:
+        return SimpleNamespace(type="tpu")
+
+    @classmethod
+    def __torch_function__(
+        cls,
+        func: Any,
+        types_: Any,
+        args: tuple[Any, ...] = (),
+        kwargs: dict[str, Any] | None = None,
+    ) -> Any:
+        if (
+            func is torch.Tensor.type_as
+            and len(args) == 2
+            and isinstance(args[0], _FakeTpuTensor)
+            and args[0].dtype == args[1].dtype
+        ):
+            return args[0]
+
+        def _unwrap(v: Any) -> Any:
+            if isinstance(v, _FakeTpuTensor):
+                return v.as_subclass(torch.Tensor)
+            if isinstance(v, (tuple, list)):
+                return type(v)(_unwrap(x) for x in v)
+            return v
+
+        def _rewrap(v: Any) -> Any:
+            if isinstance(v, torch.Tensor) and not isinstance(v, _FakeTpuTensor):
+                return _FakeTpuTensor(v)
+            if isinstance(v, (tuple, list)):
+                return type(v)(_rewrap(x) for x in v)
+            return v
+
+        u_args = tuple(_unwrap(a) for a in args)
+        u_kwargs = {k: _unwrap(v) for k, v in (kwargs or {}).items()}
+        return _rewrap(func(*u_args, **u_kwargs))
+
+
+class _FakeGelu(nn.Module):
+    def __init__(self, in_dim: int, out_dim: int) -> None:
+        super().__init__()
+        self.approximate = "tanh"
+        self.proj = nn.Linear(in_dim, out_dim, dtype=torch.bfloat16)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.gelu(self.proj(x), approximate=self.approximate)
+
+
+class _FakeFeedForward(nn.Module):
+    def __init__(self, in_dim: int, ffn_dim: int) -> None:
+        super().__init__()
+        self.net_0 = _FakeGelu(in_dim, ffn_dim)
+        self.net_1 = nn.Identity()
+        self.net_2 = nn.Linear(ffn_dim, in_dim, dtype=torch.bfloat16)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.net_2(self.net_1(self.net_0(x)))
+
+
+def _model_patch_order() -> list[str]:
+    from vllm_omni_torchtpu import patches
+
+    src = textwrap.dedent(inspect.getsource(patches.apply_omni_model_specific_patches))
+    fn_def = ast.parse(src).body[0]
+    assert isinstance(fn_def, ast.FunctionDef)
+    return [
+        stmt.value.func.id
+        for stmt in fn_def.body
+        if isinstance(stmt, ast.Expr)
+        and isinstance(stmt.value, ast.Call)
+        and isinstance(stmt.value.func, ast.Name)
+    ]
+
+
+def test_norm_adaln_and_ffn_megakernel_composition(
+    monkeypatch: pytest.MonkeyPatch,
+    fake_tpu: list[str],
+) -> None:
+    """``patch_wan_norm_adaln`` runs before ``patch_wan_ffn_megakernel``."""
+    from vllm_omni_torchtpu.kernels.diffusion_attention import block_sizes
+    from vllm_omni_torchtpu.kernels.megakernels import ffn_nouter_v2
+
+    order = _model_patch_order()
+    assert order.index("patch_wan_norm_adaln") < order.index("patch_wan_ffn_megakernel")
+
+    monkeypatch.setenv(wan_norm_adaln.WAN_NORM_ADALN_ENV, "1")
+    monkeypatch.setenv(wan_ffn_megakernel.WAN_MK_FFN_ENV, "1")
+
+    cfg = ffn_nouter_v2.FfnNOuterV2Config(
+        bm_up=512,
+        bn_up=256,
+        bk_up=128,
+        w_buf_up=2,
+        bm_dn=512,
+        bn_dn=256,
+        bk_dn=128,
+        w_buf_dn=1,
+        ep_rows_up=64,
+        ep_rows_dn=64,
+        sub_m_dn=512,
+        sub_n_dn=256,
+        prefetch_w_dn=False,
+        vmem_limit_bytes=59 * 1024 * 1024,
+        lp_scheduler=False,
+        gelu_impl="logistic",
+        sub_n_up=256,
+        norm_rows=16,
+        snake_up=True,
+        f32_bias_up=True,
+        one_pass_norm=False,
+    )
+    monkeypatch.setattr(wan_ffn_megakernel, "_nouter_cfg", lambda: cfg)
+    monkeypatch.setattr(
+        block_sizes,
+        "detect_spec",
+        lambda: SimpleNamespace(name="v7x", vmem_bytes=64 * 1024 * 1024),
+    )
+
+    def _cpu_ffn_op_factory(op_cfg: Any, chunk_packed: bool = True) -> Any:
+        del chunk_packed
+
+        def _run(x, scale, shift, gate, w_up, b_up, w_dn, b_dn, eps):
+            fake_tpu.append("ffn")
+            out = ffn_nouter_v2.wan_ffn_nouter_v2(
+                _to_jax(x),
+                _to_jax(scale),
+                _to_jax(shift),
+                _to_jax(gate),
+                _to_jax(w_up),
+                _to_jax(b_up),
+                _to_jax(w_dn),
+                _to_jax(b_dn),
+                eps=eps,
+                cfg=op_cfg,
+                interpret=True,
+            )
+            return _to_torch(out, x.dtype)
+
+        return _run
+
+    monkeypatch.setattr(ffn_nouter_v2, "wan_ffn_nouter_v2_op", _cpu_ffn_op_factory)
+
+    block_cls = _install_fake_block_module(monkeypatch)
+    torch.manual_seed(4)
+    block = block_cls(False, [])
+    block.attn1 = block.attn1.to(torch.bfloat16)
+    block.attn2 = block.attn2.to(torch.bfloat16)
+    block.ffn = _FakeFeedForward(256, 512)
+    block.scale_shift_table = nn.Parameter(
+        torch.randn(1, 6, 256, dtype=torch.bfloat16) * 0.1
+    )
+    with torch.no_grad():
+        for p in block.parameters():
+            if p.ndim >= 2:
+                p.normal_(0.0, 0.05)
+
+    x = torch.randn(1, 512, 256, dtype=torch.bfloat16) * 0.5
+    ctx = torch.randn(1, 8, 256, dtype=torch.bfloat16) * 0.5
+    temb = torch.randn(1, 6, 256, dtype=torch.bfloat16) * 0.2
+    with torch.no_grad():
+        ref = block(x, ctx, temb, None)
+
+        patch_fns = {
+            "patch_wan_norm_adaln": wan_norm_adaln.patch_wan_norm_adaln,
+            "patch_wan_ffn_megakernel": wan_ffn_megakernel.patch_wan_ffn_megakernel,
+        }
+        for name in order:
+            if name in patch_fns:
+                assert patch_fns[name]() is True
+        # Double-calling after wrapping must be an idempotent no-op.
+        assert wan_norm_adaln.patch_wan_norm_adaln() is False
+        assert wan_ffn_megakernel.patch_wan_ffn_megakernel() is False
+
+        got = block(_FakeTpuTensor(x), _FakeTpuTensor(ctx), _FakeTpuTensor(temb), None)
+
+    assert getattr(block, wan_ffn_megakernel._INSTALLED, False) is True
+    assert block.ffn.forward.__name__ == "_ffn_forward"
+    assert fake_tpu == ["sync(wait=False)", "adaln", "ffn", "sync(wait=False)"]
+    rel_l2 = float(
+        torch.linalg.norm((got - ref).float()) / torch.linalg.norm(ref.float())
+    )
+    assert rel_l2 < 5e-3, f"rel_l2={rel_l2:.4e}"
+
+    # Verify 4D temb still delegates cleanly without recursion.
+    called_4d: list[bool] = []
+    block_cls._tpu_orig_norm_adaln_forward = lambda *a: (
+        called_4d.append(True) or torch.zeros(1)
+    )
+    temb_4d = torch.randn(1, 512, 6, 256, dtype=torch.bfloat16)
+    block(_FakeTpuTensor(x), _FakeTpuTensor(ctx), _FakeTpuTensor(temb_4d), None)
+    assert called_4d == [True]
 
 
 def test_vllm_omni_norm_signatures_match_wrapper() -> None:
